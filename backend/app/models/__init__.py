@@ -3,6 +3,14 @@ from __future__ import annotations
 
 from app.models.base import Base, TimestampMixin
 from app.models.ai import AIProviderConfig, ImageProviderConfig, AIPromptTemplate, AIGenerationRecord, NovelAnalysisVersion, ScreenplayRevisionCandidate
+from app.models.assistant import (
+    AssistantAction,
+    AssistantConversation,
+    AssistantMessage,
+    AssistantPlanRun,
+    AssistantPlanStep,
+    AssistantUsage,
+)
 from app.models.core import Node, Setting, User
 from app.models.production import (
     Batch,
@@ -163,4 +171,10 @@ __all__ = [
     "V3DirectorConversation",
     "V3DirectorMessage",
     "V3ActionProposal",
+    "AssistantAction",
+    "AssistantConversation",
+    "AssistantMessage",
+    "AssistantPlanRun",
+    "AssistantPlanStep",
+    "AssistantUsage",
 ]

@@ -40,6 +40,19 @@ class Settings(BaseSettings):
     # V3 AI 导演前期制作模块（实验）；默认关闭，灰度开放。
     v3_director_enabled: bool = False
 
+    # V4.1 AI 助手（Iris）：默认关闭，灰度开放。
+    assistant_enabled: bool = False
+    # 工具分级线：l0 只读 / l1 写提案 / l3 高危（admin 工具始终由角色控制）。
+    assistant_tools_enabled: str = "l1"
+    # 计划单（Plan Run）
+    assistant_plan_max_steps: int = 8
+    assistant_plan_wait_timeout_min: int = 15
+    assistant_rate_limit_per_hour: int = 40
+    assistant_max_tool_rounds: int = 8
+    assistant_context_messages: int = 20
+    assistant_tool_result_limit: int = 10
+    assistant_action_ttl: int = 900
+
     # 数据库
     database_url: str = f"sqlite:///{(BACKEND_DIR / 'data' / 'app.db').as_posix()}"
 

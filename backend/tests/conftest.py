@@ -10,7 +10,20 @@ import pytest
 
 
 TEST_TEMP_ROOT = Path(__file__).resolve().parents[1] / ".test-tmp"
-TEST_TEMP_ROOT.mkdir(exist_ok=True)
+# Windows 沙箱下 backend/ 子树可能整目录拒绝创建/写入（WSL/ACL 限制）。
+# 优先用 backend/.test-tmp，失败则回退到仓库根的 .dsh-tmp（同为 gitignore 范围）。
+try:
+    TEST_TEMP_ROOT.mkdir(exist_ok=True)
+    _probe = TEST_TEMP_ROOT / f".wprobe-{uuid4().hex}"
+    _probe.write_text("ok")
+    _probe.unlink()
+except OSError:
+    _fallback = Path(__file__).resolve().parents[2] / ".dsh-tmp" / "pytest"
+    try:
+        _fallback.mkdir(parents=True, exist_ok=True)
+        TEST_TEMP_ROOT = _fallback
+    except OSError:
+        TEST_TEMP_ROOT.mkdir(parents=True, exist_ok=True)
 TEST_RUN_ID = uuid4().hex
 TEST_DATABASE_PATH = TEST_TEMP_ROOT / f"comfyui-console-tests-{TEST_RUN_ID}.db"
 TEST_STORAGE_PATH = TEST_TEMP_ROOT / f"resources-{TEST_RUN_ID}"
@@ -18,6 +31,19 @@ os.environ["COMFY_CONSOLE_DATABASE_URL"] = (
     f"sqlite:///{TEST_DATABASE_PATH.as_posix()}"
 )
 os.environ["COMFY_CONSOLE_STORAGE_PATH"] = str(TEST_STORAGE_PATH)
+
+
+@pytest.fixture
+def monkey_patch_enabled():  # -> Iterator[None]
+    """A-04：临时开启助手总开关，用后还原。"""
+    from app.api.v2 import assistant as assistant_module
+
+    original = assistant_module.settings.assistant_enabled
+    assistant_module.settings.assistant_enabled = True
+    try:
+        yield
+    finally:
+        assistant_module.settings.assistant_enabled = original
 
 
 @pytest.fixture
@@ -60,7 +86,11 @@ def pytest_sessionfinish(session, exitstatus) -> None:  # type: ignore[no-untype
 
         engine.dispose()
     finally:
-        TEST_DATABASE_PATH.unlink(missing_ok=True)
+        try:
+            TEST_DATABASE_PATH.unlink(missing_ok=True)
+        except PermissionError:
+            # WinError 32：文件仍被占用（Windows 句柄延迟释放）；忽略，下次运行用新库文件。
+            pass
         shutil.rmtree(TEST_STORAGE_PATH, ignore_errors=True)
         try:
             TEST_TEMP_ROOT.rmdir()

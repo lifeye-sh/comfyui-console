@@ -98,6 +98,7 @@ from app.api.v2 import (  # noqa: E402
     short_drama_director as _v2_short_drama_director,
     image_providers as _v2_image_providers,
     structured_imports as _v2_structured_imports,
+    assistant as _v2_assistant,
 )
 
 api_prefix = "/api/v1"
@@ -125,6 +126,7 @@ app.include_router(_v2_short_drama.router, prefix="/api/v2")
 app.include_router(_v2_short_drama_director.router, prefix="/api/v2")
 app.include_router(_v2_image_providers.router, prefix="/api/v2")
 app.include_router(_v2_structured_imports.router, prefix="/api/v2")
+app.include_router(_v2_assistant.router, prefix="/api/v2")
 
 
 @app.get("/health", tags=["meta"])
