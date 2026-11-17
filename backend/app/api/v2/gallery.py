@@ -3,6 +3,7 @@ from uuid import UUID, uuid4
 from typing import Literal
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
+from sqlalchemy import and_, func
 from sqlalchemy.exc import IntegrityError
 from app.core.deps import AdminUser, CurrentUser, DBSession
 from app.models import Batch, Task, Setting, Workflow, WorkflowVersion, GenerationType, Resource, ImageProviderConfig
@@ -31,6 +32,21 @@ def targets(db):
         Workflow.media_type == "image", GenerationType.enabled.is_(True), GenerationType.deleted_at.is_(None))
 
 
+def latest_versions(db):
+    """每个工作流只保留最新版本，供配置页下拉列表使用。"""
+    latest = db.query(
+        WorkflowVersion.workflow_id.label("workflow_id"),
+        func.max(WorkflowVersion.version).label("version"),
+    ).group_by(WorkflowVersion.workflow_id).subquery()
+    return targets(db).join(
+        latest,
+        and_(
+            WorkflowVersion.workflow_id == latest.c.workflow_id,
+            WorkflowVersion.version == latest.c.version,
+        ),
+    )
+
+
 def definition(db, binding):
     pair = targets(db).filter(WorkflowVersion.id == binding.workflow_version_id).first()
     if not pair:
@@ -49,7 +65,7 @@ def definition(db, binding):
 @router.get("/workflows")
 def workflows(user: AdminUser, db: DBSession):
     return [{"id": v.id, "name": w.name, "version": v.version, "parameters": v.param_schema}
-            for v,w in targets(db).order_by(Workflow.name, WorkflowVersion.id.desc())]
+            for v,w in latest_versions(db).order_by(Workflow.name, WorkflowVersion.id.desc())]
 
 
 @router.get("/config")

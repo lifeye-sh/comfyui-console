@@ -5,8 +5,8 @@ from fastapi import HTTPException
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from app.db import Base
-from app.models import Batch, Task, Resource, GenerationType, Workflow, WorkflowVersion
-from app.api.v2.gallery import Binding, Request, publish, generate
+from app.models import Batch, Task, Resource, GenerationType, Workflow, WorkflowVersion, Setting
+from app.api.v2.gallery import Binding, Request, publish, generate, workflows, config
 from app.models import ImageProviderConfig
 
 
@@ -60,3 +60,47 @@ def test_gallery_workflow_pins_inputs_and_retries_once():
             assert task.params["__provider_config_id"]==provider.id and task.params["__execution_provider"]=="gemini_image"
             with pytest.raises(HTTPException):
                 generate(req.model_copy(update={"request_id":uuid4()}),SimpleNamespace(id=8),db)
+
+
+def test_gallery_workflow_list_shows_only_latest_version_per_workflow():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    admin = SimpleNamespace(id=1)
+    with Session(engine) as db:
+        gt = GenerationType(code="i2i_gallery_list_test",name="图库列表测试",media_type="image",enabled=True)
+        db.add(gt);db.flush()
+        wf = Workflow(name="参考生图",media_type="image",generation_type_id=gt.id)
+        other = Workflow(name="另一工作流",media_type="image",generation_type_id=gt.id)
+        empty = Workflow(name="无版本工作流",media_type="image",generation_type_id=gt.id)
+        db.add_all([wf,other,empty]);db.flush()
+        v1 = WorkflowVersion(workflow_id=wf.id,version=1,api_json={},param_schema=[{"key":"prompt","type":"textarea"}])
+        v2 = WorkflowVersion(workflow_id=wf.id,version=2,api_json={},param_schema=[
+            {"key":"prompt","type":"textarea"},{"key":"image1","type":"image"}])
+        other_v1 = WorkflowVersion(workflow_id=other.id,version=1,api_json={},param_schema=[])
+        db.add_all([v1,v2,other_v1]);db.flush()
+        wf.current_version_id=v2.id;db.flush()
+        rows = workflows(admin,db)
+        assert sorted(row["id"] for row in rows) == sorted([v2.id,other_v1.id])
+        assert next(row for row in rows if row["id"]==v2.id)["version"] == 2
+
+
+def test_gallery_config_can_still_resolve_historical_pinned_version():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    admin = SimpleNamespace(id=1)
+    with Session(engine) as db:
+        gt = GenerationType(code="i2i_gallery_pinned_test",name="图库历史版本测试",media_type="image",enabled=True)
+        db.add(gt);db.flush()
+        wf = Workflow(name="参考生图",media_type="image",generation_type_id=gt.id)
+        db.add(wf);db.flush()
+        schema=[{"key":"prompt","type":"textarea"},{"key":"image1","type":"image"}]
+        v1 = WorkflowVersion(workflow_id=wf.id,version=1,api_json={},param_schema=schema)
+        v2 = WorkflowVersion(workflow_id=wf.id,version=2,api_json={},param_schema=schema)
+        db.add_all([v1,v2]);db.flush()
+        wf.current_version_id=v2.id
+        db.add(Setting(key="gallery_workflow",value={
+            "workflow_version_id":v1.id,"prompt_key":"prompt","mapping":{"portrait":"image1"}}))
+        db.flush()
+        assert [row["id"] for row in workflows(admin,db)] == [v2.id]
+        pinned = config(admin,db,"all")
+        assert pinned["workflow_version_id"] == v1.id and pinned["name"] == "参考生图"

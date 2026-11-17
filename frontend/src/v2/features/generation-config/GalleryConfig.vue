@@ -14,7 +14,11 @@ async function load(){
   try {
     list.value=(await http.get(url+'/workflows',{baseURL:''})).data
     const c=(await http.get(url+'/config',{baseURL:'',params:{mode:mode.value}})).data
-    if(c){id.value=c.workflow_version_id;prompt.value=c.prompt_key;mapping.value=c.mapping}
+    if(c){
+      const bound=list.value.some(w=>w.id===c.workflow_version_id)
+      if(bound){id.value=c.workflow_version_id;prompt.value=c.prompt_key;mapping.value=c.mapping}
+      else notice.value='原配置绑定的工作流版本已不是最新版本，请重新选择并发布'
+    }
   } catch{notice.value='读取配置失败'} finally{loading.value=false}
 }
 async function save(){
