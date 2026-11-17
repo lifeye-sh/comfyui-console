@@ -8,7 +8,8 @@ import { disconnectWs } from '@/ws/client'
 import GlassDrawer from '@/v2/components/GlassDrawer.vue'
 import V2Button from '@/v2/components/V2Button.vue'
 import { buildV2Menu, filterV2Menu, type GenerationMenu, type V2MenuItem } from '@/v2/app/menu'
-import { setUiPreference } from '@/v2/app/featureFlags'
+import { setUiPreference, isAIAssistantEnabled } from '@/v2/app/featureFlags'
+import AssistantOrb from '@/v2/features/assistant/AssistantOrb.vue'
 import '@/v2/styles/base.css'
 
 const route = useRoute()
@@ -112,6 +113,7 @@ function logout() { disconnectWs(); auth.logout(); router.push('/login') }
     <GlassDrawer :open="mobileGenerationOpen" title="选择生成类型" @close="mobileGenerationOpen = false">
       <div class="generation-list"><section v-for="group in generationItems" :key="group.key"><h3>{{ group.label }}</h3><button v-for="item in group.children||[]" :key="item.key" :disabled="!item.to" @click="navigate(item); mobileGenerationOpen = false"><span><StudioIcon :name="navIcon(group.key)"/></span><div><strong>{{ item.label }}</strong><small>创建新的生成任务</small></div><b><StudioIcon name="chevron"/></b></button></section></div>
     </GlassDrawer>
+    <AssistantOrb v-if="isAIAssistantEnabled()" />
   </div>
 </template>
 

@@ -46,3 +46,10 @@ export function isShortDramaEnabled(): boolean {
 export function isV3DirectorEnabled(): boolean {
   return isShortDramaEnabled() && envFlag(import.meta.env.VITE_V3_DIRECTOR_ENABLED, false)
 }
+
+/**
+ * V4.1 AI 助手（Iris）。默认关闭；后端 /api/v2/assistant 关闭时前端请求以 404 兜底。
+ */
+export function isAIAssistantEnabled(): boolean {
+  return isV2Enabled() && envFlag(import.meta.env.VITE_AI_ASSISTANT_ENABLED, false)
+}

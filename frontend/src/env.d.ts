@@ -5,6 +5,8 @@ interface ImportMetaEnv {
   readonly VITE_UI_V2_ROLLOUT_PERCENT?: string
   readonly VITE_UI_V2_DEFAULT?: string
   readonly VITE_UI_V2_1_SHORT_DRAMA_ENABLED?: string
+  readonly VITE_V3_DIRECTOR_ENABLED?: string
+  readonly VITE_AI_ASSISTANT_ENABLED?: string
 }
 
 interface ImportMeta {

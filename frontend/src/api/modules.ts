@@ -1,4 +1,4 @@
-import { http } from './client'
+import { getAccessToken, http } from './client'
 
 export const authApi = {
   login: (username: string, password: string) =>
@@ -8,6 +8,169 @@ export const authApi = {
 
 export const dashboardApi = {
   summary: () => http.get('/dashboard/summary').then((r) => r.data),
+}
+
+/**
+ * V4.1 AI 助手（Iris）。A 期骨架：meta 探测 + 会话列表；B 期接入消息与 SSE。
+ */
+export type AssistantMeta = {
+  enabled: boolean
+  tools_level: string
+  plan_max_steps: number
+  plan_wait_timeout_min: number
+  rate_limit_per_hour?: number
+}
+export type AssistantUsage = {
+  turns_used: number
+  limit_per_hour: number
+  window?: string
+}
+export type AssistantConversation = {
+  id: number
+  title: string
+  status: string
+  last_message_at: string | null
+  created_at: string
+  updated_at: string
+}
+export type AssistantMessage = {
+  id: number
+  role: 'user' | 'assistant' | 'system'
+  content: string
+  meta: Record<string, unknown>
+  created_at: string | null
+}
+export type AssistantToolTrace = {
+  name: string
+  status: 'ok' | 'error'
+  summary?: string
+  elapsed_ms?: number
+}
+
+/** SSE 事件（POST /conversations/{id}/messages，docs/v4 §5.4）。 */
+export type AssistantActionPayload = {
+  action_id: number
+  type: string
+  payload: { draft?: Record<string, unknown>; result?: Record<string, unknown>; [key: string]: unknown }
+  status: string
+  expires_at: string | null
+}
+export type AssistantActionConfirmResult = { batch_id: number; task_ids: number[]; enqueued?: number }
+/** D 期计划单（docs/v4 §3.5 计划卡）。 */
+export type AssistantPlanStep = {
+  step_no: number
+  step_type: string
+  tool?: string | null
+  title: string
+  status: string
+  result?: { error?: string; action_id?: number; awaiting_confirmation?: boolean; [key: string]: unknown } | null
+}
+export type AssistantPlanPayload = {
+  plan_id: number
+  goal: string
+  status: string
+  failure_policy: string
+  steps: AssistantPlanStep[]
+}
+export type AssistantSseHandler = {
+  onMeta?: (data: { conversation_id: number; model: string; turns_used?: number }) => void
+  onTool?: (data: AssistantToolTrace) => void
+  onAction?: (data: AssistantActionPayload) => void
+  onPlan?: (data: AssistantPlanPayload) => void
+  onToken?: (data: { delta: string }) => void
+  onDone?: (data: { finish_reason: string; payload: { message: AssistantMessage; trace: AssistantToolTrace[] } }) => void
+  onError?: (data: { code: string; message: string }) => void
+}
+
+/**
+ * 发送一条用户消息并按 SSE 解析（fetch + ReadableStream，docs/v4 §4/§5.4；
+ * 断线或异常时抛错由调用方展示）。
+ */
+export async function streamAssistantMessage(
+  conversationId: number,
+  body: { content: string; context_page?: string },
+  handler: AssistantSseHandler,
+  signal?: AbortSignal,
+): Promise<void> {
+  const token = getAccessToken()
+  const resp = await fetch(`/api/v2/assistant/conversations/${conversationId}/messages`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify(body),
+    signal,
+  })
+  if (!resp.ok || !resp.body) {
+    let message = `HTTP ${resp.status}`
+    try {
+      const detail = await resp.json()
+      message = detail?.detail ?? message
+    } catch {
+      /* keep status text */
+    }
+    throw new Error(message)
+  }
+  const reader = resp.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    let sep: number
+    while ((sep = buffer.indexOf('\n\n')) >= 0) {
+      const block = buffer.slice(0, sep)
+      buffer = buffer.slice(sep + 2)
+      const lines = block.split('\n')
+      const event = (lines.find((l) => l.startsWith('event: ')) ?? '').slice(7)
+      const dataLine = lines.find((l) => l.startsWith('data: ')) ?? ''
+      if (!event || !dataLine) continue
+      try {
+        const data = JSON.parse(dataLine.slice(6))
+        if (event === 'meta') handler.onMeta?.(data)
+        else if (event === 'tool') handler.onTool?.(data)
+        else if (event === 'action') handler.onAction?.(data)
+        else if (event === 'plan') handler.onPlan?.(data)
+        else if (event === 'token') handler.onToken?.(data)
+        else if (event === 'done') handler.onDone?.(data)
+        else if (event === 'error') handler.onError?.(data)
+      } catch {
+        /* 忽略不完整 JSON 块 */
+      }
+    }
+  }
+}
+
+export const assistantApi = {
+  meta: () => http.get('/assistant/meta', { baseURL: '/api/v2' }).then((r) => r.data as AssistantMeta),
+  conversations: (params?: Record<string, unknown>) =>
+    http.get('/assistant/conversations', { baseURL: '/api/v2', params }).then((r) => r.data as AssistantConversation[]),
+  createConversation: (title: string) =>
+    http.post('/assistant/conversations', { title }, { baseURL: '/api/v2' }).then((r) => r.data as AssistantConversation),
+  messages: (conversationId: number, params?: Record<string, unknown>) =>
+    http
+      .get(`/assistant/conversations/${conversationId}/messages`, { baseURL: '/api/v2', params })
+      .then((r) => r.data as AssistantMessage[]),
+  getAction: (actionId: number) =>
+    http.get(`/assistant/actions/${actionId}`, { baseURL: '/api/v2' }).then((r) => r.data as AssistantActionPayload & { id: number }),
+  confirmAction: (actionId: number) =>
+    http
+      .post(`/assistant/actions/${actionId}/confirm`, {}, { baseURL: '/api/v2' })
+      .then((r) => r.data as AssistantActionConfirmResult),
+  cancelAction: (actionId: number) =>
+    http
+      .post(`/assistant/actions/${actionId}/cancel`, {}, { baseURL: '/api/v2' })
+      .then((r) => r.data as { status: string }),
+  getPlan: (planId: number) =>
+    http.get(`/assistant/plans/${planId}`, { baseURL: '/api/v2' }).then((r) => r.data as AssistantPlanPayload & { current_step: number }),
+  planAction: (planId: number, op: 'start' | 'pause' | 'resume' | 'cancel') =>
+    http.post(`/assistant/plans/${planId}/${op}`, {}, { baseURL: '/api/v2' }).then((r) => r.data as { id: number; status: string }),
+  usage: () => http.get('/assistant/usage', { baseURL: '/api/v2' }).then((r) => r.data as AssistantUsage),
+  archiveConversation: (conversationId: number) =>
+    http.delete(`/assistant/conversations/${conversationId}`, { baseURL: '/api/v2' }).then((r) => r.data as AssistantConversation),
 }
 
 export type ShortDramaStatus = {
