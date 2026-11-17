@@ -1,0 +1,19 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "baseUrl": "..",
+    "typeRoots": ["../.dsh-tmp/typescript/node_modules/@types"],
+    "types": ["node"],
+    "paths": {
+      "@/*": ["frontend/src/*"],
+      "vue": ["./.dsh-tmp/typescript/node_modules/vue"],
+      "axios": ["./.dsh-tmp/typescript/node_modules/axios"],
+      "pinia": ["./.dsh-tmp/typescript/node_modules/pinia"],
+      "vue-router": ["./.dsh-tmp/typescript/node_modules/vue-router"],
+      "naive-ui": ["./.dsh-tmp/typescript/node_modules/naive-ui"],
+      "vite/client": ["./.dsh-tmp/typescript/node_modules/vite/client.d.ts"]
+    }
+  },
+  "include": ["src/**/*.ts", "src/**/*.d.ts", "src/**/*.vue", "vite.config.ts"]
+}

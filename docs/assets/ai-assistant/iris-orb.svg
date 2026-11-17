@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" width="160" height="160" role="img" aria-labelledby="irisTitle irisDesc">
+  <title id="irisTitle">Iris（小映）· ComfyUI Console AI 助手形象</title>
+  <desc id="irisDesc">一枚悬浮的玻璃态镜头球，内部是缓慢旋转的薄荷青光圈与两枚柔和眼神光，外圈为低频呼吸的辉光。</desc>
+
+  <defs>
+    <radialGradient id="irisGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#a7d8d1" stop-opacity=".55"/>
+      <stop offset="52%" stop-color="#69c7ff" stop-opacity=".18"/>
+      <stop offset="100%" stop-color="#69c7ff" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="irisCore" cx="38%" cy="30%" r="78%">
+      <stop offset="0%" stop-color="#eafffb"/>
+      <stop offset="26%" stop-color="#a7d8d1"/>
+      <stop offset="62%" stop-color="#5fa6c9"/>
+      <stop offset="100%" stop-color="#1d2b32"/>
+    </radialGradient>
+
+    <radialGradient id="irisShell" cx="42%" cy="34%" r="72%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity=".18"/>
+      <stop offset="48%" stop-color="#a7d8d1" stop-opacity=".06"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity=".22"/>
+    </radialGradient>
+
+    <filter id="irisSoft" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="3.2"/>
+    </filter>
+    <filter id="irisEye" x="-120%" y="-120%" width="340%" height="340%">
+      <feGaussianBlur stdDeviation="1.4"/>
+    </filter>
+
+    <style>
+      .iris-glow { animation: iris-breathe 4.2s ease-in-out infinite; transform-origin: 80px 84px; }
+      .iris-aperture { animation: iris-spin 12s linear infinite; transform-origin: 80px 84px; }
+      .iris-aperture--slow { animation-duration: 18s; animation-direction: reverse; }
+      .iris-eyes { animation: iris-look 6s ease-in-out infinite; transform-origin: 80px 84px; }
+      @keyframes iris-spin { to { transform: rotate(360deg); } }
+      @keyframes iris-breathe { 0%,100% { opacity:.42; transform: scale(1); } 50% { opacity:.62; transform: scale(1.04); } }
+      @keyframes iris-look { 0%,42%,100% { transform: translateY(0); } 52%,72% { transform: translateY(-1.6px); } }
+      @media (prefers-reduced-motion: reduce) {
+        .iris-glow, .iris-aperture, .iris-eyes { animation: none; }
+      }
+    </style>
+  </defs>
+
+  <!-- 外辉光 -->
+  <circle class="iris-glow" cx="80" cy="84" r="62" fill="url(#irisGlow)"/>
+
+  <!-- 玻璃壳 -->
+  <circle cx="80" cy="84" r="46" fill="#1b2124" fill-opacity=".9"/>
+  <circle cx="80" cy="84" r="46" fill="url(#irisShell)" stroke="#a7d8d1" stroke-opacity=".38" stroke-width="1.2"/>
+
+  <!-- 镜头球核 -->
+  <circle cx="80" cy="84" r="34" fill="url(#irisCore)"/>
+
+  <!-- 光圈叶片（两圈反向旋转的弧） -->
+  <g class="iris-aperture" fill="none" stroke="#a7d8d1" stroke-opacity=".92" stroke-width="2.6" stroke-linecap="round">
+    <path d="M 80 58 A 26 26 0 0 1 102.5 69.2"/>
+    <path d="M 100.2 96.9 A 26 26 0 0 1 73.4 109.3"/>
+    <path d="M 57.6 100.4 A 26 26 0 0 1 57.5 67.6"/>
+  </g>
+  <g class="iris-aperture iris-aperture--slow" fill="none" stroke="#69c7ff" stroke-opacity=".55" stroke-width="1.4" stroke-linecap="round">
+    <path d="M 80 48 A 36 36 0 0 1 110.4 64.6"/>
+    <path d="M 108.1 104.2 A 36 36 0 0 1 70.6 119.4"/>
+    <path d="M 50.5 105.6 A 36 36 0 0 1 50.4 62.4"/>
+  </g>
+
+  <!-- 眼神光 -->
+  <g class="iris-eyes">
+    <ellipse cx="71.4" cy="82" rx="4.6" ry="4.2" fill="#f4fffd" filter="url(#irisEye)" opacity=".9"/>
+    <ellipse cx="88.6" cy="82" rx="4.6" ry="4.2" fill="#f4fffd" filter="url(#irisEye)" opacity=".9"/>
+    <ellipse cx="71.4" cy="82" rx="2.6" ry="2.4" fill="#ffffff"/>
+    <ellipse cx="88.6" cy="82" rx="2.6" ry="2.4" fill="#ffffff"/>
+    <circle cx="72.6" cy="80.8" r=".9" fill="#a7d8d1"/>
+    <circle cx="89.8" cy="80.8" r=".9" fill="#a7d8d1"/>
+  </g>
+
+  <!-- 高光与底光 -->
+  <path d="M 60 62 A 30 30 0 0 1 92 58" fill="none" stroke="#ffffff" stroke-opacity=".55" stroke-width="2.4" stroke-linecap="round" filter="url(#irisSoft)"/>
+  <ellipse cx="80" cy="112" rx="18" ry="3.4" fill="#69c7ff" opacity=".28" filter="url(#irisSoft)"/>
+</svg>
