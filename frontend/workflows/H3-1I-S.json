@@ -1,0 +1,589 @@
+{
+  "36": {
+    "inputs": {
+      "vae_name": "minimax\\minimax_h3_video_vae_fp16.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "加载VAE"
+    }
+  },
+  "37": {
+    "inputs": {
+      "vae_name": "minimax\\minimax_h3_audio_vae_fp32.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "加载VAE"
+    }
+  },
+  "38": {
+    "inputs": {
+      "clip_name": "minimax\\qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+      "type": "minimax",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "加载CLIP"
+    }
+  },
+  "51": {
+    "inputs": {
+      "image": "CHR-A01-叶秋-v2.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "1.图"
+    }
+  },
+  "115": {
+    "inputs": {
+      "samples": [
+        "144",
+        1
+      ],
+      "vae": [
+        "37",
+        0
+      ]
+    },
+    "class_type": "VAEDecodeAudio",
+    "_meta": {
+      "title": "VAE解码（音频）"
+    }
+  },
+  "116": {
+    "inputs": {
+      "samples": [
+        "144",
+        1
+      ],
+      "vae": [
+        "36",
+        0
+      ]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "VAE解码"
+    }
+  },
+  "139": {
+    "inputs": {
+      "av_latent": [
+        "226",
+        1
+      ]
+    },
+    "class_type": "LTXVSeparateAVLatent",
+    "_meta": {
+      "title": "LTXV分离音视频潜空间"
+    }
+  },
+  "140": {
+    "inputs": {
+      "model_name": "minimax_h3_latent_upscaler_3d_fp16.safetensors",
+      "mode": "scale by multiplier",
+      "mode.scale": [
+        "283",
+        0
+      ],
+      "align": 32,
+      "enable_chunking": "cuda",
+      "device": "cuda",
+      "precision": "bf16",
+      "latent": [
+        "139",
+        0
+      ]
+    },
+    "class_type": "MinimaxH3LatentUpscaler3D",
+    "_meta": {
+      "title": "Minimax H3 Latent Upscaler (3D)"
+    }
+  },
+  "142": {
+    "inputs": {
+      "video_latent": [
+        "140",
+        0
+      ],
+      "audio_latent": [
+        "139",
+        1
+      ]
+    },
+    "class_type": "LTXVConcatAVLatent",
+    "_meta": {
+      "title": "LTXVConcatAVLatent"
+    }
+  },
+  "144": {
+    "inputs": {
+      "noise": [
+        "256",
+        0
+      ],
+      "guider": [
+        "223",
+        0
+      ],
+      "sampler": [
+        "255",
+        0
+      ],
+      "sigmas": [
+        "289",
+        1
+      ],
+      "latent_image": [
+        "142",
+        0
+      ]
+    },
+    "class_type": "SamplerCustomAdvanced",
+    "_meta": {
+      "title": "自定义采样器（高级）"
+    }
+  },
+  "192": {
+    "inputs": {
+      "unet_name": "minimax\\Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "UNet加载器"
+    }
+  },
+  "214": {
+    "inputs": {
+      "frame_rate": 24,
+      "loop_count": 0,
+      "filename_prefix": "AIGCTYD2",
+      "format": "video/h264-mp4",
+      "pix_fmt": "yuv420p",
+      "crf": 19,
+      "save_metadata": true,
+      "trim_to_audio": false,
+      "pingpong": false,
+      "save_output": true,
+      "images": [
+        "116",
+        0
+      ],
+      "audio": [
+        "115",
+        0
+      ]
+    },
+    "class_type": "VHS_VideoCombine",
+    "_meta": {
+      "title": "Video Combine 🎥🅥🅗🅢"
+    }
+  },
+  "223": {
+    "inputs": {
+      "model": [
+        "355",
+        0
+      ],
+      "conditioning": [
+        "265",
+        0
+      ]
+    },
+    "class_type": "BasicGuider",
+    "_meta": {
+      "title": "基本引导器"
+    }
+  },
+  "226": {
+    "inputs": {
+      "noise": [
+        "256",
+        0
+      ],
+      "guider": [
+        "223",
+        0
+      ],
+      "sampler": [
+        "255",
+        0
+      ],
+      "sigmas": [
+        "289",
+        0
+      ],
+      "latent_image": [
+        "265",
+        1
+      ]
+    },
+    "class_type": "SamplerCustomAdvanced",
+    "_meta": {
+      "title": "自定义采样器（高级）"
+    }
+  },
+  "250": {
+    "inputs": {
+      "expression": "max(5, round(a * 24)) + (5 - (max(5, round(a * 24)) % 17)) % 17",
+      "values.a": [
+        "259",
+        0
+      ]
+    },
+    "class_type": "ComfyMathExpression",
+    "_meta": {
+      "title": "数学表达式"
+    }
+  },
+  "252": {
+    "inputs": {
+      "aspect_ratio": "9:16 (Portrait Widescreen)",
+      "megapixels": 0.4,
+      "multiple": 32
+    },
+    "class_type": "ResolutionSelector",
+    "_meta": {
+      "title": "2.分辨率选择器"
+    }
+  },
+  "253": {
+    "inputs": {
+      "samples": [
+        "226",
+        1
+      ],
+      "vae": [
+        "36",
+        0
+      ]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "VAE解码"
+    }
+  },
+  "254": {
+    "inputs": {
+      "samples": [
+        "226",
+        1
+      ],
+      "vae": [
+        "37",
+        0
+      ]
+    },
+    "class_type": "VAEDecodeAudio",
+    "_meta": {
+      "title": "VAE解码（音频）"
+    }
+  },
+  "255": {
+    "inputs": {
+      "sampler_name": "euler"
+    },
+    "class_type": "KSamplerSelect",
+    "_meta": {
+      "title": "K采样器选择"
+    }
+  },
+  "256": {
+    "inputs": {
+      "noise_seed": 454079823019623
+    },
+    "class_type": "RandomNoise",
+    "_meta": {
+      "title": "随机噪波"
+    }
+  },
+  "259": {
+    "inputs": {
+      "value": 15
+    },
+    "class_type": "PrimitiveFloat",
+    "_meta": {
+      "title": "3.视频时长（秒）"
+    }
+  },
+  "261": {
+    "inputs": {
+      "scheduler": "beta",
+      "steps": 12,
+      "denoise": 1,
+      "model": [
+        "355",
+        0
+      ]
+    },
+    "class_type": "BasicScheduler",
+    "_meta": {
+      "title": "基本调度器"
+    }
+  },
+  "263": {
+    "inputs": {
+      "text": "subject_definitions:\n<Subject 1> is Ye Qiu from <Picture 1>, preserving his exact 18-year-old identity, black hair, lean build, and red-charcoal-gold team tracksuit.\n<Subject 2> is Su Mucheng from <Picture 2>, preserving her exact 15-year-old identity, warm-brown hair, orange jacket, cream hoodie, dark jeans, and white sneakers.\n<Subject 3> is Wu Xuefeng from <Picture 3>, preserving his exact 23-year-old broader face, short black hair, warm steady eyes, mature build, and team tracksuit.\n<Subject 4> is the award arena from <Picture 4>, preserving the central black stage, broad gold-edged stairs, crimson vertical lights, dark audience seating, and stage-left tunnel opening.\n<Subject 5> is the championship trophy and Wu Xuefeng action sequence from <Picture 5>, preserving the trophy's black stone base, silver twin wings, muted-gold spear core, crimson accent, exact proportions, two-handed grip, and receiving-to-overhead-lift mechanics.\n\nsummary:\n[reference generation] A fifteen-second vertical arena reveal moves from a light-hearted release of the embrace to <Subject 1> and <Subject 2> walking hand in hand to the tunnel threshold. A host announces the champion while <Subject 3> raises <Subject 5> and acknowledges them from the stage.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1], [Shot 2], [Shot 4]): fully_preserved - exact identity, age, hair, and uniform.\n<Subject 2> (appears in [Shot 1], [Shot 2], [Shot 4]): fully_preserved - exact identity, age, hair, and casual outfit.\n<Subject 3> (appears in [Shot 3], [Shot 4]): fully_preserved - exact identity, mature proportions, and uniform.\n<Subject 4> (appears in [Shot 2], [Shot 3], [Shot 4]): fully_preserved - stage, stairs, tunnel position, lighting, and audience layout.\n<Subject 5> (appears in [Shot 3], [Shot 4]): fully_preserved - exact trophy shape, material, scale and color, with the correct two-handed grip, lift path, and overhead balance.\n\ndetailed_description:\nPhotorealistic Chinese esports-event cinematography, vertical 9:16, moving from intimate tunnel shadow into bright arena scale without reversing screen direction.\n[Shot 1] A medium two-shot in the tunnel shows <Subject 1> quickly loosening his arms. <Subject 2> does not step away; she takes one breath, then they exchange a relieved small smile. Their hands find each other naturally at waist height.\n[Shot 2] At 00:04.000, the camera moves behind them in a slow tracking shot. <Subject 2> remains on the left and <Subject 1> on the right as they walk hand in hand toward <Subject 4>, their relative height matching their individual character references. They stop exactly at the dark-to-light threshold, keeping their joined hands visible. A resonant adult male host (S1) speaks through the arena public-address system, <d>[Chinese] 荣耀联盟首赛季冠军是——嘉世战队！</d>\n[Shot 3] At 00:08.000, the camera cuts to a frontal wide shot of the award stage. <Subject 3> follows the receiving motion in <Subject 5>, lifting the trophy from chest height to fully overhead. The silver wings catch the warm spotlights; team members behind him celebrate without blocking his body.\n[Shot 4] At 00:12.000, the camera cuts closer to <Subject 3>. He looks past the crowd toward the stage-left tunnel and tips the raised trophy a few degrees in that direction without losing balance. The shot cuts to <Subject 1> at the threshold raising one free hand in reply, giving a small smile and a restrained head shake that means he will not step into the spotlight. <Subject 2> remains beside him holding his other hand.\n\noverall_soundscape:\nThe arena public-address voice carries a realistic reverberant tail. The crowd erupts immediately after “嘉世战队,” joined by applause, seat movement, distant team cheers, a faint metallic trophy sound, and soft tunnel footsteps.\n\nnon_diegetic_music:\nPiano and sustained strings rise gradually beneath the announcement, adding a restrained low drum pulse only when the trophy reaches full height.\n\n"
+    },
+    "class_type": "Text",
+    "_meta": {
+      "title": "1.提示词"
+    }
+  },
+  "264": {
+    "inputs": {
+      "frame_rate": 24,
+      "loop_count": 0,
+      "filename_prefix": "AIGCTYD1",
+      "format": "video/h264-mp4",
+      "pix_fmt": "yuv420p",
+      "crf": 19,
+      "save_metadata": true,
+      "trim_to_audio": false,
+      "pingpong": false,
+      "save_output": false,
+      "images": [
+        "253",
+        0
+      ],
+      "audio": [
+        "254",
+        0
+      ]
+    },
+    "class_type": "VHS_VideoCombine",
+    "_meta": {
+      "title": "Video Combine 🎥🅥🅗🅢"
+    }
+  },
+  "265": {
+    "inputs": {
+      "prompt": [
+        "263",
+        0
+      ],
+      "width": [
+        "252",
+        0
+      ],
+      "height": [
+        "252",
+        1
+      ],
+      "length": [
+        "250",
+        1
+      ],
+      "ref_image_size": "max",
+      "clip": [
+        "355",
+        1
+      ],
+      "vae": [
+        "36",
+        0
+      ],
+      "audio_vae": [
+        "37",
+        0
+      ],
+      "ref_images.ref_image_0": [
+        "51",
+        0
+      ]
+    },
+    "class_type": "MiniMaxH3ReferenceToVideo",
+    "_meta": {
+      "title": "MiniMax H3 Reference to Video"
+    }
+  },
+  "283": {
+    "inputs": {
+      "value": 1.5000000000000002
+    },
+    "class_type": "easy float",
+    "_meta": {
+      "title": "浮点数"
+    }
+  },
+  "289": {
+    "inputs": {
+      "step": 8,
+      "sigmas": [
+        "261",
+        0
+      ]
+    },
+    "class_type": "SplitSigmas",
+    "_meta": {
+      "title": "分离Sigma"
+    }
+  },
+  "307": {
+    "inputs": {},
+    "class_type": "忽略多组孤海",
+    "_meta": {
+      "title": "忽略多组 孤海"
+    }
+  },
+  "308": {
+    "inputs": {},
+    "class_type": "忽略多组孤海",
+    "_meta": {
+      "title": "忽略多组 孤海"
+    }
+  },
+  "309": {
+    "inputs": {},
+    "class_type": "忽略多组孤海",
+    "_meta": {
+      "title": "忽略多组 孤海"
+    }
+  },
+  "310": {
+    "inputs": {},
+    "class_type": "忽略多组孤海",
+    "_meta": {
+      "title": "忽略多组 孤海"
+    }
+  },
+  "349": {
+    "inputs": {
+      "attention": "pytorch attention",
+      "model": [
+        "362",
+        0
+      ]
+    },
+    "class_type": "ModelAttentionBackend",
+    "_meta": {
+      "title": "ModelAttentionBackend"
+    }
+  },
+  "355": {
+    "inputs": {
+      "lora_01": "minimax\\minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors",
+      "strength_01": 1,
+      "lora_02": "None",
+      "strength_02": 1,
+      "lora_03": "None",
+      "strength_03": 1,
+      "lora_04": "None",
+      "strength_04": 1,
+      "model": [
+        "360",
+        0
+      ],
+      "clip": [
+        "38",
+        0
+      ]
+    },
+    "class_type": "Lora Loader Stack (rgthree)",
+    "_meta": {
+      "title": "Lora Loader Stack (rgthree)"
+    }
+  },
+  "360": {
+    "inputs": {
+      "tau": 1.3,
+      "start_percent": 0.2,
+      "end_percent": 0.9,
+      "min_tokens": 4096,
+      "int8_qk": true,
+      "sink_conditioning": "exact_kv_and_rows",
+      "morton": false,
+      "morton_curve": "2d_frame",
+      "int8_pv": true,
+      "verbose": false,
+      "use_tma": false,
+      "dense_blocks": "",
+      "model": [
+        "349",
+        0
+      ]
+    },
+    "class_type": "SolAttnPatch",
+    "_meta": {
+      "title": "Patch Sol-Attn"
+    }
+  },
+  "362": {
+    "inputs": {
+      "chunks": 4,
+      "seq_threshold": 4096,
+      "model": [
+        "192",
+        0
+      ]
+    },
+    "class_type": "MiniMaxChunkFeedForward",
+    "_meta": {
+      "title": "LOW VRAM"
+    }
+  },
+  "364": {
+    "inputs": {
+      "offload_model": true,
+      "offload_cache": true,
+      "anything": [
+        "116",
+        0
+      ]
+    },
+    "class_type": "VRAMCleanup",
+    "_meta": {
+      "title": "🎈VRAM-Cleanup"
+    }
+  },
+  "365": {
+    "inputs": {
+      "clean_file_cache": true,
+      "clean_processes": true,
+      "clean_dlls": true,
+      "retry_times": 3,
+      "anything": [
+        "364",
+        0
+      ]
+    },
+    "class_type": "RAMCleanup",
+    "_meta": {
+      "title": "🎈RAM-Cleanup"
+    }
+  },
+  "366": {
+    "inputs": {
+      "offload_model": true,
+      "offload_cache": true,
+      "anything": [
+        "253",
+        0
+      ]
+    },
+    "class_type": "VRAMCleanup",
+    "_meta": {
+      "title": "🎈VRAM-Cleanup"
+    }
+  },
+  "367": {
+    "inputs": {
+      "clean_file_cache": true,
+      "clean_processes": true,
+      "clean_dlls": true,
+      "retry_times": 3,
+      "anything": [
+        "366",
+        0
+      ]
+    },
+    "class_type": "RAMCleanup",
+    "_meta": {
+      "title": "🎈RAM-Cleanup"
+    }
+  }
+}

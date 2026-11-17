@@ -107,41 +107,11 @@
       "title": "Seed (rgthree)"
     }
   },
-  "9": {
-    "inputs": {
-      "PowerLoraLoaderHeaderWidget": {
-        "type": "PowerLoraLoaderHeaderWidget"
-      },
-      "lora_1": {
-        "on": true,
-        "lora": "(ZIT)_Midjourney_Luneva_Cinematic_v1_r128.safetensors",
-        "strength": 0.2
-      },
-      "lora_2": {
-        "on": true,
-        "lora": "huolinger\\huolinger2_zimage_lora_v1_000015000.safetensors",
-        "strength": 0.85
-      },
-      "➕ Add Lora": "",
-      "model": [
-        "29",
-        0
-      ],
-      "clip": [
-        "34",
-        0
-      ]
-    },
-    "class_type": "Power Lora Loader (rgthree)",
-    "_meta": {
-      "title": "Power Lora Loader (rgthree)"
-    }
-  },
   "10": {
     "inputs": {
       "width": 1024,
       "height": 1792,
-      "batch_size": 4
+      "batch_size": 2
     },
     "class_type": "EmptyLatentImage",
     "_meta": {
@@ -184,7 +154,7 @@
         0
       ],
       "text2": [
-        "16",
+        "82:45",
         0
       ]
     },
@@ -195,7 +165,7 @@
   },
   "14": {
     "inputs": {
-      "text": "an asian young woman"
+      "text": ""
     },
     "class_type": "CR Text",
     "_meta": {
@@ -240,7 +210,7 @@
   },
   "16": {
     "inputs": {
-      "text": "on balcony railing, legs spread, risky outdoor pose, pussy visible, exhibitionist thrill, photorealistic, 8k"
+      "text": "Long hair, Asian, young woman  \nLoose hooded sweatshirt,  \nLoose cargo pants,  \nHigh-toss sneakers,  \n baseball cap,  \ncrossbody bag,  \nstreet-style layering,  \nloose cargo hood,  \ntrendy street style."
     },
     "class_type": "CR Text",
     "_meta": {
@@ -327,7 +297,7 @@
         0
       ],
       "text2": [
-        "16",
+        "82:45",
         0
       ]
     },
@@ -354,7 +324,7 @@
   },
   "26": {
     "inputs": {
-      "text": "explicit, masterpiece, best quality,absurdres, amazing quality,very aesthetic, highres, absurdres,\n1girl,an asian young woman,long dark brown hair,medium breasts,\n\n"
+      "text": "masterpiece, best quality,absurdres, amazing quality,very aesthetic, highres, absurdres,\n"
     },
     "class_type": "CR Text",
     "_meta": {
@@ -416,8 +386,9 @@
   "31": {
     "inputs": {
       "shift": 2,
+      "sampling": "flow",
       "model": [
-        "9",
+        "83",
         0
       ]
     },
@@ -429,6 +400,7 @@
   "32": {
     "inputs": {
       "shift": 3,
+      "sampling": "flow",
       "model": [
         "28",
         0
@@ -498,6 +470,137 @@
     "class_type": "VAEEncode",
     "_meta": {
       "title": "VAE编码"
+    }
+  },
+  "39": {
+    "inputs": {
+      "text": "explicit, masterpiece, best quality,absurdres, amazing quality,very aesthetic, highres, absurdres,\n1girl,an asian young woman,long dark brown hair,medium breasts,\n\n"
+    },
+    "class_type": "CR Text",
+    "_meta": {
+      "title": "🔤 CR Text"
+    }
+  },
+  "83": {
+    "inputs": {
+      "PowerLoraLoaderHeaderWidget": {
+        "type": "PowerLoraLoaderHeaderWidget"
+      },
+      "lora_1": {
+        "on": true,
+        "lora": "(ZIT)_Midjourney_Luneva_Cinematic_v1_r128.safetensors",
+        "strength": 0.2
+      },
+      "lora_2": {
+        "on": true,
+        "lora": "huolinger\\huolinger2_zimage_lora_v1_000015000.safetensors",
+        "strength": 0.75
+      },
+      "➕ Add Lora": "",
+      "model": [
+        "29",
+        0
+      ],
+      "clip": [
+        "34",
+        0
+      ]
+    },
+    "class_type": "Power Lora Loader (rgthree)",
+    "_meta": {
+      "title": "Power Lora Loader (rgthree)"
+    }
+  },
+  "82:41": {
+    "inputs": {
+      "switch": true,
+      "on_false": [
+        "82:44",
+        0
+      ],
+      "on_true": [
+        "82:42",
+        0
+      ]
+    },
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "切换"
+    }
+  },
+  "82:42": {
+    "inputs": {
+      "text": "翻译成英文"
+    },
+    "class_type": "CR Text",
+    "_meta": {
+      "title": "🔤 CR Text"
+    }
+  },
+  "82:43": {
+    "inputs": {
+      "模型系列": "Qwen3.5-VL",
+      "主模型": "Qwen3.5-0.8B-UD-Q4_K_XL.gguf",
+      "视觉投影mmproj": "无",
+      "启用思考": false,
+      "保留历史think": false,
+      "上下文长度": 8192,
+      "GPU层数": -1,
+      "KV缓存K类型": "默认(F16)",
+      "KV缓存V类型": "默认(F16)",
+      "MoE专家上CPU": false,
+      "前N层专家上CPU": 0,
+      "Qwen3.8推理强度": "low",
+      "MTP推测解码": "关闭",
+      "MTP草稿token数": 2,
+      "Flash Attention": "不开启",
+      "MTP草稿模型": "无"
+    },
+    "class_type": "QwenTE_ModelLoader",
+    "_meta": {
+      "title": "Qwen llama TE 模型加载器"
+    }
+  },
+  "82:44": {
+    "inputs": {
+      "text": "翻译成中文"
+    },
+    "class_type": "CR Text",
+    "_meta": {
+      "title": "🔤 CR Text"
+    }
+  },
+  "82:45": {
+    "inputs": {
+      "输入模式": "文本",
+      "提示词": [
+        "16",
+        0
+      ],
+      "系统提示词": [
+        "82:41",
+        0
+      ],
+      "最多帧数": 24,
+      "最大边长": 1024,
+      "最大生成token": 8192,
+      "温度": 0.7,
+      "top_p": 0.9,
+      "top_k": 20,
+      "重复惩罚": 1,
+      "频率惩罚": 0,
+      "存在惩罚": 0,
+      "seed": 265494519565241,
+      "输出think块": false,
+      "生成后自动卸载模型": true,
+      "qwen模型": [
+        "82:43",
+        0
+      ]
+    },
+    "class_type": "QwenTE_ImageInfer",
+    "_meta": {
+      "title": "Qwen llama TE 图像推理"
     }
   }
 }

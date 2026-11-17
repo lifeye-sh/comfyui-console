@@ -17,6 +17,13 @@ dist/
 .vite/
 *.tsbuildinfo
 
+# Playwright / local verification artifacts
+.playwright-cli/
+/frontend/output/
+/_archive/
+
+# Local media samples
+/.dsh-tmp/
 # Local media samples
 /frontend/*.mp4
 /frontend/*.mov

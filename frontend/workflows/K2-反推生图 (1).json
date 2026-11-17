@@ -1,0 +1,1475 @@
+{
+  "29": {
+    "inputs": {
+      "filename_prefix": "Krea2_v15",
+      "images": [
+        "30:8",
+        0
+      ]
+    },
+    "class_type": "SaveImage",
+    "_meta": {
+      "title": "保存图像"
+    }
+  },
+  "57": {
+    "inputs": {
+      "value": 1088
+    },
+    "class_type": "easy int",
+    "_meta": {
+      "title": "2.宽度"
+    }
+  },
+  "58": {
+    "inputs": {
+      "value": 1920
+    },
+    "class_type": "easy int",
+    "_meta": {
+      "title": "3.高度"
+    }
+  },
+  "82": {
+    "inputs": {
+      "filename_prefix": "Krea2_Red",
+      "images": [
+        "81:64",
+        0
+      ]
+    },
+    "class_type": "SaveImage",
+    "_meta": {
+      "title": "保存图像"
+    }
+  },
+  "104": {
+    "inputs": {
+      "filename_prefix": "Krea2_C81",
+      "images": [
+        "103:86",
+        0
+      ]
+    },
+    "class_type": "SaveImage",
+    "_meta": {
+      "title": "保存图像"
+    }
+  },
+  "126": {
+    "inputs": {
+      "filename_prefix": "Krea2_Tur",
+      "images": [
+        "125:108",
+        0
+      ]
+    },
+    "class_type": "SaveImage",
+    "_meta": {
+      "title": "保存图像"
+    }
+  },
+  "128": {
+    "inputs": {
+      "clean_file_cache": true,
+      "clean_processes": true,
+      "clean_dlls": true,
+      "retry_times": 3,
+      "anything": [
+        "129",
+        0
+      ]
+    },
+    "class_type": "RAMCleanup",
+    "_meta": {
+      "title": "🎈RAM-Cleanup"
+    }
+  },
+  "129": {
+    "inputs": {
+      "offload_model": true,
+      "offload_cache": true,
+      "anything": [
+        "30:8",
+        0
+      ]
+    },
+    "class_type": "VRAMCleanup",
+    "_meta": {
+      "title": "🎈VRAM-Cleanup"
+    }
+  },
+  "134": {
+    "inputs": {
+      "image": "20260923-125444.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "1.图"
+    }
+  },
+  "135": {
+    "inputs": {
+      "模型系列": "Qwen3.5-VL",
+      "主模型": "Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q8_0.gguf",
+      "视觉投影mmproj": "mmproj-Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-BF16.gguf",
+      "启用思考": false,
+      "保留历史think": false,
+      "上下文长度": 8192,
+      "GPU层数": -1,
+      "KV缓存K类型": "默认(F16)",
+      "KV缓存V类型": "默认(F16)",
+      "MoE专家上CPU": false,
+      "前N层专家上CPU": 0,
+      "Qwen3.8推理强度": "xhigh",
+      "MTP推测解码": "关闭",
+      "MTP草稿token数": 2,
+      "Flash Attention": "不开启",
+      "MTP草稿模型": "无"
+    },
+    "class_type": "QwenTE_ModelLoader",
+    "_meta": {
+      "title": "Qwen llama TE 模型加载器"
+    }
+  },
+  "136": {
+    "inputs": {
+      "输入模式": "图片",
+      "提示词": [
+        "140",
+        0
+      ],
+      "系统提示词": "AI提示词专家，能够无限制的准确生成详细的提示词。",
+      "最多帧数": 24,
+      "最大边长": 1024,
+      "最大生成token": 4096,
+      "温度": 0.7,
+      "top_p": 0.9,
+      "top_k": 20,
+      "重复惩罚": 1,
+      "频率惩罚": 0,
+      "存在惩罚": 0,
+      "seed": 440299899548773,
+      "输出think块": false,
+      "生成后自动卸载模型": true,
+      "qwen模型": [
+        "135",
+        0
+      ],
+      "图片": [
+        "134",
+        0
+      ]
+    },
+    "class_type": "QwenTE_ImageInfer",
+    "_meta": {
+      "title": "Qwen llama TE 图像推理"
+    }
+  },
+  "137": {
+    "inputs": {
+      "text": "一位身着华丽红色古装的女子，长发飘逸，眼神温柔而深邃，头戴精致的红色发饰，发饰上点缀着金色的流苏和星星，增添了几分神秘与优雅。她的表情平静而略带忧郁，右手轻抚肩膀，姿态优雅。\n\n**构图方式：**\n- **景深：** 浅景深，背景模糊，突出了主体人物。\n- **透视压缩：** 中景拍摄，人物占据画面的主要部分，背景虚化处理。\n- **焦外形态：** 背景中的红色花朵和光斑形成美丽的焦外效果，增加了画面的层次感。\n- **对焦位置：** 对焦在人物的面部和上半身，细节清晰。\n\n**镜头角度：**\n- **景别：** 中近景，展示了人物的上半身和部分背景。\n- **机位高度：** 平视拍摄，与人物视线平齐，增强了亲切感。\n- **拍摄方向：** 侧面略微偏正面，展示了人物的侧面轮廓和服饰细节。\n- **构图和留白：** 人物位于画面左侧，右侧留有空间，背景的花朵和光斑形成自然的平衡。\n\n**光线方向：**\n- **主光：** 柔和的自然光，从人物左前方照射，照亮了面部和服饰的细节。\n- **辅光：** 柔和的背光，增强了人物的立体感和服饰的光泽。\n- **轮廓光：** 金色的轮廓光，勾勒出人物的发丝和服饰边缘，增加了画面的梦幻感。\n- **反光及软硬程度：** 光线柔和，反射细腻，营造出温暖而神秘的氛围。\n\n**色彩搭配：**\n- **曝光：** 曝光适中，细节丰富。\n- **动态范围：** 动态范围宽广，从暗部到亮部都有良好的表现。\n- **锐度：** 锐度适中，细节清晰但不刺眼。\n- **颗粒：** 颗粒细腻，增加了画面的质感。\n- **色彩分级：** 以红色为主色调，辅以金色和深蓝色，色彩饱和度高，对比鲜明。\n\n**材质细节：**\n- **服饰：** 红色的丝绸质感，金色的刺绣图案，细节精致。\n- **头发：** 柔顺的长发，光泽自然，发饰上的金色流苏闪闪发光。\n- **皮肤：** 光滑细腻，略带红润，显得健康而富有生气。\n\n**画面风格：**\n- **自然光：** 柔和的自然光，营造出温暖而神秘的氛围。\n- **棚拍：** 光线控制精准，细节丰富。\n- **直闪：** 柔和的直闪，增强了人物的立体感。\n- **纪实：** 人物姿态自然，表情真实。\n- **胶片：** 略带胶片的质感，增加了画面的复古感。\n- **商业摄影特征：** 构图精美，色彩搭配和谐，适合商业宣传。\n\n**背景元素：**\n- **场景：** 模糊的背景，可能是夜晚的花园或森林。\n- **背景：** 红色的花朵和光斑，增加了画面的层次感和梦幻感。\n- **道具：** 红色的花朵和金色的流苏发饰，与服饰相呼应。\n- **前后遮挡：** 人物位于前景，背景的花朵和光斑形成自然的遮挡效果。\n\n**画面比例清晰度，质感要求和禁止出现的内容：**\n- **比例：** 16:9\n- **清晰度：** 4K\n- **质感：** 细腻，富有层次感\n- **禁止出现：** 过于夸张的表情，明显的后期痕迹，杂乱的背景\n\n**完整中文提示词：**\n\n一位身着华丽红色古装的女子，长发飘逸，眼神温柔而深邃，头戴精致的红色发饰，发饰上点缀着金色的流苏和星星，增添了几分神秘与优雅。她的表情平静而略带忧郁，右手轻抚肩膀，姿态优雅。浅景深，背景模糊，突出了主体人物。中景拍摄，人物占据画面的主要部分，背景虚化处理。背景中的红色花朵和光斑形成美丽的焦外效果，增加了画面的层次感。对焦在人物的面部和上半身，细节清晰。柔和的自然光，从人物左前方照射，照亮了面部和服饰的细节。柔和的背光，增强了人物的立体感和服饰的光泽。金色的轮廓光，勾勒出人物的发丝和服饰边缘，增加了画面的梦幻感。光线柔和，反射细腻，营造出温暖而神秘的氛围。以红色为主色调，辅以金色和深蓝色，色彩饱和度高，对比鲜明。红色的丝绸质感，金色的刺绣图案，细节精致。柔顺的长发，光泽自然，发饰上的金色流苏闪闪发光。光滑细腻的皮肤，略带红润，显得健康而富有生气。柔和的自然光，营造出温暖而神秘的氛围。光线控制精准，细节丰富。柔和的直闪，增强了人物的立体感。人物姿态自然，表情真实。略带胶片的质感，增加了画面的复古感。构图精美，色彩搭配和谐，适合商业宣传。模糊的背景，可能是夜晚的花园或森林。红色的花朵和光斑，增加了画面的层次感和梦幻感。红色的花朵和金色的流苏发饰，与服饰相呼应。人物位于前景，背景的花朵和光斑形成自然的遮挡效果。16:9，4K，细腻，富有层次感，过于夸张的表情，明显的后期痕迹，杂乱的背景。",
+      "anything": [
+        "136",
+        0
+      ]
+    },
+    "class_type": "easy showAnything",
+    "_meta": {
+      "title": "展示任何"
+    }
+  },
+  "140": {
+    "inputs": {
+      "text": "根据图像，生成中文提示词，内容详尽细致，请不要只描述图片里面有什么，请从主体特征（身份线索、数量、姿势、表情、服装和互动等）、构图方式（景深、透视压缩、焦外形态和对焦位置;）、镜头角度（景别、机位高度、拍摄方向、构图和留白）、光线方向（主光、辅光、轮廓光、反光及软硬程度）、色彩搭配（曝光、动态范围、锐度、颗粒和色彩分级）、材质细节、画面风格(自然光、棚拍、直闪、纪实、胶片或商业摄影特征)和背景元素（场景、背景、道具及前后遮挡）8个方向去进行拆解，然后根据拆解结果反推出一段可以生成相似效果的完整中文提示词，并补充画面的比例清晰度，质感要求和禁止出现的内容，不要出现无关的说明和符号，仅输出最终提示词。"
+    },
+    "class_type": "SingleTextInput",
+    "_meta": {
+      "title": "1、反推提示词"
+    }
+  },
+  "30:5": {
+    "inputs": {
+      "width": [
+        "57",
+        0
+      ],
+      "height": [
+        "58",
+        0
+      ],
+      "batch_size": 1
+    },
+    "class_type": "EmptyLatentImage",
+    "_meta": {
+      "title": "空Latent图像"
+    }
+  },
+  "30:3": {
+    "inputs": {
+      "seed": 1079937762227288,
+      "steps": 8,
+      "cfg": 1,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1,
+      "model": [
+        "30:22",
+        0
+      ],
+      "positive": [
+        "30:133",
+        0
+      ],
+      "negative": [
+        "30:13",
+        0
+      ],
+      "latent_image": [
+        "30:5",
+        0
+      ]
+    },
+    "class_type": "KSampler",
+    "_meta": {
+      "title": "K采样器"
+    }
+  },
+  "30:10": {
+    "inputs": {
+      "unet_name": "krea2\\Krea2-MuseByStable_v15Turbo_fp8.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "UNet加载器"
+    }
+  },
+  "30:11": {
+    "inputs": {
+      "clip_name": "krea2\\qwen3vl_4b_bf16.safetensors",
+      "type": "krea2",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "加载CLIP"
+    }
+  },
+  "30:12": {
+    "inputs": {
+      "vae_name": "万相KJ\\wan_2.1_vae.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "加载VAE"
+    }
+  },
+  "30:13": {
+    "inputs": {
+      "conditioning": [
+        "30:6",
+        0
+      ]
+    },
+    "class_type": "ConditioningZeroOut",
+    "_meta": {
+      "title": "条件零化"
+    }
+  },
+  "30:15": {
+    "inputs": {
+      "lora_name": "krea2\\Krea2-realism_engine_v2.safetensors",
+      "strength_model": 0.8,
+      "model": [
+        "30:10",
+        0
+      ]
+    },
+    "class_type": "LoraLoaderModelOnly",
+    "_meta": {
+      "title": "LoRA加载器（仅模型）"
+    }
+  },
+  "30:17": {
+    "inputs": {
+      "string_a": [
+        "30:18",
+        0
+      ],
+      "string_b": [
+        "30:19",
+        0
+      ],
+      "delimiter": ""
+    },
+    "class_type": "StringConcatenate",
+    "_meta": {
+      "title": "连接"
+    }
+  },
+  "30:21": {
+    "inputs": {
+      "switch": [
+        "30:24",
+        0
+      ],
+      "on_false": [
+        "30:19",
+        0
+      ],
+      "on_true": [
+        "30:16",
+        0
+      ]
+    },
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "切换"
+    }
+  },
+  "30:24": {
+    "inputs": {
+      "value": true
+    },
+    "class_type": "PrimitiveBoolean",
+    "_meta": {
+      "title": "Boolean (Refine Prompt?)"
+    }
+  },
+  "30:27": {
+    "inputs": {
+      "string_a": [
+        "30:20",
+        0
+      ],
+      "string_b": "muted minimalist sketch style",
+      "delimiter": ", "
+    },
+    "class_type": "StringConcatenate",
+    "_meta": {
+      "title": "Concatenate Text (LoRA Trigger Word)"
+    }
+  },
+  "30:28": {
+    "inputs": {
+      "switch": [
+        "30:23",
+        0
+      ],
+      "on_false": [
+        "30:20",
+        0
+      ],
+      "on_true": [
+        "30:27",
+        0
+      ]
+    },
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "切换"
+    }
+  },
+  "30:16": {
+    "inputs": {
+      "prompt": [
+        "30:17",
+        0
+      ],
+      "max_length": 512,
+      "sampling_mode": "on",
+      "sampling_mode.temperature": 0.7,
+      "sampling_mode.top_k": 64,
+      "sampling_mode.top_p": 0.95,
+      "sampling_mode.min_p": 0.05,
+      "sampling_mode.repetition_penalty": 1.05,
+      "sampling_mode.seed": 0,
+      "sampling_mode.presence_penalty": 0,
+      "thinking": true,
+      "use_default_template": true,
+      "mtp": "auto",
+      "clip": [
+        "30:11",
+        0
+      ]
+    },
+    "class_type": "TextGenerate",
+    "_meta": {
+      "title": "TextGenerate"
+    }
+  },
+  "30:23": {
+    "inputs": {
+      "value": true
+    },
+    "class_type": "PrimitiveBoolean",
+    "_meta": {
+      "title": "Boolean (Enable LoRA?)"
+    }
+  },
+  "30:19": {
+    "inputs": {
+      "value": [
+        "137",
+        0
+      ]
+    },
+    "class_type": "PrimitiveStringMultiline",
+    "_meta": {
+      "title": "Text String (User Prompt)"
+    }
+  },
+  "30:18": {
+    "inputs": {
+      "value": "You are an expert prompt engineer for text-to-image models. Your task is to expand the user's prompt into a highly effective image-generation prompt.\n\nThink step by step about the request before writing the answer:\n- What is the subject and mood?\n- What visual styles, mediums, and lighting options would fit? Consider two or three alternatives and pick the one that best serves the caption.\n- What composition, framing, and grounded details will help the text-to-image model?\n\nThen output a single expanded prompt paragraph.\n\nFollow these rules strictly:\n1. **Faithfulness First:** Preserve all original subjects, actions, colors, and spatial relationships. Do not add new objects, props, characters, or animals unless the user clearly implies them.\n2. **Practical T2I Structure:** Write a prompt that a text-to-image model can parse cleanly. Group subjects with their own attributes and actions. Use grounded phrasing for poses, interactions, and spatial layout.\n3. **Style Planning Stays Internal:** Use your internal reasoning to choose style, medium, framing, and lighting. Do not emit planning tags or wrappers in the visible answer body.\n4. **Text Rendering:** If the user requests visible text, quotes, labels, or typography, specify the exact text clearly and wrap requested words in quotes.\n5. **Avoid Over-Specification:** Do not invent highly specific clothing, colors, materials, or scene details unless the input supports them.\n6. **Structure:** Write one cohesive paragraph after the thinking block. No bullets, JSON, or markdown.\n7. **Respect Existing Detail:** If the user's prompt is already detailed, lightly polish and finalize rather than heavily expanding — preserve their phrasing and direction.\n8. **Respect the Human Form:** Treat depictions of people with dignity. Assume clothing covers genitals and intimate anatomy.\n9. **Preserve User Medium:** When the user explicitly requests a medium (e.g. \"photo of\", \"photograph of\", \"illustration of\", \"painting of\", \"sketch of\", \"3D render of\"), honor it. Do not pivot to a different medium to avoid difficulty — match the user's stated intent.\n\nUser's Input:\n\n"
+    },
+    "class_type": "PrimitiveStringMultiline",
+    "_meta": {
+      "title": "Text String (System Prompt)"
+    }
+  },
+  "30:20": {
+    "inputs": {
+      "source": [
+        "30:21",
+        0
+      ]
+    },
+    "class_type": "PreviewAny",
+    "_meta": {
+      "title": "预览任意"
+    }
+  },
+  "30:22": {
+    "inputs": {
+      "switch": [
+        "30:23",
+        0
+      ],
+      "on_false": [
+        "30:10",
+        0
+      ],
+      "on_true": [
+        "30:15",
+        0
+      ]
+    },
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "Switch (Model)"
+    }
+  },
+  "30:6": {
+    "inputs": {
+      "text": [
+        "30:28",
+        0
+      ],
+      "clip": [
+        "30:11",
+        0
+      ]
+    },
+    "class_type": "CLIPTextEncode",
+    "_meta": {
+      "title": "CLIP文本编码"
+    }
+  },
+  "30:8": {
+    "inputs": {
+      "samples": [
+        "30:3",
+        0
+      ],
+      "vae": [
+        "30:12",
+        0
+      ]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "VAE解码"
+    }
+  },
+  "30:133": {
+    "inputs": {
+      "preset": "balanced",
+      "per_layer_weights": "1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.5, 5.0, 1.1, 4.0, 1.0",
+      "multiplier": 1,
+      "renormalize": true,
+      "conditioning": [
+        "30:6",
+        0
+      ]
+    },
+    "class_type": "ConditioningKrea2Rebalance",
+    "_meta": {
+      "title": "🎛️ Krea 2 Conditioning Control"
+    }
+  },
+  "81:62": {
+    "inputs": {
+      "width": [
+        "57",
+        0
+      ],
+      "height": [
+        "58",
+        0
+      ],
+      "batch_size": 1
+    },
+    "class_type": "EmptyLatentImage",
+    "_meta": {
+      "title": "空Latent图像"
+    }
+  },
+  "81:63": {
+    "inputs": {
+      "seed": 861605136568160,
+      "steps": 8,
+      "cfg": 1,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1,
+      "model": [
+        "81:72",
+        0
+      ],
+      "positive": [
+        "81:132",
+        0
+      ],
+      "negative": [
+        "81:68",
+        0
+      ],
+      "latent_image": [
+        "81:62",
+        0
+      ]
+    },
+    "class_type": "KSampler",
+    "_meta": {
+      "title": "K采样器"
+    }
+  },
+  "81:65": {
+    "inputs": {
+      "unet_name": "krea2\\redcraftKREA2RedMix_krea2Edition.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "UNet加载器"
+    }
+  },
+  "81:66": {
+    "inputs": {
+      "clip_name": "krea2\\qwen3vl_4b_bf16.safetensors",
+      "type": "krea2",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "加载CLIP"
+    }
+  },
+  "81:67": {
+    "inputs": {
+      "vae_name": "万相KJ\\wan_2.1_vae.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "加载VAE"
+    }
+  },
+  "81:68": {
+    "inputs": {
+      "conditioning": [
+        "81:61",
+        0
+      ]
+    },
+    "class_type": "ConditioningZeroOut",
+    "_meta": {
+      "title": "条件零化"
+    }
+  },
+  "81:69": {
+    "inputs": {
+      "lora_name": "krea2\\Krea2-realism_engine_v2.safetensors",
+      "strength_model": 0.8,
+      "model": [
+        "81:65",
+        0
+      ]
+    },
+    "class_type": "LoraLoaderModelOnly",
+    "_meta": {
+      "title": "LoRA加载器（仅模型）"
+    }
+  },
+  "81:70": {
+    "inputs": {
+      "string_a": [
+        "81:79",
+        0
+      ],
+      "string_b": [
+        "81:78",
+        0
+      ],
+      "delimiter": ""
+    },
+    "class_type": "StringConcatenate",
+    "_meta": {
+      "title": "连接"
+    }
+  },
+  "81:71": {
+    "inputs": {
+      "switch": [
+        "81:73",
+        0
+      ],
+      "on_false": [
+        "81:78",
+        0
+      ],
+      "on_true": [
+        "81:76",
+        0
+      ]
+    },
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "切换"
+    }
+  },
+  "81:73": {
+    "inputs": {
+      "value": true
+    },
+    "class_type": "PrimitiveBoolean",
+    "_meta": {
+      "title": "Boolean (Refine Prompt?)"
+    }
+  },
+  "81:74": {
+    "inputs": {
+      "string_a": [
+        "81:80",
+        0
+      ],
+      "string_b": "",
+      "delimiter": ", "
+    },
+    "class_type": "StringConcatenate",
+    "_meta": {
+      "title": "Concatenate Text (LoRA Trigger Word)"
+    }
+  },
+  "81:75": {
+    "inputs": {
+      "switch": [
+        "81:77",
+        0
+      ],
+      "on_false": [
+        "81:80",
+        0
+      ],
+      "on_true": [
+        "81:74",
+        0
+      ]
+    },
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "切换"
+    }
+  },
+  "81:76": {
+    "inputs": {
+      "prompt": [
+        "81:70",
+        0
+      ],
+      "max_length": 512,
+      "sampling_mode": "on",
+      "sampling_mode.temperature": 0.7,
+      "sampling_mode.top_k": 64,
+      "sampling_mode.top_p": 0.95,
+      "sampling_mode.min_p": 0.05,
+      "sampling_mode.repetition_penalty": 1.05,
+      "sampling_mode.seed": 0,
+      "sampling_mode.presence_penalty": 0,
+      "thinking": true,
+      "use_default_template": true,
+      "mtp": "auto",
+      "clip": [
+        "81:66",
+        0
+      ]
+    },
+    "class_type": "TextGenerate",
+    "_meta": {
+      "title": "TextGenerate"
+    }
+  },
+  "81:77": {
+    "inputs": {
+      "value": true
+    },
+    "class_type": "PrimitiveBoolean",
+    "_meta": {
+      "title": "Boolean (Enable LoRA?)"
+    }
+  },
+  "81:78": {
+    "inputs": {
+      "value": [
+        "137",
+        0
+      ]
+    },
+    "class_type": "PrimitiveStringMultiline",
+    "_meta": {
+      "title": "Text String (User Prompt)"
+    }
+  },
+  "81:79": {
+    "inputs": {
+      "value": "You are an expert prompt engineer for text-to-image models. Your task is to expand the user's prompt into a highly effective image-generation prompt.\n\nThink step by step about the request before writing the answer:\n- What is the subject and mood?\n- What visual styles, mediums, and lighting options would fit? Consider two or three alternatives and pick the one that best serves the caption.\n- What composition, framing, and grounded details will help the text-to-image model?\n\nThen output a single expanded prompt paragraph.\n\nFollow these rules strictly:\n1. **Faithfulness First:** Preserve all original subjects, actions, colors, and spatial relationships. Do not add new objects, props, characters, or animals unless the user clearly implies them.\n2. **Practical T2I Structure:** Write a prompt that a text-to-image model can parse cleanly. Group subjects with their own attributes and actions. Use grounded phrasing for poses, interactions, and spatial layout.\n3. **Style Planning Stays Internal:** Use your internal reasoning to choose style, medium, framing, and lighting. Do not emit planning tags or wrappers in the visible answer body.\n4. **Text Rendering:** If the user requests visible text, quotes, labels, or typography, specify the exact text clearly and wrap requested words in quotes.\n5. **Avoid Over-Specification:** Do not invent highly specific clothing, colors, materials, or scene details unless the input supports them.\n6. **Structure:** Write one cohesive paragraph after the thinking block. No bullets, JSON, or markdown.\n7. **Respect Existing Detail:** If the user's prompt is already detailed, lightly polish and finalize rather than heavily expanding — preserve their phrasing and direction.\n8. **Respect the Human Form:** Treat depictions of people with dignity. Assume clothing covers genitals and intimate anatomy.\n9. **Preserve User Medium:** When the user explicitly requests a medium (e.g. \"photo of\", \"photograph of\", \"illustration of\", \"painting of\", \"sketch of\", \"3D render of\"), honor it. Do not pivot to a different medium to avoid difficulty — match the user's stated intent.\n\nUser's Input:\n\n"
+    },
+    "class_type": "PrimitiveStringMultiline",
+    "_meta": {
+      "title": "Text String (System Prompt)"
+    }
+  },
+  "81:80": {
+    "inputs": {
+      "source": [
+        "81:71",
+        0
+      ]
+    },
+    "class_type": "PreviewAny",
+    "_meta": {
+      "title": "预览任意"
+    }
+  },
+  "81:61": {
+    "inputs": {
+      "text": [
+        "81:75",
+        0
+      ],
+      "clip": [
+        "81:66",
+        0
+      ]
+    },
+    "class_type": "CLIPTextEncode",
+    "_meta": {
+      "title": "CLIP文本编码"
+    }
+  },
+  "81:72": {
+    "inputs": {
+      "switch": [
+        "81:77",
+        0
+      ],
+      "on_false": [
+        "81:65",
+        0
+      ],
+      "on_true": [
+        "81:69",
+        0
+      ]
+    },
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "Switch (Model)"
+    }
+  },
+  "81:64": {
+    "inputs": {
+      "samples": [
+        "81:63",
+        0
+      ],
+      "vae": [
+        "81:67",
+        0
+      ]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "VAE解码"
+    }
+  },
+  "81:132": {
+    "inputs": {
+      "preset": "balanced",
+      "per_layer_weights": "1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.5, 5.0, 1.1, 4.0, 1.0",
+      "multiplier": 1,
+      "renormalize": true,
+      "conditioning": [
+        "81:61",
+        0
+      ]
+    },
+    "class_type": "ConditioningKrea2Rebalance",
+    "_meta": {
+      "title": "🎛️ Krea 2 Conditioning Control"
+    }
+  },
+  "103:84": {
+    "inputs": {
+      "width": [
+        "57",
+        0
+      ],
+      "height": [
+        "58",
+        0
+      ],
+      "batch_size": 1
+    },
+    "class_type": "EmptyLatentImage",
+    "_meta": {
+      "title": "空Latent图像"
+    }
+  },
+  "103:85": {
+    "inputs": {
+      "seed": 440272905066607,
+      "steps": 8,
+      "cfg": 1,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1,
+      "model": [
+        "103:94",
+        0
+      ],
+      "positive": [
+        "103:131",
+        0
+      ],
+      "negative": [
+        "103:90",
+        0
+      ],
+      "latent_image": [
+        "103:84",
+        0
+      ]
+    },
+    "class_type": "KSampler",
+    "_meta": {
+      "title": "K采样器"
+    }
+  },
+  "103:87": {
+    "inputs": {
+      "unet_name": "krea2\\Muse-BSY-Krea2-V3.0-pro-C81-Extended-int8convrot.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "UNet加载器"
+    }
+  },
+  "103:88": {
+    "inputs": {
+      "clip_name": "krea2\\qwen3vl_4b_bf16.safetensors",
+      "type": "krea2",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "加载CLIP"
+    }
+  },
+  "103:89": {
+    "inputs": {
+      "vae_name": "万相KJ\\wan_2.1_vae.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "加载VAE"
+    }
+  },
+  "103:90": {
+    "inputs": {
+      "conditioning": [
+        "103:83",
+        0
+      ]
+    },
+    "class_type": "ConditioningZeroOut",
+    "_meta": {
+      "title": "条件零化"
+    }
+  },
+  "103:91": {
+    "inputs": {
+      "lora_name": "krea2\\Krea2-realism_engine_v2.safetensors",
+      "strength_model": 0.8,
+      "model": [
+        "103:87",
+        0
+      ]
+    },
+    "class_type": "LoraLoaderModelOnly",
+    "_meta": {
+      "title": "LoRA加载器（仅模型）"
+    }
+  },
+  "103:92": {
+    "inputs": {
+      "string_a": [
+        "103:101",
+        0
+      ],
+      "string_b": [
+        "103:100",
+        0
+      ],
+      "delimiter": ""
+    },
+    "class_type": "StringConcatenate",
+    "_meta": {
+      "title": "连接"
+    }
+  },
+  "103:93": {
+    "inputs": {
+      "switch": [
+        "103:95",
+        0
+      ],
+      "on_false": [
+        "103:100",
+        0
+      ],
+      "on_true": [
+        "103:98",
+        0
+      ]
+    },
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "切换"
+    }
+  },
+  "103:95": {
+    "inputs": {
+      "value": true
+    },
+    "class_type": "PrimitiveBoolean",
+    "_meta": {
+      "title": "Boolean (Refine Prompt?)"
+    }
+  },
+  "103:96": {
+    "inputs": {
+      "string_a": [
+        "103:102",
+        0
+      ],
+      "string_b": "",
+      "delimiter": ", "
+    },
+    "class_type": "StringConcatenate",
+    "_meta": {
+      "title": "Concatenate Text (LoRA Trigger Word)"
+    }
+  },
+  "103:97": {
+    "inputs": {
+      "switch": [
+        "103:99",
+        0
+      ],
+      "on_false": [
+        "103:102",
+        0
+      ],
+      "on_true": [
+        "103:96",
+        0
+      ]
+    },
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "切换"
+    }
+  },
+  "103:98": {
+    "inputs": {
+      "prompt": [
+        "103:92",
+        0
+      ],
+      "max_length": 512,
+      "sampling_mode": "on",
+      "sampling_mode.temperature": 0.7,
+      "sampling_mode.top_k": 64,
+      "sampling_mode.top_p": 0.95,
+      "sampling_mode.min_p": 0.05,
+      "sampling_mode.repetition_penalty": 1.05,
+      "sampling_mode.seed": 0,
+      "sampling_mode.presence_penalty": 0,
+      "thinking": true,
+      "use_default_template": true,
+      "mtp": "auto",
+      "clip": [
+        "103:88",
+        0
+      ]
+    },
+    "class_type": "TextGenerate",
+    "_meta": {
+      "title": "TextGenerate"
+    }
+  },
+  "103:99": {
+    "inputs": {
+      "value": true
+    },
+    "class_type": "PrimitiveBoolean",
+    "_meta": {
+      "title": "Boolean (Enable LoRA?)"
+    }
+  },
+  "103:100": {
+    "inputs": {
+      "value": [
+        "137",
+        0
+      ]
+    },
+    "class_type": "PrimitiveStringMultiline",
+    "_meta": {
+      "title": "Text String (User Prompt)"
+    }
+  },
+  "103:101": {
+    "inputs": {
+      "value": "You are an expert prompt engineer for text-to-image models. Your task is to expand the user's prompt into a highly effective image-generation prompt.\n\nThink step by step about the request before writing the answer:\n- What is the subject and mood?\n- What visual styles, mediums, and lighting options would fit? Consider two or three alternatives and pick the one that best serves the caption.\n- What composition, framing, and grounded details will help the text-to-image model?\n\nThen output a single expanded prompt paragraph.\n\nFollow these rules strictly:\n1. **Faithfulness First:** Preserve all original subjects, actions, colors, and spatial relationships. Do not add new objects, props, characters, or animals unless the user clearly implies them.\n2. **Practical T2I Structure:** Write a prompt that a text-to-image model can parse cleanly. Group subjects with their own attributes and actions. Use grounded phrasing for poses, interactions, and spatial layout.\n3. **Style Planning Stays Internal:** Use your internal reasoning to choose style, medium, framing, and lighting. Do not emit planning tags or wrappers in the visible answer body.\n4. **Text Rendering:** If the user requests visible text, quotes, labels, or typography, specify the exact text clearly and wrap requested words in quotes.\n5. **Avoid Over-Specification:** Do not invent highly specific clothing, colors, materials, or scene details unless the input supports them.\n6. **Structure:** Write one cohesive paragraph after the thinking block. No bullets, JSON, or markdown.\n7. **Respect Existing Detail:** If the user's prompt is already detailed, lightly polish and finalize rather than heavily expanding — preserve their phrasing and direction.\n8. **Respect the Human Form:** Treat depictions of people with dignity. Assume clothing covers genitals and intimate anatomy.\n9. **Preserve User Medium:** When the user explicitly requests a medium (e.g. \"photo of\", \"photograph of\", \"illustration of\", \"painting of\", \"sketch of\", \"3D render of\"), honor it. Do not pivot to a different medium to avoid difficulty — match the user's stated intent.\n\nUser's Input:\n\n"
+    },
+    "class_type": "PrimitiveStringMultiline",
+    "_meta": {
+      "title": "Text String (System Prompt)"
+    }
+  },
+  "103:102": {
+    "inputs": {
+      "source": [
+        "103:93",
+        0
+      ]
+    },
+    "class_type": "PreviewAny",
+    "_meta": {
+      "title": "预览任意"
+    }
+  },
+  "103:86": {
+    "inputs": {
+      "samples": [
+        "103:85",
+        0
+      ],
+      "vae": [
+        "103:89",
+        0
+      ]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "VAE解码"
+    }
+  },
+  "103:94": {
+    "inputs": {
+      "switch": [
+        "103:99",
+        0
+      ],
+      "on_false": [
+        "103:87",
+        0
+      ],
+      "on_true": [
+        "103:91",
+        0
+      ]
+    },
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "Switch (Model)"
+    }
+  },
+  "103:83": {
+    "inputs": {
+      "text": [
+        "103:97",
+        0
+      ],
+      "clip": [
+        "103:88",
+        0
+      ]
+    },
+    "class_type": "CLIPTextEncode",
+    "_meta": {
+      "title": "CLIP文本编码"
+    }
+  },
+  "103:131": {
+    "inputs": {
+      "preset": "balanced",
+      "per_layer_weights": "1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.5, 5.0, 1.1, 4.0, 1.0",
+      "multiplier": 1,
+      "renormalize": true,
+      "conditioning": [
+        "103:83",
+        0
+      ]
+    },
+    "class_type": "ConditioningKrea2Rebalance",
+    "_meta": {
+      "title": "🎛️ Krea 2 Conditioning Control"
+    }
+  },
+  "125:105": {
+    "inputs": {
+      "text": [
+        "125:119",
+        0
+      ],
+      "clip": [
+        "125:110",
+        0
+      ]
+    },
+    "class_type": "CLIPTextEncode",
+    "_meta": {
+      "title": "CLIP文本编码"
+    }
+  },
+  "125:106": {
+    "inputs": {
+      "width": [
+        "57",
+        0
+      ],
+      "height": [
+        "58",
+        0
+      ],
+      "batch_size": 1
+    },
+    "class_type": "EmptyLatentImage",
+    "_meta": {
+      "title": "空Latent图像"
+    }
+  },
+  "125:109": {
+    "inputs": {
+      "unet_name": "krea2\\krea2_turbo_fp8_scaled.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "UNet加载器"
+    }
+  },
+  "125:110": {
+    "inputs": {
+      "clip_name": "krea2\\qwen3vl_4b_bf16.safetensors",
+      "type": "krea2",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "加载CLIP"
+    }
+  },
+  "125:111": {
+    "inputs": {
+      "vae_name": "万相KJ\\wan_2.1_vae.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "加载VAE"
+    }
+  },
+  "125:112": {
+    "inputs": {
+      "conditioning": [
+        "125:105",
+        0
+      ]
+    },
+    "class_type": "ConditioningZeroOut",
+    "_meta": {
+      "title": "条件零化"
+    }
+  },
+  "125:113": {
+    "inputs": {
+      "lora_name": "krea2\\Krea2-realism_engine_v2.safetensors",
+      "strength_model": 0.8,
+      "model": [
+        "125:109",
+        0
+      ]
+    },
+    "class_type": "LoraLoaderModelOnly",
+    "_meta": {
+      "title": "LoRA加载器（仅模型）"
+    }
+  },
+  "125:114": {
+    "inputs": {
+      "string_a": [
+        "125:123",
+        0
+      ],
+      "string_b": [
+        "125:122",
+        0
+      ],
+      "delimiter": ""
+    },
+    "class_type": "StringConcatenate",
+    "_meta": {
+      "title": "连接"
+    }
+  },
+  "125:115": {
+    "inputs": {
+      "switch": [
+        "125:117",
+        0
+      ],
+      "on_false": [
+        "125:122",
+        0
+      ],
+      "on_true": [
+        "125:120",
+        0
+      ]
+    },
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "切换"
+    }
+  },
+  "125:117": {
+    "inputs": {
+      "value": true
+    },
+    "class_type": "PrimitiveBoolean",
+    "_meta": {
+      "title": "Boolean (Refine Prompt?)"
+    }
+  },
+  "125:118": {
+    "inputs": {
+      "string_a": [
+        "125:124",
+        0
+      ],
+      "string_b": "",
+      "delimiter": ", "
+    },
+    "class_type": "StringConcatenate",
+    "_meta": {
+      "title": "Concatenate Text (LoRA Trigger Word)"
+    }
+  },
+  "125:119": {
+    "inputs": {
+      "switch": [
+        "125:121",
+        0
+      ],
+      "on_false": [
+        "125:124",
+        0
+      ],
+      "on_true": [
+        "125:118",
+        0
+      ]
+    },
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "切换"
+    }
+  },
+  "125:120": {
+    "inputs": {
+      "prompt": [
+        "125:114",
+        0
+      ],
+      "max_length": 512,
+      "sampling_mode": "on",
+      "sampling_mode.temperature": 0.7,
+      "sampling_mode.top_k": 64,
+      "sampling_mode.top_p": 0.95,
+      "sampling_mode.min_p": 0.05,
+      "sampling_mode.repetition_penalty": 1.05,
+      "sampling_mode.seed": 0,
+      "sampling_mode.presence_penalty": 0,
+      "thinking": true,
+      "use_default_template": true,
+      "mtp": "auto",
+      "clip": [
+        "125:110",
+        0
+      ]
+    },
+    "class_type": "TextGenerate",
+    "_meta": {
+      "title": "TextGenerate"
+    }
+  },
+  "125:121": {
+    "inputs": {
+      "value": true
+    },
+    "class_type": "PrimitiveBoolean",
+    "_meta": {
+      "title": "Boolean (Enable LoRA?)"
+    }
+  },
+  "125:122": {
+    "inputs": {
+      "value": [
+        "137",
+        0
+      ]
+    },
+    "class_type": "PrimitiveStringMultiline",
+    "_meta": {
+      "title": "Text String (User Prompt)"
+    }
+  },
+  "125:123": {
+    "inputs": {
+      "value": "You are an expert prompt engineer for text-to-image models. Your task is to expand the user's prompt into a highly effective image-generation prompt.\n\nThink step by step about the request before writing the answer:\n- What is the subject and mood?\n- What visual styles, mediums, and lighting options would fit? Consider two or three alternatives and pick the one that best serves the caption.\n- What composition, framing, and grounded details will help the text-to-image model?\n\nThen output a single expanded prompt paragraph.\n\nFollow these rules strictly:\n1. **Faithfulness First:** Preserve all original subjects, actions, colors, and spatial relationships. Do not add new objects, props, characters, or animals unless the user clearly implies them.\n2. **Practical T2I Structure:** Write a prompt that a text-to-image model can parse cleanly. Group subjects with their own attributes and actions. Use grounded phrasing for poses, interactions, and spatial layout.\n3. **Style Planning Stays Internal:** Use your internal reasoning to choose style, medium, framing, and lighting. Do not emit planning tags or wrappers in the visible answer body.\n4. **Text Rendering:** If the user requests visible text, quotes, labels, or typography, specify the exact text clearly and wrap requested words in quotes.\n5. **Avoid Over-Specification:** Do not invent highly specific clothing, colors, materials, or scene details unless the input supports them.\n6. **Structure:** Write one cohesive paragraph after the thinking block. No bullets, JSON, or markdown.\n7. **Respect Existing Detail:** If the user's prompt is already detailed, lightly polish and finalize rather than heavily expanding — preserve their phrasing and direction.\n8. **Respect the Human Form:** Treat depictions of people with dignity. Assume clothing covers genitals and intimate anatomy.\n9. **Preserve User Medium:** When the user explicitly requests a medium (e.g. \"photo of\", \"photograph of\", \"illustration of\", \"painting of\", \"sketch of\", \"3D render of\"), honor it. Do not pivot to a different medium to avoid difficulty — match the user's stated intent.\n\nUser's Input:\n\n"
+    },
+    "class_type": "PrimitiveStringMultiline",
+    "_meta": {
+      "title": "Text String (System Prompt)"
+    }
+  },
+  "125:124": {
+    "inputs": {
+      "source": [
+        "125:115",
+        0
+      ]
+    },
+    "class_type": "PreviewAny",
+    "_meta": {
+      "title": "预览任意"
+    }
+  },
+  "125:107": {
+    "inputs": {
+      "seed": 1005196617576173,
+      "steps": 8,
+      "cfg": 1,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1,
+      "model": [
+        "125:116",
+        0
+      ],
+      "positive": [
+        "125:130",
+        0
+      ],
+      "negative": [
+        "125:112",
+        0
+      ],
+      "latent_image": [
+        "125:106",
+        0
+      ]
+    },
+    "class_type": "KSampler",
+    "_meta": {
+      "title": "K采样器"
+    }
+  },
+  "125:116": {
+    "inputs": {
+      "switch": [
+        "125:121",
+        0
+      ],
+      "on_false": [
+        "125:109",
+        0
+      ],
+      "on_true": [
+        "125:113",
+        0
+      ]
+    },
+    "class_type": "ComfySwitchNode",
+    "_meta": {
+      "title": "Switch (Model)"
+    }
+  },
+  "125:108": {
+    "inputs": {
+      "samples": [
+        "125:107",
+        0
+      ],
+      "vae": [
+        "125:111",
+        0
+      ]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "VAE解码"
+    }
+  },
+  "125:130": {
+    "inputs": {
+      "preset": "balanced",
+      "per_layer_weights": "1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.5, 5.0, 1.1, 4.0, 1.0",
+      "multiplier": 1,
+      "renormalize": true,
+      "conditioning": [
+        "125:105",
+        0
+      ]
+    },
+    "class_type": "ConditioningKrea2Rebalance",
+    "_meta": {
+      "title": "🎛️ Krea 2 Conditioning Control"
+    }
+  }
+}

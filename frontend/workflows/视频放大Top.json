@@ -1,0 +1,111 @@
+{
+  "1": {
+    "inputs": {
+      "model_id": "iris-3",
+      "scale": "4x",
+      "vram_fraction": 0.8,
+      "parameters_json": "{}",
+      "size_mode": "scale",
+      "target_width": 0,
+      "target_height": 0,
+      "output_directory": "",
+      "custom_model_id": "",
+      "output_profile": "delivery_h264",
+      "parameter_mode": "model_defaults",
+      "auto_estimate_frames": 8,
+      "preblur": 0,
+      "noise": 0.5,
+      "details": 0.5,
+      "halo": 0.5,
+      "sharpen": 0.5,
+      "compression": 0.5,
+      "add_noise": 0,
+      "grain": 0,
+      "grain_size": 0,
+      "keep_color": true,
+      "input_blend": 0,
+      "engine_instances": 0,
+      "gpu_device_index": 0,
+      "topaz_runtime": [
+        "2",
+        0
+      ],
+      "source_video": [
+        "3",
+        0
+      ]
+    },
+    "class_type": "MiniMaxH3TopazVideoEXPT8",
+    "_meta": {
+      "title": "2.Official Topaz · 视频高清增强 (T8 EXP)"
+    }
+  },
+  "2": {
+    "inputs": {
+      "install_directory": "D:\\Program Files\\Topaz Labs LLC\\Topaz Video",
+      "model_definitions_directory": "H:\\ComfyUI-models\\models\\topaz-models\\model_definitions_directory\\models",
+      "model_data_directory": "D:\\ProgramData\\Topaz Labs LLC\\Topaz Video\\models"
+    },
+    "class_type": "MiniMaxH3TopazEnvironmentEXPT8",
+    "_meta": {
+      "title": "Official Topaz · 环境检查 (T8 EXP)"
+    }
+  },
+  "3": {
+    "inputs": {
+      "file": "selflift_00009-audio.mp4",
+      "video-preview": ""
+    },
+    "class_type": "LoadVideo",
+    "_meta": {
+      "title": "1.视"
+    }
+  },
+  "4": {
+    "inputs": {
+      "filename_prefix": "h3-iris3",
+      "format": "auto",
+      "format.codec": "auto",
+      "codec": "auto",
+      "video-preview": "",
+      "video": [
+        "1",
+        0
+      ]
+    },
+    "class_type": "SaveVideo",
+    "_meta": {
+      "title": "保存视频"
+    }
+  },
+  "8": {
+    "inputs": {
+      "offload_model": true,
+      "offload_cache": true,
+      "anything": [
+        "4",
+        0
+      ]
+    },
+    "class_type": "VRAMCleanup",
+    "_meta": {
+      "title": "🎈VRAM-Cleanup"
+    }
+  },
+  "9": {
+    "inputs": {
+      "clean_file_cache": true,
+      "clean_processes": true,
+      "clean_dlls": true,
+      "retry_times": 3,
+      "anything": [
+        "8",
+        0
+      ]
+    },
+    "class_type": "RAMCleanup",
+    "_meta": {
+      "title": "🎈RAM-Cleanup"
+    }
+  }
+}

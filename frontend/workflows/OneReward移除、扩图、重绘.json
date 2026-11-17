@@ -1,0 +1,930 @@
+{
+  "3": {
+    "inputs": {
+      "unet_name": "FLUX模型\\OneReward_Fill-unet_fp8.safetensors",
+      "weight_dtype": "fp8_e4m3fn"
+    },
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "UNet加载器"
+    }
+  },
+  "4": {
+    "inputs": {
+      "noise_mask": false,
+      "positive": [
+        "7",
+        0
+      ],
+      "negative": [
+        "8",
+        0
+      ],
+      "vae": [
+        "11",
+        0
+      ],
+      "pixels": [
+        "53",
+        0
+      ],
+      "mask": [
+        "54",
+        0
+      ]
+    },
+    "class_type": "InpaintModelConditioning",
+    "_meta": {
+      "title": "内补模型条件"
+    }
+  },
+  "6": {
+    "inputs": {
+      "strength": 1,
+      "model": [
+        "63",
+        0
+      ]
+    },
+    "class_type": "DifferentialDiffusion",
+    "_meta": {
+      "title": "差异扩散DifferentialDiffusion"
+    }
+  },
+  "7": {
+    "inputs": {
+      "guidance": 50,
+      "conditioning": [
+        "9",
+        0
+      ]
+    },
+    "class_type": "FluxGuidance",
+    "_meta": {
+      "title": "Flux引导"
+    }
+  },
+  "8": {
+    "inputs": {
+      "conditioning": [
+        "9",
+        0
+      ]
+    },
+    "class_type": "ConditioningZeroOut",
+    "_meta": {
+      "title": "条件零化"
+    }
+  },
+  "9": {
+    "inputs": {
+      "text": [
+        "64",
+        0
+      ],
+      "clip": [
+        "10",
+        0
+      ]
+    },
+    "class_type": "CLIPTextEncode",
+    "_meta": {
+      "title": "CLIP文本编码"
+    }
+  },
+  "10": {
+    "inputs": {
+      "clip_name1": "FLUX\\clip_l.safetensors",
+      "clip_name2": "FLUX\\t5xxl_fp8_e4m3fn.safetensors",
+      "type": "flux",
+      "device": "default"
+    },
+    "class_type": "DualCLIPLoader",
+    "_meta": {
+      "title": "双CLIP加载器"
+    }
+  },
+  "11": {
+    "inputs": {
+      "vae_name": "FLUX\\ae.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "加载VAE"
+    }
+  },
+  "12": {
+    "inputs": {
+      "image": "clipspace-painted-masked-1790178498987.png [input]"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "1.图"
+    }
+  },
+  "15": {
+    "inputs": {
+      "rgthree_comparer": {
+        "images": [
+          {
+            "name": "A",
+            "selected": true,
+            "url": "/api/view?filename=rgthree.compare._temp_lcbcr_00001_.png&type=temp&subfolder=&rand=0.2323067803222718"
+          },
+          {
+            "name": "B",
+            "selected": true,
+            "url": "/api/view?filename=rgthree.compare._temp_lcbcr_00002_.png&type=temp&subfolder=&rand=0.8487873259583617"
+          }
+        ]
+      },
+      "image_a": [
+        "56",
+        0
+      ],
+      "image_b": [
+        "55",
+        0
+      ]
+    },
+    "class_type": "Image Comparer (rgthree)",
+    "_meta": {
+      "title": "Image Comparer (rgthree)"
+    }
+  },
+  "16": {
+    "inputs": {
+      "invert_mask": false,
+      "detect": "mask_area",
+      "top_reserve": 200,
+      "bottom_reserve": 200,
+      "left_reserve": 200,
+      "right_reserve": 200,
+      "round_to_multiple": "16",
+      "image": [
+        "90",
+        0
+      ],
+      "mask": [
+        "94",
+        0
+      ]
+    },
+    "class_type": "LayerUtility: CropByMask V2",
+    "_meta": {
+      "title": "图层工具：遮罩裁剪 V2"
+    }
+  },
+  "17": {
+    "inputs": {
+      "images": [
+        "16",
+        0
+      ]
+    },
+    "class_type": "PreviewImage",
+    "_meta": {
+      "title": "预览图像"
+    }
+  },
+  "18": {
+    "inputs": {
+      "invert_mask": false,
+      "background_image": [
+        "90",
+        0
+      ],
+      "croped_image": [
+        "25",
+        0
+      ],
+      "crop_box": [
+        "16",
+        2
+      ],
+      "croped_mask": [
+        "22",
+        0
+      ]
+    },
+    "class_type": "LayerUtility: RestoreCropBox",
+    "_meta": {
+      "title": "图层工具：恢复裁剪框"
+    }
+  },
+  "22": {
+    "inputs": {
+      "expand": 30,
+      "incremental_expandrate": 0,
+      "tapered_corners": false,
+      "flip_input": false,
+      "blur_radius": 15,
+      "lerp_alpha": 1,
+      "decay_factor": 1,
+      "fill_holes": true,
+      "mask": [
+        "16",
+        1
+      ]
+    },
+    "class_type": "GrowMaskWithBlur",
+    "_meta": {
+      "title": "Grow Mask With Blur"
+    }
+  },
+  "23": {
+    "inputs": {
+      "seed": 504769569209945,
+      "steps": 30,
+      "cfg": 1,
+      "sampler_name": "er_sde",
+      "scheduler": "simple",
+      "denoise": 1,
+      "model": [
+        "6",
+        0
+      ],
+      "positive": [
+        "4",
+        0
+      ],
+      "negative": [
+        "4",
+        1
+      ],
+      "latent_image": [
+        "4",
+        2
+      ]
+    },
+    "class_type": "KSampler",
+    "_meta": {
+      "title": "K采样器"
+    }
+  },
+  "24": {
+    "inputs": {
+      "samples": [
+        "113",
+        0
+      ],
+      "vae": [
+        "11",
+        0
+      ]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "VAE解码"
+    }
+  },
+  "25": {
+    "inputs": {
+      "temperature": 0,
+      "hue": 0,
+      "brightness": 2,
+      "contrast": 0,
+      "saturation": 10,
+      "gamma": 1,
+      "image": [
+        "24",
+        0
+      ]
+    },
+    "class_type": "ColorCorrect",
+    "_meta": {
+      "title": "ColorCorrect"
+    }
+  },
+  "31": {
+    "inputs": {
+      "invert_mask": false,
+      "grow": 5,
+      "blur": 0,
+      "mask": [
+        "16",
+        1
+      ]
+    },
+    "class_type": "LayerMask: MaskGrow",
+    "_meta": {
+      "title": "图层遮罩：遮罩扩展"
+    }
+  },
+  "35": {
+    "inputs": {
+      "images": [
+        "96",
+        0
+      ]
+    },
+    "class_type": "PreviewImage",
+    "_meta": {
+      "title": "预览图像"
+    }
+  },
+  "38": {
+    "inputs": {
+      "x": 0,
+      "y": 0,
+      "offset_x": 0,
+      "offset_y": 0,
+      "destination": [
+        "24",
+        0
+      ],
+      "source": [
+        "52",
+        0
+      ],
+      "mask": [
+        "41",
+        1
+      ]
+    },
+    "class_type": "ImageComposite+",
+    "_meta": {
+      "title": "🔧 Image Composite"
+    }
+  },
+  "41": {
+    "inputs": {
+      "expand": 20,
+      "incremental_expandrate": 0,
+      "tapered_corners": true,
+      "flip_input": false,
+      "blur_radius": 10,
+      "lerp_alpha": 1,
+      "decay_factor": 1,
+      "fill_holes": false,
+      "mask": [
+        "52",
+        1
+      ]
+    },
+    "class_type": "GrowMaskWithBlur",
+    "_meta": {
+      "title": "Grow Mask With Blur"
+    }
+  },
+  "52": {
+    "inputs": {
+      "单位": "百分比",
+      "左": 0,
+      "右": 0,
+      "上": 0,
+      "下": 0,
+      "羽化": 5,
+      "整除数": 16,
+      "图像": [
+        "90",
+        0
+      ]
+    },
+    "class_type": "孤海外补画板按方向",
+    "_meta": {
+      "title": "孤海-外补画板（按方向）"
+    }
+  },
+  "53": {
+    "inputs": {
+      "boolean": [
+        "52",
+        2
+      ],
+      "on_true": [
+        "52",
+        0
+      ],
+      "on_false": [
+        "16",
+        0
+      ]
+    },
+    "class_type": "easy ifElse",
+    "_meta": {
+      "title": "图像in"
+    }
+  },
+  "54": {
+    "inputs": {
+      "boolean": [
+        "52",
+        2
+      ],
+      "on_true": [
+        "105",
+        0
+      ],
+      "on_false": [
+        "31",
+        0
+      ]
+    },
+    "class_type": "easy ifElse",
+    "_meta": {
+      "title": "遮罩"
+    }
+  },
+  "55": {
+    "inputs": {
+      "boolean": [
+        "52",
+        2
+      ],
+      "on_true": [
+        "38",
+        0
+      ],
+      "on_false": [
+        "18",
+        0
+      ]
+    },
+    "class_type": "easy ifElse",
+    "_meta": {
+      "title": "图像out"
+    }
+  },
+  "56": {
+    "inputs": {
+      "boolean": [
+        "52",
+        2
+      ],
+      "on_true": [
+        "52",
+        0
+      ],
+      "on_false": [
+        "90",
+        0
+      ]
+    },
+    "class_type": "easy ifElse",
+    "_meta": {
+      "title": "图像对比"
+    }
+  },
+  "63": {
+    "inputs": {
+      "boolean": [
+        "52",
+        2
+      ],
+      "on_true": [
+        "3",
+        0
+      ],
+      "on_false": [
+        "71",
+        0
+      ]
+    },
+    "class_type": "easy ifElse",
+    "_meta": {
+      "title": "models"
+    }
+  },
+  "64": {
+    "inputs": {
+      "boolean": [
+        "52",
+        2
+      ],
+      "on_true": [
+        "108",
+        0
+      ],
+      "on_false": [
+        "66",
+        0
+      ]
+    },
+    "class_type": "easy ifElse",
+    "_meta": {
+      "title": "提示词"
+    }
+  },
+  "65": {
+    "inputs": {
+      "string": "No subject, simple background"
+    },
+    "class_type": "Simple String",
+    "_meta": {
+      "title": "Simple String"
+    }
+  },
+  "66": {
+    "inputs": {
+      "boolean": [
+        "70",
+        0
+      ],
+      "on_true": [
+        "108",
+        0
+      ],
+      "on_false": [
+        "65",
+        0
+      ]
+    },
+    "class_type": "easy ifElse",
+    "_meta": {
+      "title": "是否判断"
+    }
+  },
+  "68": {
+    "inputs": {
+      "string": [
+        "108",
+        0
+      ]
+    },
+    "class_type": "StringLength",
+    "_meta": {
+      "title": "长度"
+    }
+  },
+  "70": {
+    "inputs": {
+      "a_value": "",
+      "b_value": "0",
+      "operator": ">",
+      "a": [
+        "68",
+        0
+      ]
+    },
+    "class_type": "LayerUtility: BooleanOperatorV2",
+    "_meta": {
+      "title": "图层工具：布尔运算符 V2"
+    }
+  },
+  "71": {
+    "inputs": {
+      "boolean": [
+        "70",
+        0
+      ],
+      "on_true": [
+        "3",
+        0
+      ],
+      "on_false": [
+        "3",
+        0
+      ]
+    },
+    "class_type": "easy ifElse",
+    "_meta": {
+      "title": "是否判断"
+    }
+  },
+  "75": {
+    "inputs": {
+      "filename_prefix": "ComfyUI",
+      "images": [
+        "55",
+        0
+      ]
+    },
+    "class_type": "SaveImage",
+    "_meta": {
+      "title": "保存图像"
+    }
+  },
+  "77": {
+    "inputs": {
+      "水印文本": "正在使用：",
+      "字体": "苹方粗体.ttf",
+      "水印大小百分比": 15,
+      "水印不透明度": 100,
+      "水平位置": "居中",
+      "垂直位置": "靠上",
+      "X偏移百分比": 0,
+      "Y偏移百分比": 10,
+      "文字颜色": "#796777",
+      "水印平铺": false,
+      "水印角度": 0,
+      "水印间距": 10,
+      "输出透明通道": false,
+      "图像": [
+        "79",
+        0
+      ]
+    },
+    "class_type": "孤海-图像添加水印",
+    "_meta": {
+      "title": "孤海-图像添加水印"
+    }
+  },
+  "78": {
+    "inputs": {
+      "images": [
+        "85",
+        0
+      ]
+    },
+    "class_type": "PreviewImage",
+    "_meta": {
+      "title": "预览图像"
+    }
+  },
+  "79": {
+    "inputs": {
+      "width": 768,
+      "height": 512,
+      "color": "#353535"
+    },
+    "class_type": "LayerUtility: ColorImage",
+    "_meta": {
+      "title": "图层工具：纯色图像"
+    }
+  },
+  "80": {
+    "inputs": {
+      "string": "移除"
+    },
+    "class_type": "Simple String",
+    "_meta": {
+      "title": "Simple String"
+    }
+  },
+  "81": {
+    "inputs": {
+      "string": "局部重绘"
+    },
+    "class_type": "Simple String",
+    "_meta": {
+      "title": "Simple String"
+    }
+  },
+  "82": {
+    "inputs": {
+      "string": "扩图"
+    },
+    "class_type": "Simple String",
+    "_meta": {
+      "title": "Simple String"
+    }
+  },
+  "83": {
+    "inputs": {
+      "boolean": [
+        "52",
+        2
+      ],
+      "on_true": [
+        "82",
+        0
+      ],
+      "on_false": [
+        "84",
+        0
+      ]
+    },
+    "class_type": "easy ifElse",
+    "_meta": {
+      "title": "是否判断"
+    }
+  },
+  "84": {
+    "inputs": {
+      "boolean": [
+        "70",
+        0
+      ],
+      "on_true": [
+        "81",
+        0
+      ],
+      "on_false": [
+        "80",
+        0
+      ]
+    },
+    "class_type": "easy ifElse",
+    "_meta": {
+      "title": "是否判断"
+    }
+  },
+  "85": {
+    "inputs": {
+      "水印文本": [
+        "83",
+        0
+      ],
+      "字体": "苹方特粗.ttf",
+      "水印大小百分比": 30,
+      "水印不透明度": 100,
+      "水平位置": "居中",
+      "垂直位置": "靠下",
+      "X偏移百分比": 0,
+      "Y偏移百分比": 25,
+      "文字颜色": "#3390a3",
+      "水印平铺": false,
+      "水印角度": 5,
+      "水印间距": 10,
+      "输出透明通道": false,
+      "图像": [
+        "77",
+        0
+      ]
+    },
+    "class_type": "孤海-图像添加水印",
+    "_meta": {
+      "title": "孤海-图像添加水印"
+    }
+  },
+  "90": {
+    "inputs": {
+      "缩放方法": "按长边保持比例",
+      "宽度": 512,
+      "高度": 512,
+      "将边缩放到": [
+        "91",
+        0
+      ],
+      "缩放插值": "Lanczos",
+      "缩放模式": "裁剪",
+      "执行条件": "最长边大于时",
+      "启用填充色": false,
+      "填充颜色": "#ffffff",
+      "自适应旋转": false,
+      "整除数": 0,
+      "图像": [
+        "12",
+        0
+      ],
+      "遮罩": [
+        "12",
+        1
+      ]
+    },
+    "class_type": "孤海图像缩放按像素",
+    "_meta": {
+      "title": "孤海图像缩放按像素"
+    }
+  },
+  "91": {
+    "inputs": {
+      "value": 3072
+    },
+    "class_type": "ImpactInt",
+    "_meta": {
+      "title": "ImpactInt"
+    }
+  },
+  "92": {
+    "inputs": {
+      "drawn_mask": "",
+      "drawn_combine": "union",
+      "masks": [
+        "90",
+        3
+      ]
+    },
+    "class_type": "Mask Fill Holes",
+    "_meta": {
+      "title": "Mask Fill Holes"
+    }
+  },
+  "93": {
+    "inputs": {
+      "threshold": 5,
+      "mask": [
+        "92",
+        0
+      ]
+    },
+    "class_type": "ToBinaryMask",
+    "_meta": {
+      "title": "ToBinaryMask"
+    }
+  },
+  "94": {
+    "inputs": {
+      "boolean": [
+        "95",
+        0
+      ],
+      "on_true": [
+        "93",
+        0
+      ],
+      "on_false": [
+        "90",
+        3
+      ]
+    },
+    "class_type": "easy ifElse",
+    "_meta": {
+      "title": "是否判断"
+    }
+  },
+  "95": {
+    "inputs": {
+      "value": true
+    },
+    "class_type": "easy boolean",
+    "_meta": {
+      "title": "布尔"
+    }
+  },
+  "96": {
+    "inputs": {
+      "boolean": [
+        "52",
+        2
+      ],
+      "on_true": [
+        "52",
+        0
+      ],
+      "on_false": [
+        "94",
+        0
+      ]
+    },
+    "class_type": "easy ifElse",
+    "_meta": {
+      "title": "是否判断"
+    }
+  },
+  "105": {
+    "inputs": {
+      "invert_mask": false,
+      "grow": 10,
+      "blur": 1,
+      "mask": [
+        "52",
+        1
+      ]
+    },
+    "class_type": "LayerMask: MaskGrow",
+    "_meta": {
+      "title": "图层遮罩：遮罩扩展"
+    }
+  },
+  "108": {
+    "inputs": {
+      "from_translate": "auto",
+      "to_translate": "english",
+      "add_proxies": false,
+      "proxies": "",
+      "auth_data": "",
+      "service": "GoogleTranslator",
+      "text": [
+        "109",
+        0
+      ],
+      "Show proxy": "proxy_hide",
+      "Show authorization": "authorization_hide"
+    },
+    "class_type": "DeepTranslatorTextNode",
+    "_meta": {
+      "title": "Deep Translator Text Node"
+    }
+  },
+  "109": {
+    "inputs": {
+      "text": ""
+    },
+    "class_type": "CR Text",
+    "_meta": {
+      "title": "2.提示词"
+    }
+  },
+  "112": {
+    "inputs": {
+      "purge_cache": true,
+      "purge_models": true,
+      "anything": [
+        "23",
+        0
+      ]
+    },
+    "class_type": "LayerUtility: PurgeVRAM V2",
+    "_meta": {
+      "title": "图层工具：清除VRAM V2"
+    }
+  },
+  "113": {
+    "inputs": {
+      "clean_file_cache": true,
+      "clean_processes": true,
+      "clean_dlls": true,
+      "retry_times": 3,
+      "anything": [
+        "112",
+        0
+      ]
+    },
+    "class_type": "RAMCleanup",
+    "_meta": {
+      "title": "🎈RAM-Cleanup"
+    }
+  }
+}
