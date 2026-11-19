@@ -9,6 +9,11 @@ from fastapi.responses import JSONResponse
 def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(RequestValidationError)
     async def _validation(request: Request, exc: RequestValidationError) -> JSONResponse:
+        import logging
+
+        logging.getLogger("app.request").warning(
+            "422 %s %s detail=%s", request.method, request.url.path, exc.errors()[:3]
+        )
         return JSONResponse(
             status_code=422,
             content={"code": "VALIDATION_ERROR", "message": "参数校验失败", "detail": exc.errors()},

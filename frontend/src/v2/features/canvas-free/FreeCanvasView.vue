@@ -90,6 +90,10 @@ const canvasApi: CanvasApi = {
     await runFromCanvas([nodeId])
   },
   removeNode(nodeId) {
+    // 乐观移除：真实 id 立即从画布消失；临时 id 未回填前也只标记 delta（回填后自动生效）
+    const list: any[] = (flowNodes.value as any[]).filter((n) => n.id !== nodeId)
+    flowNodes.value = list as any
+    selectedIds.value.delete(nodeId)
     applyDelta({ remove_node_ids: [nodeId] })
   },
 }
@@ -233,6 +237,7 @@ async function flushSave() {
   saveState.value = 'saving'
   try {
     if (hasChanges) {
+      // 全部条目被过滤（如边端点未回填）时也要发一次空 delta 取 lock_version 对齐
       const res = await freeCanvasApi.delta(board.value.id, {
         lock_version: lockVersion.value,
         upsert_nodes: snapshot.upsert_nodes.map((n: any) => ({
@@ -240,13 +245,17 @@ async function flushSave() {
           id: typeof n.id === 'number' && Number.isFinite(n.id) && n.id > 0 ? n.id : null,
         })),
         remove_node_ids: snapshot.remove_node_ids,
-        upsert_edges: snapshot.upsert_edges.map((e) => ({
-          id: typeof e.id === 'number' ? e.id : null,
-          from_node_id: Number(e.from_node_id),
-          from_port: e.from_port || 'out',
-          to_node_id: Number(e.to_node_id),
-          to_port: e.to_port || 'in',
-        })),
+        upsert_edges: (snapshot.upsert_edges as any[])
+          // 端点还是临时 id（未回填/未保存）→ 丢弃该连线，下次 flush 再报（避免整批 422 死循环）
+          .map((e) => ({ ...e, from_node_id: Number(e.from_node_id), to_node_id: Number(e.to_node_id) }))
+          .filter((e) => Number.isFinite(e.from_node_id) && e.from_node_id > 0 && Number.isFinite(e.to_node_id) && e.to_node_id > 0)
+          .map((e) => ({
+            id: typeof e.id === 'number' ? e.id : null,
+            from_node_id: e.from_node_id,
+            from_port: e.from_port || 'out',
+            to_node_id: e.to_node_id,
+            to_port: e.to_port || 'in',
+          })),
         remove_edge_ids: snapshot.remove_edge_ids,
       })
       lockVersion.value = res.lock_version
