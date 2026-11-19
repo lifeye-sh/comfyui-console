@@ -12,6 +12,7 @@ from app.models import (
     FreeCanvasBoard,
     FreeCanvasEdge,
     FreeCanvasNode,
+    Resource,
     Task,
     TaskResource,
     Workflow,
@@ -32,6 +33,13 @@ CANVAS_REF_KEY = "__canvas_ref"
 
 class RunError(Exception):
     pass
+
+
+def _resource_media_type(db: Session, resource_id: int) -> str | None:
+    resource = db.get(Resource, resource_id)
+    if not resource or resource.deleted_at is not None:
+        return None
+    return resource.media_type
 
 
 def _workflow_version_active(db: Session, version_id: int) -> WorkflowVersion | None:
@@ -88,6 +96,43 @@ def run_nodes(
         params: dict[str, Any] = dict(payload.get("params") or {})
         if payload.get("prompt"):
             params.setdefault("prompt", str(payload["prompt"]))
+        # 上游 content 资源注入（画布连线 → 工作流媒体参数）：
+        # 按 param_schema 的媒体键（image/video/audio，media_order 排序）逐一填入，
+        # 无媒体键则退回 source_refs 兜底；用户已手填的键不覆盖。
+        upstream_ids = upstream_by_node.get(node_id) or []
+        if upstream_ids:
+            media_specs = sorted(
+                (
+                    spec
+                    for spec in (version.param_schema or [])
+                    if isinstance(spec, dict) and spec.get("type") in ("image", "video", "audio")
+                ),
+                key=lambda spec: (int(spec.get("media_order") or 0), str(spec.get("key") or "")),
+            )
+            used: set[int] = set()
+            for spec in media_specs:
+                key = str(spec.get("key") or "").strip()
+                if not key:
+                    continue
+                existing = params.get(key)
+                if existing not in (None, "", []):
+                    continue
+                want_kind = str(spec.get("type"))
+                matched = [
+                    rid
+                    for rid in upstream_ids
+                    if rid not in used and _resource_media_type(db, rid) == want_kind
+                ]
+                if not matched:
+                    continue
+                if spec.get("multiple"):
+                    max_items = int(spec.get("max_items") or 0)
+                    take = matched[:max_items] if max_items else matched
+                    params[key] = take
+                    used.update(take)
+                else:
+                    params[key] = matched[0]
+                    used.add(matched[0])
         params[CANVAS_REF_KEY] = {"board_id": board.id, "node_id": node.id, "node_key": str(node.id)}
         rows.append(
             BatchRowIn(

@@ -1,7 +1,10 @@
 <script setup lang="ts">
-// 生成节点：绑定系统工作流库的本地工作流版本 + 提示词 → Run 提交平台队列。
-import { computed, inject } from 'vue'
+// 生成节点：绑定系统工作流库的本地工作流版本 + 提示词 + 参数面板 → Run 提交平台队列。
+// 参数面板（RFC §13 / m02562 反馈）：选定工作流后拉取 param_schema，
+// 渲染可编辑参数（size/int/float/bool/select/text）；媒体参数由画布连线自动填充（只读显示）。
+import { computed, inject, ref, watch } from 'vue'
 import { Handle, Position } from '@vue-flow/core'
+import { workflowApi } from '@/api/modules'
 import { CANVAS_API_KEY, type CanvasNodeData } from './context'
 
 const props = defineProps<{ id: string; data: CanvasNodeData }>()
@@ -9,10 +12,12 @@ const api = inject(CANVAS_API_KEY)!
 
 const payload = computed(() => (props.data.canvas?.payload ?? {}) as Record<string, any>)
 const wfVersionId = computed(() => payload.value.workflow_version_id ?? null)
+const wfId = computed(() => payload.value.workflow_id ?? null)
 const wfName = computed(() => payload.value.workflow_name || '')
 const wfVersionNo = computed(() => payload.value.workflow_version_no)
 const prompt = computed(() => String(payload.value.prompt || ''))
 const run = computed(() => (payload.value.run || null) as { status?: string; error?: string } | null)
+const params = computed(() => (payload.value.params || {}) as Record<string, any>)
 
 const STATUS_META: Record<string, { label: string; className: string }> = {
   PENDING: { label: '排队中', className: 'pending' },
@@ -24,6 +29,66 @@ const STATUS_META: Record<string, { label: string; className: string }> = {
   DRAFT: { label: '未入队', className: 'failed' },
 }
 const runMeta = computed(() => (run.value?.status ? STATUS_META[run.value.status] || null : null))
+
+/* ── 参数 schema 拉取（选定工作流后） ─────────────────── */
+type ParamSpec = Record<string, any>
+const paramSpecs = ref<ParamSpec[]>([])
+const schemaLoading = ref(false)
+
+watch(
+  [wfId, wfVersionId],
+  async () => {
+    paramSpecs.value = []
+    if (!wfId.value || !wfVersionId.value) return
+    schemaLoading.value = true
+    try {
+      const detail = await workflowApi.getVersionDetail(wfId.value, wfVersionId.value)
+      paramSpecs.value = (detail?.param_schema || []) as ParamSpec[]
+    } catch {
+      paramSpecs.value = []
+    } finally {
+      schemaLoading.value = false
+    }
+  },
+  { immediate: true },
+)
+
+const editableSpecs = computed(() =>
+  paramSpecs.value.filter(
+    (s) => s && s.key && s.key !== 'prompt' && !['image', 'video', 'audio'].includes(String(s.type)),
+  ),
+)
+const mediaSpecs = computed(() =>
+  paramSpecs.value.filter((s) => s && ['image', 'video', 'audio'].includes(String(s.type))),
+)
+
+const MEDIA_ICON: Record<string, string> = { image: '🖼', video: '🎬', audio: '♪' }
+
+function specValue(spec: ParamSpec): string {
+  const v = params.value[spec.key]
+  if (v === undefined || v === null || v === '') return '—'
+  if (Array.isArray(v)) return v.length ? `素材 #${v.join(', #')}` : '—'
+  return String(v)
+}
+
+function onParamInput(spec: ParamSpec, raw: string | boolean) {
+  const patch: Record<string, any> = {}
+  const kind = String(spec.type)
+  if (raw === '') {
+    patch[spec.key] = spec.default ?? null
+  } else if (kind === 'int' || kind === 'seed') {
+    const n = Number(raw)
+    patch[spec.key] = Number.isFinite(n) ? Math.trunc(n) : null
+  } else if (kind === 'float' || kind === 'slider') {
+    const n = Number(raw)
+    patch[spec.key] = Number.isFinite(n) ? n : null
+  } else if (kind === 'bool') {
+    patch[spec.key] = Boolean(raw)
+  } else {
+    patch[spec.key] = String(raw)
+  }
+  api.updatePayload(props.id, { params: { ...params.value, ...patch } })
+}
 
 const rows = computed(() => Math.min(6, Math.max(3, Math.ceil(prompt.value.length / 28))))
 
@@ -58,6 +123,38 @@ function onInput(ev: Event) {
       @mousedown.stop
       @keydown.stop
     />
+    <div v-if="mediaSpecs.length" class="media-rows">
+      <div v-for="spec in mediaSpecs" :key="spec.key" class="media-row">
+        <span>{{ MEDIA_ICON[String(spec.type)] || '🖼' }} {{ spec.label || spec.key }}</span>
+        <b :class="{ filled: specValue(spec) !== '—' }">{{ specValue(spec) }}</b>
+      </div>
+      <small class="media-hint">媒体参数由连线自动填充（左侧接入图片/视频/音频）</small>
+    </div>
+    <div v-if="editableSpecs.length" class="params">
+      <label v-for="spec in editableSpecs" :key="spec.key" class="param-row"
+        :title="spec.help || `${spec.label || spec.key}（${spec.type}）`">
+        <span class="k">{{ spec.label || spec.key }}</span>
+        <select
+          v-if="String(spec.type) === 'size' || (String(spec.type) === 'select' && (spec.options || []).length)"
+          class="v" :value="specValue(spec)" @change.stop="onParamInput(spec, ($event.target as HTMLSelectElement).value)"
+          @mousedown.stop @keydown.stop>
+          <option value="">未设置</option>
+          <option v-if="String(spec.type) === 'size' && spec.default" value="">{{ '' }}</option>
+          <option v-for="opt in String(spec.type) === 'size'
+            ? [spec.default, '832x1216', '960x1280', '1088x1920', '1216x832', '1280x960', '1920x1088', '1024x1024'].filter((x, i, a) => x && a.indexOf(x) === i)
+            : (spec.options || [])" :key="opt.value ?? opt" :value="opt.value ?? opt">{{ (opt.label ?? opt) }}</option>
+        </select>
+        <input v-else-if="['int', 'seed', 'float', 'slider'].includes(String(spec.type))" class="v num" type="number"
+          :min="spec.min ?? undefined" :max="spec.max ?? undefined" :step="String(spec.type) === 'int' ? '1' : '0.1'"
+          :value="params[spec.key] ?? spec.default ?? ''" placeholder="未设置"
+          @change.stop="onParamInput(spec, ($event.target as HTMLInputElement).value)" @mousedown.stop @keydown.stop />
+        <button v-else-if="String(spec.type) === 'bool'" class="v bool" type="button"
+          :class="{ on: !!params[spec.key] }"
+          @click.stop="onParamInput(spec, !params[spec.key])">{{ params[spec.key] ? '开' : '关' }}</button>
+        <input v-else class="v" type="text" :value="params[spec.key] ?? spec.default ?? ''" placeholder="未设置"
+          @change.stop="onParamInput(spec, ($event.target as HTMLInputElement).value)" @mousedown.stop @keydown.stop />
+      </label>
+    </div>
     <div class="foot">
       <button v-if="wfVersionId" class="run" :disabled="run?.status === 'RUNNING'" @click.stop="api.runNode(id)">
         ▶ Run
@@ -72,7 +169,7 @@ function onInput(ev: Event) {
 
 <style scoped>
 .gen-node {
-  width: 224px;
+  width: 236px;
   overflow: hidden;
   background: var(--ws-surface);
   border: 1px solid color-mix(in srgb, var(--ws-primary) 30%, var(--ws-border));
@@ -121,133 +218,90 @@ function onInput(ev: Event) {
   color: var(--ws-danger);
   background: color-mix(in srgb, var(--ws-danger) 14%, transparent);
 }
-.status + .del {
-  margin-left: 0;
-}
-.del {
-  margin-left: auto;
-  display: grid;
-  place-items: center;
-  width: 20px;
-  height: 20px;
-  color: var(--ws-text-subtle);
-  font-size: 11px;
-  cursor: pointer;
-  background: transparent;
-  border: 0;
-  border-radius: 6px;
-  opacity: 0;
-  transition: opacity 0.12s ease;
-}
-.gen-node:hover .del {
-  opacity: 1;
-}
-.del:hover {
-  color: var(--ws-text);
-  background: var(--ws-surface-soft);
-}
+
 .wf {
   display: flex;
   align-items: center;
   gap: 8px;
-  width: calc(100% - 16px);
-  margin: 7px 8px 0;
-  padding: 8px 9px;
-  text-align: left;
-  cursor: pointer;
+  width: calc(100% - 18px);
+  min-height: 30px;
+  padding: 4px 10px;
+  color: var(--ws-text);
   background: var(--ws-surface-soft);
   border: 1px solid var(--ws-border);
-  border-radius: 9px;
+  border-radius: 8px;
+  cursor: pointer;
+  margin: 7px 9px 0;
+  text-align: left;
+}
+.wf b { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 12px; }
+.wf i { color: var(--ws-success); font-size: 10px; font-style: normal; padding-left: 6px; white-space: nowrap; }
+.wf-on { display: flex; align-items: center; gap: 5px; overflow: hidden; }
+.wf-off { color: var(--ws-text-subtle); font-size: 11px; flex: 1; }
+.sw { margin-left: auto; color: var(--ws-text-subtle); font-size: 10px; white-space: nowrap; }
+
+.prompt {
+  display: block;
+  width: calc(100% - 18px);
+  margin: 8px auto 0;
+  box-sizing: border-box;
+  padding: 8px 10px;
   color: var(--ws-text);
+  background: var(--ws-surface-soft);
+  border: 1px solid var(--ws-border);
+  border-radius: 8px;
   font-size: 11px;
+  line-height: 1.6;
+  resize: none;
 }
-.wf:hover {
-  border-color: var(--ws-border-strong);
-}
-.wf-on {
-  display: flex;
+
+.params { display: grid; gap: 5px; margin: 8px 9px 0; }
+.param-row {
+  display: grid;
+  grid-template-columns: auto 1fr;
   align-items: center;
   gap: 6px;
-  min-width: 0;
-  flex: 1;
-}
-.wf-on b {
-  min-width: 0;
-  overflow: hidden;
-  font-weight: 600;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.wf-on i {
-  flex: none;
-  padding: 1px 6px;
-  color: var(--ws-on-primary);
-  font-size: 9px;
-  font-style: normal;
-  font-weight: 700;
-  background: var(--ws-primary);
-  border-radius: 999px;
-}
-.wf-off {
-  flex: 1;
-  color: var(--ws-text-subtle);
-}
-.sw {
-  flex: none;
-  color: var(--ws-primary);
   font-size: 10px;
 }
-.prompt {
-  width: calc(100% - 16px);
-  margin: 7px 8px 0;
-  padding: 7px 9px;
+.param-row .k { color: var(--ws-text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 84px; }
+.param-row .v {
+  min-height: 24px;
+  padding: 2px 7px;
   color: var(--ws-text);
-  font: inherit;
-  font-size: 11.5px;
-  line-height: 1.5;
-  resize: vertical;
   background: var(--ws-bg-elevated);
   border: 1px solid var(--ws-border);
-  border-radius: 9px;
+  border-radius: 6px;
+  font-size: 11px;
+  box-sizing: border-box;
+  width: 100%;
 }
-.prompt:focus {
-  outline: none;
-  border-color: var(--ws-border-strong);
-}
+.param-row .v.num { min-width: 0; }
+.param-row .v.bool { cursor: pointer; text-align: center; color: var(--ws-text-muted); }
+.param-row .v.bool.on { color: var(--ws-primary); border-color: color-mix(in srgb, var(--ws-primary) 50%, var(--ws-border)); }
+
+.media-rows { display: grid; gap: 4px; margin: 8px 9px 0; padding: 6px 8px; background: var(--ws-bg-elevated); border: 1px dashed var(--ws-border); border-radius: 7px; }
+.media-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 10px; color: var(--ws-text-muted); }
+.media-row b { font-weight: 500; white-space: nowrap; max-width: 130px; overflow: hidden; text-overflow: ellipsis; }
+.media-row b.filled { color: var(--ws-success); }
+.media-hint { color: var(--ws-text-subtle); font-size: 9px; line-height: 1.4; }
+
 .foot {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 7px 9px 9px;
+  padding: 10px 9px 9px;
 }
 .run {
-  padding: 5px 16px;
+  min-height: 30px;
+  padding: 0 14px;
   color: var(--ws-on-primary);
-  font-size: 11px;
-  font-weight: 700;
-  cursor: pointer;
   background: var(--ws-primary);
   border: 0;
   border-radius: 8px;
+  font-weight: 700;
+  cursor: pointer;
 }
-.run:hover:not(:disabled) {
-  background: var(--ws-primary-strong);
-}
-.run:disabled {
-  opacity: 0.55;
-  cursor: default;
-}
-.hint {
-  color: var(--ws-text-subtle);
-  font-size: 10px;
-}
-.err {
-  min-width: 0;
-  flex: 1;
-  overflow: hidden;
-  color: var(--ws-danger);
-  font-size: 10px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
+.run:disabled { opacity: 0.45; cursor: not-allowed; }
+.hint { color: var(--ws-text-subtle); font-size: 10px; }
+.err { margin-left: auto; color: var(--ws-danger); font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 110px; }
 </style>

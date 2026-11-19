@@ -32,9 +32,10 @@ os.environ["COMFY_CONSOLE_DATABASE_URL"] = (
 )
 os.environ["COMFY_CONSOLE_STORAGE_PATH"] = str(TEST_STORAGE_PATH)
 # 测试不读本地 .env：灰度开关必须显式管理（防止开发者 .env 的
-# COMFY_CONSOLE_ASSISTANT_ENABLED=true 泄入「默认关闭」断言）。
+# COMFY_CONSOLE_ASSISTANT_ENABLED=true / V5_CANVAS_ENABLED=true 泄入「默认关闭」断言）。
 os.environ.setdefault("COMFY_CONSOLE_ASSISTANT_ENABLED", "false")
 os.environ.setdefault("COMFY_CONSOLE_SHORT_DRAMA_ENABLED", "true")
+os.environ.setdefault("COMFY_CONSOLE_V5_CANVAS_ENABLED", "false")
 
 
 @pytest.fixture

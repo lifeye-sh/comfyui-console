@@ -19,6 +19,7 @@ const navItems = [
   { icon: 'pin', label: '空间与分镜', phase: 'P3', key: 'spatial' },
   { icon: 'drama', label: '视频制作', phase: 'P4', key: 'director' },
   { icon: 'check', label: '质检与交付', phase: 'P5', key: 'quality' },
+  { icon: 'edit', label: '自由画布', phase: 'V5', key: 'canvas' },
 ]
 const currentEpisode = computed(() => episodes.value.find((episode) => episode.id === episodeId.value) || episodes.value[0] || null)
 
@@ -52,6 +53,7 @@ function openNav(key: string) {
     spatial: '/v2/drama/projects/'+projectId.value+'/episodes/'+episodeId.value+'/spatial',
     director: '/v2/drama/projects/'+projectId.value+'/episodes/'+episodeId.value+'/director',
     quality: '/v2/drama/projects/'+projectId.value+'/episodes/'+episodeId.value+'/quality',
+    canvas: '/v2/drama/projects/'+projectId.value+'/canvas',
   }
   void router.push(routes[key])
 }

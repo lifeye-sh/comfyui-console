@@ -629,7 +629,15 @@ export const workflowApi = {
   addVersion: (id: number, body: any) =>
     http.post(`/workflows/${id}/versions`, body).then((r) => r.data),
   getVersionDetail: (workflowId: number, versionId: number) =>
-    http.get(`/workflows/${workflowId}/versions/${versionId}/detail`).then((r) => r.data),
+    http.get(`/workflows/${workflowId}/versions/${versionId}/detail`).then((r) => r.data as {
+      id: number
+      version: number
+      param_schema: Array<Record<string, any>>
+      api_json?: Record<string, any>
+      output_mapping?: Record<string, any> | null
+      text_output_config?: Record<string, any> | null
+      nodes?: Array<Record<string, any>>
+    }),
   updateVersion: (workflowId: number, versionId: number, body: any) =>
     http.patch(`/workflows/${workflowId}/versions/${versionId}`, body).then((r) => r.data),
   parse: (api_json: any, generation_type_code?: string, parameters?: any[]) =>
@@ -742,17 +750,16 @@ export type FreeCanvasLabel = {
 }
 export type FreeCanvasDeltaResult = FreeCanvasBoard
 export const freeCanvasApi = {
-  baseURL: '/api/v2/free-canvas',
   listBoards: (projectId: number) =>
-    http.get(`/v2/free-canvas/projects/${projectId}/boards`).then((r) => r.data),
+    http.get(`free-canvas/projects/${projectId}/boards`, { baseURL: '/api/v2' }).then((r) => r.data),
   createBoard: (projectId: number, body: { title?: string; episode_id?: number | null }) =>
-    http.post(`/v2/free-canvas/projects/${projectId}/boards`, body).then((r) => r.data),
+    http.post(`free-canvas/projects/${projectId}/boards`, body, { baseURL: '/api/v2' }).then((r) => r.data),
   getBoard: (boardId: number) =>
-    http.get(`/v2/free-canvas/boards/${boardId}`).then((r) => r.data),
+    http.get(`free-canvas/boards/${boardId}`, { baseURL: '/api/v2' }).then((r) => r.data),
   patchBoard: (boardId: number, body: { title?: string; viewport?: unknown; lock_version?: number }) =>
-    http.patch(`/v2/free-canvas/boards/${boardId}`, body).then((r) => r.data),
+    http.patch(`free-canvas/boards/${boardId}`, body, { baseURL: '/api/v2' }).then((r) => r.data),
   deleteBoard: (boardId: number) =>
-    http.delete(`/v2/free-canvas/boards/${boardId}`).then((r) => r.data),
+    http.delete(`free-canvas/boards/${boardId}`, { baseURL: '/api/v2' }).then((r) => r.data),
   delta: (boardId: number, body: {
     lock_version: number
     upsert_nodes?: Array<{ id?: number; kind: 'content' | 'generator' | 'note'; pos_x: number; pos_y: number; width?: number | null; height?: number | null; payload?: Record<string, any>; label_ids?: number[] }>
@@ -760,15 +767,15 @@ export const freeCanvasApi = {
     upsert_edges?: Array<{ id?: number; from_node_id: number; from_port?: string; to_node_id: number; to_port?: string }>
     remove_edge_ids?: number[]
   }) =>
-    http.post(`/v2/free-canvas/boards/${boardId}/delta`, body).then((r) => r.data),
+    http.post(`free-canvas/boards/${boardId}/delta`, body, { baseURL: '/api/v2' }).then((r) => r.data),
   run: (boardId: number, nodeIds: number[]) =>
-    http.post(`/v2/free-canvas/boards/${boardId}/run`, { node_ids: nodeIds }).then((r) => r.data),
+    http.post(`free-canvas/boards/${boardId}/run`, { node_ids: nodeIds }, { baseURL: '/api/v2' }).then((r) => r.data),
   listLabels: (projectId: number) =>
-    http.get(`/v2/free-canvas/projects/${projectId}/labels`).then((r) => r.data),
+    http.get(`free-canvas/projects/${projectId}/labels`, { baseURL: '/api/v2' }).then((r) => r.data),
   createLabel: (projectId: number, body: { name: string; color?: string }) =>
-    http.post(`/v2/free-canvas/projects/${projectId}/labels`, body).then((r) => r.data),
+    http.post(`free-canvas/projects/${projectId}/labels`, body, { baseURL: '/api/v2' }).then((r) => r.data),
   deleteLabel: (projectId: number, labelId: number) =>
-    http.delete(`/v2/free-canvas/projects/${projectId}/labels/${labelId}`).then((r) => r.data),
+    http.delete(`free-canvas/projects/${projectId}/labels/${labelId}`, { baseURL: '/api/v2' }).then((r) => r.data),
 }
 
 export const resourceApi = {

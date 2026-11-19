@@ -167,11 +167,14 @@ def submit_batch(db: Session, batch: Batch, *, commit: bool = True) -> dict:
         version = db.get(WorkflowVersion, wv)
         if version and version.param_schema:
             reserved_context = (t.params or {}).get("__asset_context")
+            reserved_canvas = (t.params or {}).get("__canvas_ref")
             clean_params, validation_errors = workflow_service.validate_task_params(
                 db, version, t.params or {}, t.user_id
             )
             if isinstance(reserved_context, dict):
                 clean_params["__asset_context"] = reserved_context
+            if isinstance(reserved_canvas, dict):
+                clean_params["__canvas_ref"] = reserved_canvas
         elif version:
             # Legacy workflow versions may not have a schema snapshot yet.
             clean_params, validation_errors = dict(t.params or {}), []
@@ -182,9 +185,6 @@ def submit_batch(db: Session, batch: Batch, *, commit: bool = True) -> dict:
             invalid += 1
             continue
         t.params = clean_params
-        reserved_canvas = (t.params or {}).get("__canvas_ref")
-        if isinstance(reserved_canvas, dict):
-            t.params["__canvas_ref"] = reserved_canvas
         effective_type_id = t.generation_type_id or batch.generation_type_id
         if effective_type_id:
             generation_type = db.get(GenerationType, effective_type_id)

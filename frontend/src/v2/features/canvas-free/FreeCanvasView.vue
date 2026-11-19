@@ -549,7 +549,7 @@ async function onLabelDelete(labelId: number) {
 /* 工作流模态选完回填 */
 function onWorkflowPick(versionId: number, meta: { workflowId: number; name: string; versionNo: number }) {
   if (!pickerTarget) return
-  canvasApi.updatePayload(pickerTarget, { workflow_version_id: versionId, workflow_name: meta.name, workflow_version_no: meta.versionNo || null })
+  canvasApi.updatePayload(pickerTarget, { workflow_version_id: versionId, workflow_name: meta.name, workflow_version_no: meta.versionNo || null, workflow_id: meta.workflowId, params: {} })
   pickerTarget = ''
 }
 
