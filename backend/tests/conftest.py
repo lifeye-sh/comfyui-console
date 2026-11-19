@@ -31,6 +31,10 @@ os.environ["COMFY_CONSOLE_DATABASE_URL"] = (
     f"sqlite:///{TEST_DATABASE_PATH.as_posix()}"
 )
 os.environ["COMFY_CONSOLE_STORAGE_PATH"] = str(TEST_STORAGE_PATH)
+# 测试不读本地 .env：灰度开关必须显式管理（防止开发者 .env 的
+# COMFY_CONSOLE_ASSISTANT_ENABLED=true 泄入「默认关闭」断言）。
+os.environ.setdefault("COMFY_CONSOLE_ASSISTANT_ENABLED", "false")
+os.environ.setdefault("COMFY_CONSOLE_SHORT_DRAMA_ENABLED", "true")
 
 
 @pytest.fixture
@@ -44,6 +48,19 @@ def monkey_patch_enabled():  # -> Iterator[None]
         yield
     finally:
         assistant_module.settings.assistant_enabled = original
+
+
+@pytest.fixture
+def monkey_patch_canvas_enabled():  # -> Iterator[None]
+    """V5 自由画布开关：临时开启，用后还原。"""
+    from app.api.v2 import free_canvas as free_canvas_module
+
+    original = free_canvas_module.settings.v5_canvas_enabled
+    free_canvas_module.settings.v5_canvas_enabled = True
+    try:
+        yield
+    finally:
+        free_canvas_module.settings.v5_canvas_enabled = original
 
 
 @pytest.fixture

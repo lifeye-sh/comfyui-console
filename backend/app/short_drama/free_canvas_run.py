@@ -1,0 +1,339 @@
+"""V5 自由画布 Run 服务（RFC §13.2）：生成节点 → 平台批次 → 产物回写 content 节点。"""
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session, selectinload
+
+from app.models import (
+    Batch,
+    FreeCanvasBoard,
+    FreeCanvasEdge,
+    FreeCanvasNode,
+    Task,
+    TaskResource,
+    Workflow,
+    WorkflowVersion,
+)
+from app.schemas.schemas import BatchCreateIn, BatchRowIn
+from app.services import batch_service
+from app.short_drama.free_canvas_service import (
+    BoardNotFoundError,
+    ValidationError,
+    _load_board,
+)
+
+logger = logging.getLogger(__name__)
+
+CANVAS_REF_KEY = "__canvas_ref"
+
+
+class RunError(Exception):
+    pass
+
+
+def _workflow_version_active(db: Session, version_id: int) -> WorkflowVersion | None:
+    version = db.get(WorkflowVersion, version_id)
+    if not version:
+        return None
+    workflow = db.get(Workflow, version.workflow_id)
+    if not workflow or workflow.status != "active":
+        return None
+    return version
+
+
+def run_nodes(
+    db: Session,
+    owner_id: int,
+    board_id: int,
+    node_ids: list[int],
+) -> dict[str, Any]:
+    """把选中的生成节点提交为一次平台批次。
+
+    只做两件校验：工作流版本存在且 active、生成节点必须存在于本画布。
+    参数校验完全交给既有 validate_task_params（submit_batch 内）。
+    """
+    board = _load_board(db, owner_id, board_id)
+    nodes_by_id = {node.id: node for node in board.nodes}
+    if not node_ids:
+        raise ValidationError("未选择要运行的生成节点")
+    unique_ids: list[int] = []
+    seen: set[int] = set()
+    for raw in node_ids:
+        node_id = int(raw)
+        if node_id in seen:
+            continue
+        seen.add(node_id)
+        unique_ids.append(node_id)
+
+    upstream_by_node = _collect_upstreams(db, board.id)
+    rows: list[BatchRowIn] = []
+    results: list[dict[str, Any]] = []
+    for node_id in unique_ids:
+        node = nodes_by_id.get(node_id)
+        if not node:
+            results.append({"node_id": node_id, "ok": False, "error": "节点不存在"})
+            continue
+        if node.kind != "generator":
+            results.append({"node_id": node_id, "ok": False, "error": "只有生成节点可以运行"})
+            continue
+        payload = node.payload or {}
+        version_id = int(payload.get("workflow_version_id") or 0)
+        version = _workflow_version_active(db, version_id) if version_id else None
+        if not version:
+            results.append({"node_id": node_id, "ok": False, "error": "未选择有效的工作流（仅系统工作流库）"})
+            continue
+        params: dict[str, Any] = dict(payload.get("params") or {})
+        if payload.get("prompt"):
+            params.setdefault("prompt", str(payload["prompt"]))
+        params[CANVAS_REF_KEY] = {"board_id": board.id, "node_id": node.id, "node_key": str(node.id)}
+        rows.append(
+            BatchRowIn(
+                row_no=len(rows),
+                generation_type_id=payload.get("generation_type_id"),
+                workflow_version_id=version.id,
+                params=params,
+            )
+        )
+        results.append({"node_id": node_id, "ok": True})
+
+    rows = [row for row in rows if row.params.get(CANVAS_REF_KEY)]
+    skipped = [item for item in results if not item.get("ok")]
+    if not rows:
+        raise ValidationError("没有可运行的生成节点：" + ("；".join(str(item.get("error")) for item in skipped) or "未知原因"))
+
+    batch = batch_service.create_batch(
+        db,
+        BatchCreateIn(
+            name=f"画布 {board.title} · {len(rows)} 个生成节点",
+            generation_type_id=rows[0].generation_type_id,
+            workflow_version_id=rows[0].workflow_version_id,
+            rows=rows,
+        ),
+        owner_id,
+    )
+    submit = batch_service.submit_batch(db, batch)
+    db.refresh(batch)
+    enqueued = int(submit.get("enqueued") or 0)
+    invalid = int(submit.get("invalid") or 0)
+
+    # 把校验结果写回生成节点（仅标记，不阻断其余节点）
+    tasks = db.query(Task).filter(Task.batch_id == batch.id).order_by(Task.row_no).all()
+    by_ref = {}
+    for t in tasks:
+        ref = (t.params or {}).get(CANVAS_REF_KEY) or {}
+        by_ref[ref.get("node_id")] = t
+    for node_id in unique_ids:
+        node = nodes_by_id.get(node_id)
+        if not node or node.kind != "generator":
+            continue
+        task = by_ref.get(node_id)
+        payload = dict(node.payload or {})
+        if task:
+            payload["run"] = {
+                "task_id": task.id,
+                "batch_id": batch.id,
+                "status": task.status,
+                "error": task.error or (None if task.status != "DRAFT" else "参数校验未通过，未入队"),
+            }
+        node.payload = payload
+    board.lock_version = (board.lock_version or 0) + 1
+    db.commit()
+
+    return {
+        "batch_id": batch.id,
+        "submitted": enqueued,
+        "invalid": invalid,
+        "results": results,
+        "lock_version": board.lock_version,
+    }
+
+
+def _collect_upstreams(db: Session, board_id: int) -> dict[int, list[int]]:
+    """node_id → 连线上游 content 节点的 resource_id 列表。
+
+    上游信息由前端在保存生成节点时合入 params（resource 型参数），
+    这里再次推导一份，供产物回写与后续自动注入使用。
+    """
+    edges = db.query(FreeCanvasEdge).filter(FreeCanvasEdge.board_id == board_id).all()
+    if not edges:
+        return {}
+    node_rows = (
+        db.query(FreeCanvasNode)
+        .filter(FreeCanvasNode.board_id == board_id, FreeCanvasNode.kind.in_(("content", "generator")))
+        .all()
+    )
+    kind_by_id = {node.id: node.kind for node in node_rows}
+    resource_by_node: dict[int, int | None] = {}
+    for node in node_rows:
+        if node.kind == "content":
+            resource_by_node[node.id] = int((node.payload or {}).get("resource_id") or 0) or None
+    upstream: dict[int, list[int]] = {}
+    for edge in edges:
+        if kind_by_id.get(edge.from_node_id) == "content" and kind_by_id.get(edge.to_node_id) == "generator":
+            rid = resource_by_node.get(edge.from_node_id)
+            if rid:
+                upstream.setdefault(edge.to_node_id, []).append(rid)
+    return upstream
+
+
+def bind_upstream_resources(
+    db: Session,
+    board: FreeCanvasBoard,
+    *,
+    param_schema: list[dict] | None,
+) -> None:
+    """把生成节点连线上游的第一个 content 节点 resource 注入到 params（schema 中第一个媒体型参数 key）。"""
+    upstream = _collect_upstreams(db, board.id)
+    if not upstream:
+        return
+    media_keys: list[str] = []
+    for spec in param_schema or []:
+        if isinstance(spec, dict) and spec.get("type") in ("image", "video", "audio"):
+            key = str(spec.get("key") or "").strip()
+            if key:
+                media_keys.append(key)
+    for node in board.nodes:
+        if node.kind != "generator":
+            continue
+        ids = upstream.get(node.id) or []
+        if not ids:
+            continue
+        payload = dict(node.payload or {})
+        params = dict(payload.get("params") or {})
+        if media_keys:
+            key = media_keys[0]
+            params.setdefault(key, ids[0])
+        else:
+            params.setdefault("source_refs", ids)
+        payload["params"] = params
+        node.payload = payload
+
+
+def listen_task_outputs() -> None:
+    """进程内订阅 task 总线：canvas 任务完成 → 产物落 content 节点。
+
+    在 app.lifespan 里调用一次；幂等（模块级标记）。
+    """
+    global _listener_attached
+    if _listener_attached:
+        return
+    from app.core.events import bus
+
+    bus.subscribe("task", _on_task_event)
+    _listener_attached = True
+
+
+_listener_attached = False
+
+
+async def _on_task_event(payload: dict[str, Any]) -> None:
+    event_type = str(payload.get("type") or "")
+    if event_type not in ("completed", "failed"):
+        return
+    task_id = int(payload.get("task_id") or 0)
+    if not task_id:
+        return
+    from app.db import SessionLocal
+
+    db = SessionLocal()
+    try:
+        task = db.get(Task, task_id)
+        if not task:
+            return
+        ref = (task.params or {}).get(CANVAS_REF_KEY)
+        if not isinstance(ref, dict) or not ref.get("board_id") or not ref.get("node_id"):
+            return
+        if event_type == "failed":
+            _mark_failed(db, task, str((payload.get("payload") or {}).get("error") or task.error or "任务失败"))
+            db.commit()
+            return
+        resource_ids = [row.resource_id for row in db.query(TaskResource.resource_id).filter(TaskResource.task_id == task_id, TaskResource.role == "output")]
+        _write_outputs(db, task, ref, resource_ids)
+        db.commit()
+    except Exception:  # noqa: BLE001 — 回写失败绝不影响任务主链路
+        db.rollback()
+        logger.exception("free-canvas output writeback failed task=%s", task_id)
+    finally:
+        db.close()
+
+
+def _mark_failed(db: Session, task: Task, message: str) -> None:
+    node = _find_node(db, task)
+    if not node:
+        return
+    payload = dict(node.payload or {})
+    run = dict(payload.get("run") or {})
+    run.update({"task_id": task.id, "batch_id": task.batch_id, "status": "FAILED", "error": message})
+    payload["run"] = run
+    node.payload = payload
+
+
+def _find_node(db: Session, task: Task) -> FreeCanvasNode | None:
+    ref = (task.params or {}).get(CANVAS_REF_KEY) or {}
+    board_id, node_id = ref.get("board_id"), ref.get("node_id")
+    if not board_id or not node_id:
+        return None
+    return (
+        db.query(FreeCanvasNode)
+        .filter(FreeCanvasNode.id == int(node_id), FreeCanvasNode.board_id == int(board_id))
+        .first()
+    )
+
+
+def _write_outputs(db: Session, task: Task, ref: dict[str, Any], resource_ids: list[int]) -> None:
+    board = db.get(FreeCanvasBoard, int(ref["board_id"]))
+    node = _find_node(db, task)
+    if not board or not node:
+        return
+    payload = dict(node.payload or {})
+    run = dict(payload.get("run") or {})
+    run.update({"task_id": task.id, "batch_id": task.batch_id, "status": "SUCCESS", "error": None})
+    payload["run"] = run
+    node.payload = payload
+
+    if not resource_ids:
+        return
+    existing = (
+        db.query(FreeCanvasNode)
+        .filter(
+            FreeCanvasNode.board_id == board.id,
+            FreeCanvasNode.kind == "content",
+        )
+        .all()
+    )
+    known_sources = {int((n.payload or {}).get("run_task_id") or 0) for n in existing}
+    # 幂等：同一任务只落一次产物节点
+    if task.id in known_sources:
+        return
+    created: list[FreeCanvasNode] = []
+    for rid in resource_ids:
+        out = FreeCanvasNode(
+            board_id=board.id,
+            kind="content",
+            pos_x=float(node.pos_x) + 280.0,
+            pos_y=float(node.pos_y) + float(created.__len__()) * 180.0,
+            width=220.0,
+            height=180.0,
+            payload={
+                "source": "run_output",
+                "resource_id": int(rid),
+                "label_ids": [],
+                "title": (node.payload or {}).get("title") or "生成产物",
+                "run_task_id": task.id,
+            },
+        )
+        db.add(out)
+        db.flush()
+        created.append(out)
+    for out in created:
+        db.add(
+            FreeCanvasEdge(
+                board_id=board.id,
+                from_node_id=node.id,
+                to_node_id=out.id,
+            )
+        )
+    board.lock_version = (board.lock_version or 0) + 1

@@ -53,3 +53,10 @@ export function isV3DirectorEnabled(): boolean {
 export function isAIAssistantEnabled(): boolean {
   return isV2Enabled() && envFlag(import.meta.env.VITE_AI_ASSISTANT_ENABLED, false)
 }
+
+/**
+ * V5 自由画布（RFC §13）。默认关闭；后端 v5_canvas_enabled 关闭时 /api/v2/free-canvas* 一律 404。
+ */
+export function isV5CanvasEnabled(): boolean {
+  return isShortDramaEnabled() && envFlag(import.meta.env.VITE_V5_CANVAS_ENABLED, false)
+}

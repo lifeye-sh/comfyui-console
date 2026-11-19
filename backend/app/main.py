@@ -44,6 +44,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # 3. 启动调度器
     await dispatcher.start()
     logger.info("Dispatcher started")
+    if settings.v5_canvas_enabled:
+        from app.short_drama import free_canvas_run
+
+        free_canvas_run.listen_task_outputs()
+        logger.info("Free-canvas output listener attached")
     if settings.short_drama_enabled:
         await story_worker.start()
         logger.info("Story Worker started")
@@ -94,6 +99,7 @@ from app.api.v1 import (  # noqa: E402
 )
 from app.api.v2 import (  # noqa: E402
     generation_type_configs as _v2_generation_type_configs,
+    free_canvas as _v2_free_canvas,
     short_drama as _v2_short_drama,
     short_drama_director as _v2_short_drama_director,
     image_providers as _v2_image_providers,
@@ -124,6 +130,7 @@ app.include_router(_runtime.router, prefix=api_prefix)
 app.include_router(_v2_generation_type_configs.router, prefix="/api/v2")
 app.include_router(_v2_short_drama.router, prefix="/api/v2")
 app.include_router(_v2_short_drama_director.router, prefix="/api/v2")
+app.include_router(_v2_free_canvas.router, prefix="/api/v2")
 app.include_router(_v2_image_providers.router, prefix="/api/v2")
 app.include_router(_v2_structured_imports.router, prefix="/api/v2")
 app.include_router(_v2_assistant.router, prefix="/api/v2")

@@ -46,6 +46,17 @@ export type AssistantToolTrace = {
   summary?: string
   elapsed_ms?: number
 }
+/** 消息附带媒体（meta.attachments，用户从素材库选择或助手工具产出）。 */
+export type AssistantMessageAttachment = {
+  resource_id: number
+  filename?: string
+  media_type: 'image' | 'video' | 'audio'
+  mime?: string
+  width?: number | null
+  height?: number | null
+  duration?: number | null
+  note?: string
+}
 
 /** SSE 事件（POST /conversations/{id}/messages，docs/v4 §5.4）。 */
 export type AssistantActionPayload = {
@@ -88,7 +99,7 @@ export type AssistantSseHandler = {
  */
 export async function streamAssistantMessage(
   conversationId: number,
-  body: { content: string; context_page?: string },
+  body: { content: string; context_page?: string; attachments?: AssistantMessageAttachment[] },
   handler: AssistantSseHandler,
   signal?: AbortSignal,
 ): Promise<void> {
@@ -443,7 +454,7 @@ export const shortDramaApi = {
   aiProviders: () => http.get('/short-drama/ai/providers', { baseURL: '/api/v2' }).then(r=>r.data as AIProvider[]),
   createAIProvider: (body:Record<string,unknown>) => http.post('/short-drama/ai/providers',body,{baseURL:'/api/v2'}).then(r=>r.data as AIProvider),
   updateAIProvider: (id:number,body:Record<string,unknown>) => http.put(`/short-drama/ai/providers/${id}`,body,{baseURL:'/api/v2'}).then(r=>r.data as AIProvider),
-  deleteAIProvider: (id:number) => http.delete(`/short-drama/ai/providers/${id}`,{baseURL:'/api/v2'}),
+  deleteAIProvider: (id:number) => http.delete(`/short-drama/ai/providers/${id}`,{baseURL:'/api/v2'}).then(r=>r.data as {deleted:boolean;detached_records?:number}),
   testAIProvider: (id:number) => http.post(`/short-drama/ai/providers/${id}/test`,null,{baseURL:'/api/v2'}).then(r=>r.data as {ok:boolean;model:string;latency_ms:number}),
   // AI 提示词模板管理
   promptTemplates: (code?:string) => http.get(`/short-drama/ai/prompt-templates`,{baseURL:'/api/v2',params:code?{code}:{}}).then(r=>r.data as Array<{id:number;code:string;name:string;version:number;system_prompt:string;user_prompt:string;enabled:boolean;created_at:string}>),
@@ -688,6 +699,76 @@ export const taskApi = {
     http.post('/tasks/bulk/action', { task_ids, action }).then((r) => r.data),
   outputs: (id: number) => http.get(`/tasks/${id}/outputs`).then((r) => r.data),
   recheck: (id: number) => http.post(`/tasks/${id}/recheck`).then((r) => r.data),
+}
+
+/**
+ * V5 自由画布（RFC §13）。画布是第一事实源；backend /api/v2/free-canvas*。
+ */
+export type FreeCanvasViewport = { x: number; y: number; zoom: number }
+export type FreeCanvasBoardSummary = {
+  id: number
+  project_id: number
+  episode_id: number | null
+  title: string
+  viewport: FreeCanvasViewport | null
+  lock_version: number
+}
+export type FreeCanvasNode = {
+  id: number
+  kind: 'content' | 'generator' | 'note'
+  pos_x: number
+  pos_y: number
+  width: number | null
+  height: number | null
+  payload: Record<string, any>
+  label_ids: number[]
+}
+export type FreeCanvasEdge = {
+  id: number
+  from_node_id: number
+  from_port: string
+  to_node_id: number
+  to_port: string
+}
+export type FreeCanvasBoard = FreeCanvasBoardSummary & {
+  nodes: FreeCanvasNode[]
+  edges: FreeCanvasEdge[]
+}
+export type FreeCanvasLabel = {
+  id: number
+  project_id: number
+  name: string
+  color: string
+}
+export type FreeCanvasDeltaResult = FreeCanvasBoard
+export const freeCanvasApi = {
+  baseURL: '/api/v2/free-canvas',
+  listBoards: (projectId: number) =>
+    http.get(`/v2/free-canvas/projects/${projectId}/boards`).then((r) => r.data),
+  createBoard: (projectId: number, body: { title?: string; episode_id?: number | null }) =>
+    http.post(`/v2/free-canvas/projects/${projectId}/boards`, body).then((r) => r.data),
+  getBoard: (boardId: number) =>
+    http.get(`/v2/free-canvas/boards/${boardId}`).then((r) => r.data),
+  patchBoard: (boardId: number, body: { title?: string; viewport?: unknown; lock_version?: number }) =>
+    http.patch(`/v2/free-canvas/boards/${boardId}`, body).then((r) => r.data),
+  deleteBoard: (boardId: number) =>
+    http.delete(`/v2/free-canvas/boards/${boardId}`).then((r) => r.data),
+  delta: (boardId: number, body: {
+    lock_version: number
+    upsert_nodes?: Array<{ id?: number; kind: 'content' | 'generator' | 'note'; pos_x: number; pos_y: number; width?: number | null; height?: number | null; payload?: Record<string, any>; label_ids?: number[] }>
+    remove_node_ids?: number[]
+    upsert_edges?: Array<{ id?: number; from_node_id: number; from_port?: string; to_node_id: number; to_port?: string }>
+    remove_edge_ids?: number[]
+  }) =>
+    http.post(`/v2/free-canvas/boards/${boardId}/delta`, body).then((r) => r.data),
+  run: (boardId: number, nodeIds: number[]) =>
+    http.post(`/v2/free-canvas/boards/${boardId}/run`, { node_ids: nodeIds }).then((r) => r.data),
+  listLabels: (projectId: number) =>
+    http.get(`/v2/free-canvas/projects/${projectId}/labels`).then((r) => r.data),
+  createLabel: (projectId: number, body: { name: string; color?: string }) =>
+    http.post(`/v2/free-canvas/projects/${projectId}/labels`, body).then((r) => r.data),
+  deleteLabel: (projectId: number, labelId: number) =>
+    http.delete(`/v2/free-canvas/projects/${projectId}/labels/${labelId}`).then((r) => r.data),
 }
 
 export const resourceApi = {

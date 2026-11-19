@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>自由画布模式 · 界面设计图 v3（无门禁 · 无预定义 · 自由连线即数据流）</title>
+<style>
+/* ===== tokens: frontend/public/theme/workspace.css ===== */
+:root{
+  --ws-bg:#151719; --ws-bg-elevated:#1c1f21; --ws-surface:#202325; --ws-surface-strong:#292d30;
+  --ws-surface-soft:#282c2e; --ws-border:#363b3e; --ws-border-strong:#535b60; --ws-text:#f1f3f3;
+  --ws-text-muted:#bdc4c7; --ws-text-subtle:#99a3a8; --ws-primary:#a7d8d1; --ws-primary-strong:#97c9c2;
+  --ws-success:#56d6a1; --ws-warning:#f2bd62; --ws-danger:#ff7f91; --ws-info:#69c7ff;
+  --ws-sidebar:#191c1e; --ws-selected:#303c3b; --ws-on-primary:#142825;
+  --mono:ui-monospace,"Cascadia Mono",Consolas,"SF Mono",monospace;
+}
+*{margin:0;padding:0;box-sizing:border-box}
+body{width:1680px;font:13px/1.5 Inter,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:var(--ws-text);background:#0e1011;-webkit-font-smoothing:antialiased}
+button{font-family:inherit;cursor:pointer}
+.sheet-head{height:52px;padding:0 28px;display:flex;align-items:center;justify-content:space-between;background:#0e1011;border-bottom:1px solid #26292b}
+.sheet-head small{color:var(--ws-text-subtle);font:10px var(--mono);letter-spacing:.14em;text-transform:uppercase}
+.sheet-head b{color:var(--ws-text-muted);font:11px var(--mono);letter-spacing:.08em}
+.board-cap{height:52px;padding:0 28px;display:flex;align-items:center;gap:14px;background:#0e1011;border-top:1px solid #26292b;border-bottom:1px solid #26292b}
+.board-cap .idx{color:var(--ws-primary);font:10px var(--mono);letter-spacing:.16em}
+.board-cap b{font-size:13px}
+.board-cap small{color:var(--ws-text-subtle);font-size:11px;margin-left:auto;font:10px var(--mono)}
+
+.node{position:absolute;z-index:2;background:var(--ws-surface);border:1px solid var(--ws-border);border-radius:12px;box-shadow:0 6px 18px rgba(0,0,0,.28)}
+.edges{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:1}
+.edges path{fill:none;stroke-width:1.8}
+.edges circle{stroke:none}
+.e-flow{stroke:var(--ws-primary);opacity:.9}
+.e-run{stroke:var(--ws-primary);stroke-dasharray:6 5;opacity:.8}
+.e-dim{stroke:#59646a;opacity:.5}
+.n-dot{position:absolute;z-index:3;width:9px;height:9px;border-radius:50%;background:var(--ws-surface-strong);border:1.5px solid var(--ws-border-strong)}
+.n-dot.src{background:var(--ws-primary);border-color:var(--ws-primary)}
+.spin{display:inline-block;width:12px;height:12px;border:2px solid rgba(167,216,209,.25);border-top-color:var(--ws-primary);border-radius:50%;vertical-align:-2px;animation:rott 1s linear infinite}
+@keyframes rott{to{transform:rotate(360deg)}}
+@keyframes pulse{0%,100%{box-shadow:0 0 0 0 rgba(167,216,209,.4)}50%{box-shadow:0 0 0 6px rgba(167,216,209,0)}}
+
+.minimap{position:absolute;z-index:5;left:20px;bottom:18px;width:176px;height:100px;padding:8px;background:rgba(32,35,37,.88);border:1px solid var(--ws-border);border-radius:10px;backdrop-filter:blur(4px)}
+.minimap .mm-vp{position:absolute;left:52px;top:26px;width:72px;height:52px;border:1.5px solid var(--ws-primary);border-radius:4px;background:rgba(167,216,209,.08)}
+.mm-n{position:absolute;border-radius:2px;background:var(--ws-border-strong);opacity:.75}
+.zoom{position:absolute;z-index:5;right:24px;bottom:18px;display:flex;align-items:center;gap:2px;padding:4px;background:var(--ws-surface);border:1px solid var(--ws-border);border-radius:10px;box-shadow:0 8px 22px rgba(0,0,0,.3)}
+.zoom button{width:28px;height:28px;display:grid;place-items:center;color:var(--ws-text-muted);background:transparent;border:0;border-radius:7px;font-size:13px}
+.zoom .zval{min-width:44px;text-align:center;color:var(--ws-text-muted);font:10px var(--mono)}
+.vtoolbar{position:absolute;z-index:5;left:20px;top:22px;width:44px;padding:7px 0;display:grid;justify-items:center;gap:3px;background:var(--ws-surface);border:1px solid var(--ws-border);border-radius:11px;box-shadow:0 8px 22px rgba(0,0,0,.35)}
+.vtoolbar button{width:32px;height:32px;display:grid;place-items:center;color:var(--ws-text-muted);background:transparent;border:0;border-radius:8px;font-size:14px}
+.vtoolbar button:first-child{color:var(--ws-primary);background:var(--ws-selected)}
+.vtoolbar .vt-sep{width:22px;height:1px;background:var(--ws-border);margin:3px 0}
+
+/* 顶栏（唯一 chrome：面包屑 + 画布切换 + 保存状态） */
+.shell{height:880px;display:grid;grid-template-rows:40px minmax(0,1fr);background:var(--ws-bg)}
+.topbar{display:flex;align-items:center;gap:14px;padding:0 16px;background:var(--ws-sidebar);border-bottom:1px solid var(--ws-border)}
+.topbar .t-back{height:26px;padding:0 10px;color:var(--ws-text-muted);background:var(--ws-surface);border:1px solid var(--ws-border);border-radius:7px;font-size:11px}
+.topbar .t-crumb{display:flex;align-items:center;gap:7px;color:var(--ws-text-muted);font-size:12px}
+.topbar .t-crumb b{color:var(--ws-text);font-weight:650}
+.tswitch{height:26px;padding:0 9px;display:flex;align-items:center;gap:6px;color:var(--ws-text);background:var(--ws-surface-soft);border:1px solid var(--ws-border);border-radius:999px;font-size:11px}
+.tswitch i{font-style:normal;font-size:8px;color:var(--ws-text-subtle)}
+.topbar .t-right{margin-left:auto;display:flex;align-items:center;gap:10px}
+.topbar .t-right .sync{display:flex;align-items:center;gap:6px;color:var(--ws-text-muted);font:10px var(--mono)}
+.sync .dot{width:6px;height:6px;border-radius:50%;background:var(--ws-success)}
+
+/* 画布 */
+.canvas{position:relative;overflow:hidden;background:
+  radial-gradient(circle at 18% 12%,rgba(105,199,255,.04),transparent 40%),
+  radial-gradient(circle at 82% 88%,rgba(167,216,209,.05),transparent 45%),
+  radial-gradient(circle,var(--ws-border) 1px,transparent 1px) 0 0/28px 28px,var(--ws-bg)}
+
+/* ---- 内容节点 ---- */
+.content{width:210px;padding:9px 10px 10px}
+.content .c-pic{position:relative;height:118px;border-radius:8px;border:1px solid var(--ws-border);overflow:hidden;background:linear-gradient(150deg,#3d4a52 0%,#232b30 55%,#2f3d46 100%)}
+.content .c-pic::after{content:"";position:absolute;inset:0;background:radial-gradient(circle at 62% 34%,rgba(255,255,255,.10),transparent 55%)}
+.content .gen-ov{position:absolute;inset:0;width:62%;background:rgba(167,216,209,.10);border-right:1.5px dashed var(--ws-primary)}
+.content .c-meta{margin-top:7px;display:flex;align-items:center;gap:6px}
+.content .c-name{font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.content .c-src{margin-left:auto;color:var(--ws-text-subtle);font:8.5px var(--mono)}
+.content .c-foot{margin-top:5px;display:flex;align-items:center;gap:4px;flex-wrap:wrap;min-height:20px}
+.lchip{display:inline-flex;align-items:center;gap:4px;padding:1px 7px;border-radius:999px;font-size:9.5px;background:var(--ws-bg-elevated);border:1px solid var(--ws-border);color:var(--ws-text-muted)}
+.lchip i{width:6px;height:6px;border-radius:50%;font-style:normal}
+.lchip.add{padding:1px 6px;color:var(--ws-text-subtle);border-style:dashed;cursor:pointer}
+.gen-badge{position:absolute;right:6px;top:6px;padding:1px 6px;color:var(--ws-on-primary);background:var(--ws-primary);border-radius:5px;font:8.5px var(--mono)}
+.out-badge{position:absolute;right:6px;top:6px;padding:1px 6px;color:var(--ws-on-primary);background:var(--ws-success);border-radius:5px;font:8.5px var(--mono)}
+
+/* ---- 生成节点 ---- */
+.gen{width:238px;padding:10px 11px;border-color:var(--ws-border-strong)}
+.gen .g-head{display:flex;align-items:center;gap:6px}
+.gen .g-head i.g-ic{width:22px;height:22px;display:grid;place-items:center;color:var(--ws-on-primary);background:var(--ws-primary);border-radius:6px;font-style:normal;font-size:11px}
+.gen .g-head b{font-size:12px}
+.gen .g-head .pill{margin-left:auto;padding:2px 8px;border-radius:999px;font-size:9.5px}
+.pill.ok{color:var(--ws-success);background:rgba(86,214,161,.14)}
+.pill.run{color:var(--ws-on-primary);background:var(--ws-primary)}
+.pill.warn{color:var(--ws-warning);background:rgba(242,189,98,.14)}
+.pill.mut{color:var(--ws-text-muted);background:var(--ws-bg-elevated)}
+.gen .g-wf{margin-top:8px;display:flex;align-items:center;gap:7px;padding:6px 9px;background:var(--ws-bg-elevated);border:1px solid var(--ws-border);border-radius:7px;font:10px var(--mono);color:var(--ws-text-muted)}
+.gen .g-wf i{font-style:normal;font-size:10px;color:var(--ws-text-subtle)}
+.gen .g-prompt{margin-top:7px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;color:var(--ws-text-muted);font-size:10.5px;background:var(--ws-bg-elevated);border:1px solid var(--ws-border);border-radius:7px;padding:6px 9px;line-height:1.5}
+.gen .g-prompt b{color:var(--ws-text);font-weight:650}
+.gen .g-params{margin-top:7px;display:flex;gap:5px;flex-wrap:wrap}
+.g-param{padding:2px 7px;color:var(--ws-text-muted);background:var(--ws-bg-elevated);border:1px solid var(--ws-border);border-radius:6px;font:9.5px var(--mono)}
+.gen .g-in{margin-top:8px;display:flex;align-items:center;gap:6px;color:var(--ws-text-subtle);font:9px var(--mono)}
+.gen .g-in .thr{flex:1;height:1px;background:repeating-linear-gradient(90deg,var(--ws-border-strong) 0 4px,transparent 4px 8px)}
+.gen .g-act{margin-top:9px;display:flex;gap:6px}
+.gen .g-act .run{flex:1;min-height:30px;display:flex;align-items:center;justify-content:center;gap:6px;color:var(--ws-on-primary);background:var(--ws-primary);border:0;border-radius:8px;font-size:11.5px;font-weight:700;animation:pulse 1.8s ease infinite}
+.gen .g-act .more{min-height:30px;padding:0 9px;color:var(--ws-text-muted);background:transparent;border:1px solid var(--ws-border);border-radius:8px;font-size:11px}
+.gen.running{border-color:rgba(167,216,209,.55);box-shadow:0 0 0 3px rgba(167,216,209,.07)}
+.gen .g-progress{margin-top:8px}
+.gen .g-progress .bar{height:5px;border-radius:3px;background:var(--ws-bg-elevated);overflow:hidden}
+.gen .g-progress .bar i{display:block;height:100%;width:58%;border-radius:3px;background:linear-gradient(90deg,var(--ws-primary-strong),var(--ws-primary))}
+
+/* ---- 便签 ---- */
+.note{width:186px;padding:10px 11px;background:#243330;border-color:#3a524c}
+.note .n-tag{display:flex;align-items:center;gap:6px;color:var(--ws-primary);font:8.5px var(--mono);letter-spacing:.1em}
+.note p{margin-top:6px;color:var(--ws-text-muted);font-size:10.5px;line-height:1.55}
+
+/* ---- 起点卡（空画布中央态） ---- */
+.starters{position:absolute;z-index:6;left:50%;top:8px;transform:translateX(-50%);display:flex;gap:10px}
+.starter{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;width:108px;height:66px;background:rgba(32,35,37,.92);border:1px solid var(--ws-border-strong);border-radius:11px;color:var(--ws-text-muted);font-size:10.5px;cursor:pointer;box-shadow:0 10px 30px rgba(0,0,0,.4)}
+.starter i{font-style:normal;font-size:15px;color:var(--ws-primary)}
+.starter.hl{border-color:var(--ws-primary);box-shadow:0 10px 30px rgba(0,0,0,.4),0 0 0 3px rgba(167,216,209,.08)}
+
+/* ---- 标签 popover ---- */
+.lpop{position:absolute;z-index:7;width:212px;padding:10px 11px;background:var(--ws-surface);border:1.5px solid var(--ws-primary);border-radius:12px;box-shadow:0 16px 44px rgba(0,0,0,.5)}
+.lpop .lp-cap{display:flex;align-items:center;justify-content:space-between}
+.lpop .lp-cap span{color:var(--ws-primary);font:9px var(--mono);letter-spacing:.1em}
+.lpop .lp-cap small{color:var(--ws-text-subtle);font-size:9px}
+.lpop .lp-in{height:26px;margin-top:8px;padding:0 8px;color:var(--ws-text);background:var(--ws-bg-elevated);border:1px solid var(--ws-border);border-radius:7px;font-size:10.5px;display:flex;align-items:center;gap:6px}
+.lpop .lp-in b{color:var(--ws-text);font-weight:650}
+.lpop .lp-cur{margin-left:auto;color:var(--ws-primary);}
+.lpop .lp-sug{margin-top:8px;display:flex;gap:5px;flex-wrap:wrap}
+.lpop .lp-row{margin-top:8px;display:grid;grid-template-columns:1fr auto auto;gap:5px;align-items:center}
+.lpop .lp-row .lchip{padding:3px 8px}
+.lpop .lp-row .px{width:20px;height:20px;display:grid;place-items:center;color:var(--ws-text-subtle);background:transparent;border:0;border-radius:6px;font-size:11px}
+.lpop .lp-note{margin-top:8px;color:var(--ws-text-subtle);font:8.5px var(--mono);border-top:1px solid var(--ws-border);padding-top:7px}
+
+/* ---- Run 浮条 ---- */
+.runbar{position:absolute;z-index:6;left:50%;transform:translateX(-50%);bottom:14px;display:flex;align-items:center;gap:12px;padding:8px 11px 8px 16px;background:rgba(32,35,37,.94);border:1px solid var(--ws-border-strong);border-radius:13px;box-shadow:0 12px 34px rgba(0,0,0,.5);backdrop-filter:blur(10px)}
+.runbar .rb-sum b{font:12.5px sans-serif}
+.runbar .rb-sum small{display:block;margin-top:1px;color:var(--ws-text-muted);font-size:10px}
+.runbar .rb-sum small em{font-style:normal;color:var(--ws-warning)}
+.rb-acts{display:flex;gap:6px}
+.rb-acts button{min-height:34px;padding:0 13px;color:var(--ws-text);background:var(--ws-surface-strong);border:1px solid var(--ws-border-strong);border-radius:9px;font-size:11.5px}
+.rb-acts .primary{color:var(--ws-on-primary);background:var(--ws-primary);border-color:var(--ws-primary);font-weight:700}
+
+/* ---- 三态旅程 ---- */
+.flow3{display:grid;grid-template-columns:repeat(3,1fr);gap:18px;padding:6px 34px 30px}
+.jcard{position:relative;border-radius:14px;border:1px solid var(--ws-border);overflow:hidden}
+.jcard .j-head{height:38px;padding:0 14px;display:flex;align-items:center;gap:9px;background:var(--ws-sidebar);border-bottom:1px solid var(--ws-border)}
+.jcard .j-head .jn{width:20px;height:20px;display:grid;place-items:center;color:var(--ws-on-primary);background:var(--ws-primary);border-radius:50%;font:10px var(--mono);font-weight:800}
+.jcard .j-head b{font-size:12.5px}
+.jcard .j-head small{margin-left:auto;color:var(--ws-text-subtle);font:9px var(--mono)}
+.jbody{position:relative;height:322px;overflow:hidden;background:radial-gradient(circle,var(--ws-border) 1px,transparent 1px) 0 0/22px 22px,var(--ws-bg)}
+.j2 .gen{left:250px;top:96px}
+.j2 .gen .g-wf .wfdrop{margin-left:auto;display:flex;align-items:center;gap:5px;color:var(--ws-text)}
+
+/* ---- 模态 ---- */
+.ghost-canvas{position:relative;height:640px;overflow:hidden;background:radial-gradient(circle,var(--ws-border) 1px,transparent 1px) 0 0/28px 28px,var(--ws-bg)}
+.modal-layer{position:absolute;inset:0;display:grid;place-items:center;background:rgba(10,12,13,.62);backdrop-filter:blur(2px)}
+.modal{width:620px;background:var(--ws-surface);border:1px solid var(--ws-border-strong);border-radius:16px;box-shadow:0 30px 90px rgba(0,0,0,.6);overflow:hidden}
+.modal>header{padding:15px 20px;display:flex;align-items:center;gap:12px;border-bottom:1px solid var(--ws-border)}
+.modal>header h3{font-size:15px}
+.modal>header small{color:var(--ws-text-muted);font-size:11px}
+.modal>header .x{margin-left:auto;width:30px;height:30px;color:var(--ws-text-muted);background:var(--ws-bg-elevated);border:1px solid var(--ws-border);border-radius:8px}
+.wf-body{padding:16px 20px;display:grid;gap:12px}
+.wf-search{height:34px;padding:0 11px;display:flex;align-items:center;gap:8px;color:var(--ws-text-subtle);background:var(--ws-bg-elevated);border:1px solid var(--ws-border);border-radius:8px;font-size:11px}
+.wf-row{display:grid;grid-template-columns:30px 1fr auto;align-items:center;gap:11px;padding:10px 12px;border-radius:10px;border:1px solid var(--ws-border);background:var(--ws-bg-elevated);cursor:pointer}
+.wf-row.on{border-color:var(--ws-primary);background:rgba(167,216,209,.07);box-shadow:0 0 0 3px rgba(167,216,209,.08)}
+.wf-row .wi{width:30px;height:30px;display:grid;place-items:center;color:var(--ws-on-primary);background:var(--ws-selected);border-radius:8px;font-style:normal;font-size:13px}
+.wf-row b{display:block;font-size:12px}
+.wf-row small{display:block;margin-top:2px;color:var(--ws-text-muted);font-size:10px}
+.wf-row small i{font-style:normal;color:var(--ws-primary);font:9px var(--mono)}
+.queue-note{margin:0;padding:8px 20px;color:var(--ws-text-subtle);font:10px var(--mono);background:var(--ws-bg-elevated);border-top:1px solid var(--ws-border)}
+.modal>footer{padding:13px 20px;display:flex;align-items:center;gap:10px;border-top:1px solid var(--ws-border)}
+.modal>footer .sum b{font-size:12.5px;display:block}
+.modal>footer .sum small{color:var(--ws-text-muted);font-size:10px}
+.modal>footer .sum{margin-right:auto}
+.modal>footer button{min-height:36px;padding:0 14px;border-radius:9px;font-size:12px;color:var(--ws-text);background:var(--ws-bg-elevated);border:1px solid var(--ws-border)}
+.modal>footer .primary{color:var(--ws-on-primary);background:var(--ws-primary);border-color:var(--ws-primary);font-weight:700}
+</style>
+</head>
+<body>
+
+<header class="sheet-head">
+  <small>COMFYUI-CONSOLE · FREE CANVAS · 界面设计图 v3 · RFC §13 修订</small>
+  <b>无门禁 · 无预定义节点 · 自由连线即数据流 · 自由标签 · 生成节点仅限系统配置的工作流 · Run 直接入平台队列</b>
+</header>
+
+<!-- ================= BOARD A：全屏自由画布 ================= -->
+<div class="shell">
+  <header class="topbar">
+    <button class="t-back">‹ 项目</button>
+    <div class="t-crumb"><b>《雾中来客》</b>·自由画布</div>
+    <button class="tswitch">第 3 集 · 地窖画布 <i>▾</i></button>
+    <div class="t-right">
+      <span class="sync"><span class="dot"></span>已保存 · 10:47</span>
+      <span class="sync" style="color:var(--ws-text-subtle)">100%</span>
+    </div>
+  </header>
+
+  <div class="canvas">
+    <svg class="edges" viewBox="0 0 1680 840" preserveAspectRatio="none">
+      <!-- 主链：img_0421 → 图生视频 → 输出 -->
+      <path class="e-flow" d="M262,208 L392,208"/>
+      <path class="e-run"  d="M630,208 L700,208"/>
+      <!-- 输出 → 首尾帧插值（第二排起点） -->
+      <path class="e-flow" d="M910,208 L1000,208"/>
+      <!-- 第二排：clip_0612(输出) → 表情包生成 -->
+      <path class="e-flow" d="M1174,428 L1204,428"/>
+      <circle cx="1204" cy="428" r="3" fill="var(--ws-primary)"/>
+      <!-- 素材库参考图 → 图生视频第二输入 -->
+      <path class="e-flow" d="M262,442 L392,330"/>
+      <!-- 便签虚连（自由，可删） -->
+      <path class="e-dim"  d="M626,500 C600,536 560,546 520,536"/>
+      <!-- 框选区（两个生成节点被选中） -->
+      <rect x="376" y="132" width="576" height="344" fill="rgba(167,216,209,.05)" stroke="var(--ws-primary)" stroke-dasharray="5 4" stroke-width="1.4" rx="8" style="fill-opacity:.01"/>
+      <!-- 边端口小点 -->
+      <circle cx="392" cy="208" r="3" fill="var(--ws-primary)"/>
+      <circle cx="630" cy="208" r="3" fill="var(--ws-primary)"/>
+      <circle cx="910" cy="208" r="3" fill="var(--ws-success)"/>
+    </svg>
+
+    <!-- 工具条 -->
+    <div class="vtoolbar">
+      <button>✥</button><button>✋</button><button>＋</button><button>⤢</button>
+      <span class="vt-sep"></span>
+      <button>☐</button><button>🔗</button><button>🗑</button>
+    </div>
+
+    <!-- 起点卡（画布顶部中央悬浮入口） -->
+    <div class="starters">
+      <button class="starter hl"><i>↑</i>上传图片</button>
+      <button class="starter"><i>▤</i>素材库</button>
+      <button class="starter"><i>✦</i>新建生成节点</button>
+      <button class="starter"><i>☐</i>便签</button>
+      <button class="starter"><i>○</i>空白开始</button>
+    </div>
+
+    <!-- 内容节点 1（上传 + 双标签） -->
+    <article class="node content" style="left:52px;top:152px">
+      <div class="c-pic"></div><span class="out-badge" style="background:var(--ws-info);right:auto;left:6px;top:6px">上传</span>
+      <div class="c-meta"><span class="c-name">img_0421 · 地窖参考</span><span class="c-src">上传</span></div>
+      <div class="c-foot">
+        <span class="lchip"><i style="background:var(--ws-success)"></i>角色·灰灰</span>
+        <span class="lchip"><i style="background:var(--ws-info)"></i>地窖</span>
+        <span class="lchip add">＋</span>
+      </div>
+    </article>
+
+    <!-- 生成节点 1（图生视频，Run 主按钮） -->
+    <article class="node gen" style="left:392px;top:144px">
+      <div class="g-head"><i class="g-ic">✦</i><b>图生视频</b><span class="pill run">待 Run</span></div>
+      <div class="g-wf"><i>⚙</i>首尾帧图生视频 · v14<i style="color:var(--ws-success)">本机</i><i class="wfdrop" style="width:0"></i><span style="margin-left:auto;color:var(--ws-text-subtle)">切换</span></div>
+      <div class="g-prompt"><b>灰灰蜷缩在门缝边，侧脸被闪电照亮…</b> 雨声环境音，手持微晃，冷暖对照强化悬念。</div>
+      <div class="g-params"><span class="g-param">5s</span><span class="g-param">16:9</span><span class="g-param">首帧+尾帧</span><span class="g-param">CFG 7.5</span></div>
+      <div class="g-in">输入 ×2<span class="thr"></span>来自连线</div>
+      <div class="g-act"><button class="run">▶ Run</button><button class="more">⋯</button></div>
+    </article>
+
+    <!-- 内容节点 2（素材库参考） -->
+    <article class="node content" style="left:52px;top:386px">
+      <div class="c-pic" style="background:linear-gradient(140deg,#33424a,#20262a 70%)"></div><span class="out-badge" style="background:var(--ws-info);right:auto;left:6px;top:6px">素材库</span>
+      <div class="c-meta"><span class="c-name">img_0398 · 旧宅外景</span><span class="c-src">Lib</span></div>
+      <div class="c-foot"><span class="lchip"><i style="background:var(--ws-info)"></i>场景·旧宅</span><span class="lchip add">＋</span></div>
+    </article>
+
+    <!-- 生成节点 2（运行中 58%） -->
+    <article class="node gen running" style="left:700px;top:144px">
+      <div class="g-head"><i class="g-ic">✦</i><b>首尾帧插值</b><span class="pill warn"><span class="spin" style="margin-right:4px"></span>58%</span></div>
+      <div class="g-wf"><i>⚙</i>段缝收敛 · 首尾帧 i2v · v14<i style="color:var(--ws-success)">本机</i></div>
+      <div class="g-params"><span class="g-param">10s → 5s+5s</span><span class="g-param">末态承接下段首帧</span></div>
+      <div class="g-progress"><div class="bar"><i></i></div></div>
+      <div class="g-in">WS 回写<span class="thr"></span>平台队列</div>
+      <div class="g-act"><button class="run" style="animation:none;background:var(--ws-surface-strong);color:var(--ws-text-muted)">队列中 · 取消</button><button class="more">⋯</button></div>
+    </article>
+
+    <!-- 输出内容节点（第二排，自动落点） -->
+    <article class="node content" style="left:964px;top:368px">
+      <div class="c-pic" style="height:86px;background:linear-gradient(150deg,#2c3438,#1e2326)"></div><span class="out-badge">产物</span>
+      <div class="c-meta"><span class="c-name">clip_0612 · 段1 成片</span><span class="c-src">run_output</span></div>
+      <div class="c-foot"><span class="lchip"><i style="background:var(--ws-warning)"></i>第3集·段1</span><span class="lchip add">＋</span></div>
+    </article>
+
+    <!-- 生成节点 3（表情包再生成，第二排右） -->
+    <article class="node gen" style="left:1204px;top:364px;width:210px">
+      <div class="g-head"><i class="g-ic">✦</i><b>表情包 · 图生视频</b><span class="pill mut">未填参数</span></div>
+      <div class="g-wf"><i>⚙</i>未选工作流（点击从系统工作流库选择…）</div>
+      <div class="g-prompt" style="color:var(--ws-text-subtle)">输入提示词，或直接 Run…</div>
+      <div class="g-act"><button class="run" style="animation:none;opacity:.55">▶ Run</button><button class="more">⋯</button></div>
+    </article>
+
+    <!-- 便签 -->
+    <article class="node note" style="left:392px;top:452px">
+      <div class="n-tag">NOTE · 自由便签</div>
+      <p>段 1 收尾慢一半更有悬念；表情包这条只做竖版 9:16。</p>
+    </article>
+
+    <!-- 标签 popover -->
+    <div class="lpop" style="left:296px;top:506px">
+      <div class="lp-cap"><span>自由标签</span><small>仅组织 · 不校验</small></div>
+      <div class="lp-in"><b>地窖</b><span style="color:var(--ws-text-subtle)">|</span><span class="lp-cur">↵ 新建</span></div>
+      <div class="lp-sug">
+        <span class="lchip"><i style="background:var(--ws-success)"></i>角色·灰灰</span>
+        <span class="lchip"><i style="background:var(--ws-info)"></i>地窖</span>
+        <span class="lchip"><i style="background:var(--ws-warning)"></i>第3集·段1</span>
+      </div>
+      <div class="lp-row">
+        <span class="lchip"><i style="background:#b48ce0"></i>表情包候选</span><button class="px">✎</button><button class="px">✕</button>
+      </div>
+      <div class="lp-note">删除标签不影响节点与产物 · 随建随删</div>
+    </div>
+
+    <!-- 框选后 Run 浮条 -->
+    <div class="runbar">
+      <div class="rb-sum"><b>已选 2 生成节点 · 将按各自连线输入执行</b><small>共 2 任务 · 先入平台队列 · <em>无门禁无审批</em></small></div>
+      <div class="rb-acts"><button>清除选区</button><button class="primary">▶ Run (2)</button></div>
+    </div>
+
+    <!-- 小地图 / 缩放 -->
+    <div class="minimap">
+      <span style="font:8px var(--mono);color:var(--ws-text-subtle);letter-spacing:.12em">MINIMAP</span>
+      <div class="mm-n" style="left:10px;top:24px;width:18px;height:34px"></div>
+      <div class="mm-n" style="left:36px;top:20px;width:44px;height:40px;background:rgba(167,216,209,.4)"></div>
+      <div class="mm-n" style="left:88px;top:20px;width:40px;height:26px;background:rgba(86,214,161,.35)"></div>
+      <div class="mm-n" style="left:88px;top:52px;width:40px;height:26px"></div>
+      <div class="mm-n" style="left:10px;top:66px;width:28px;height:22px"></div>
+      <div class="mm-vp"></div>
+    </div>
+    <div class="zoom"><button>－</button><span class="zval">100%</span><button>＋</button><span style="width:1px;height:18px;background:var(--ws-border)"></span><button>⤢</button></div>
+  </div>
+</div>
+
+<!-- ================= BOARD B：三步旅程 ================= -->
+<div class="board-cap"><span class="idx">图 2 · 从空白到成片</span><b>上传/选图 → 连线生成 → 产物再迭代（无限循环，无任何审批态；VC-F1/F2 旅程）</b><small>唯一提示：上游为空时 Run 置灰并标原因</small></div>
+<section>
+  <div class="flow3">
+    <div class="jcard j1">
+      <div class="j-head"><span class="jn">1</span><b>内容进画布</b><small>CONTENT</small></div>
+      <div class="jbody">
+        <div class="starters" style="position:absolute;left:50%;top:18px;transform:translateX(-50%);gap:8px">
+          <button class="starter hl" style="width:104px;height:72px;font-size:10px"><i style="font-size:15px">↑</i>上传图片</button>
+          <button class="starter" style="width:104px;height:72px;font-size:10px"><i style="font-size:15px">▤</i>素材库</button>
+          <button class="starter" style="width:104px;height:72px;font-size:10px"><i style="font-size:15px">☐</i>便签</button>
+        </div>
+        <article class="node content" style="left:24px;top:118px;width:190px">
+          <div class="c-pic" style="height:86px"></div><span class="out-badge" style="background:var(--ws-info);right:auto;left:6px;top:6px">上传</span>
+          <div class="c-meta"><span class="c-name">img_0421</span><span class="c-src">上传</span></div>
+          <div class="c-foot"><span class="lchip add">＋ 标签（可选）</span></div>
+        </article>
+        <div style="position:absolute;left:24px;right:16px;bottom:18px;color:var(--ws-text-subtle);font-size:10px;border-top:1px dashed var(--ws-border);padding-top:8px">标签可选：<b style="color:var(--ws-text)">"角色·灰灰"</b> 只是自由标记，无状态、无审批、随时删</div>
+      </div>
+    </div>
+    <div class="jcard j2">
+      <div class="j-head"><span class="jn">2</span><b>连线 → 生成节点</b><small>CONNECT → GENERATE</small></div>
+      <div class="jbody">
+        <svg class="edges" viewBox="0 0 548 322" preserveAspectRatio="none">
+          <path class="e-flow" d="M226,150 L268,150"/>
+        </svg>
+        <article class="node content" style="left:22px;top:96px;width:190px">
+          <div class="c-pic" style="height:80px"></div>
+          <div class="c-meta"><span class="c-name">img_0421</span></div>
+        </article>
+        <article class="node gen" style="left:268px;top:96px;width:244px">
+          <div class="g-head"><i class="g-ic">✦</i><b>图生视频</b><span class="pill mut">配置驱动</span></div>
+          <div class="g-wf"><i>⚙</i>文生视频 · v07<span class="wfdrop" style="margin-left:auto">▾</span></div>
+          <div class="g-prompt"><b>灰灰蜷缩在门缝边…</b> 雨声环境音。</div>
+          <div class="g-params"><span class="g-param">5s</span><span class="g-param">16:9</span></div>
+          <div class="g-act"><button class="run">▶ Run</button><button class="more">⋯</button></div>
+        </article>
+        <div style="position:absolute;left:22px;right:16px;bottom:18px;color:var(--ws-text-subtle);font-size:10px;border-top:1px dashed var(--ws-border);padding-top:8px">Run 即执行 → <b style="color:var(--ws-text)">任务入平台队列</b>（不直连 ComfyUI），WS 回写进度</div>
+      </div>
+    </div>
+    <div class="jcard j3">
+      <div class="j-head"><span class="jn">3</span><b>产物落节点 → 继续迭代</b><small>OUTPUT → ITERATE</small></div>
+      <div class="jbody">
+        <svg class="edges" viewBox="0 0 548 322" preserveAspectRatio="none">
+          <path class="e-run" d="M120,132 L212,132"/>
+          <path class="e-flow" d="M338,138 L404,138"/>
+        </svg>
+        <article class="node gen" style="left:22px;top:92px;width:196px">
+          <div class="g-head"><i class="g-ic">✦</i><b>图生视频</b><span class="pill ok">✓ 完成</span></div>
+          <div class="g-params"><span class="g-param">5s</span></div>
+        </article>
+        <article class="node content" style="left:212px;top:92px;width:170px">
+          <div class="c-pic" style="height:70px;background:linear-gradient(150deg,#2c3438,#1e2326)"></div><span class="out-badge">产物</span>
+          <div class="c-meta"><span class="c-name">clip_0612</span><span class="c-src">run_output</span></div>
+        </article>
+        <article class="node gen" style="left:404px;top:92px;width:128px;opacity:.92">
+          <div class="g-head"><i class="g-ic">✦</i><b>再生成</b><span class="pill mut">…</span></div>
+        </article>
+        <div style="position:absolute;left:22px;right:16px;bottom:52px;color:var(--ws-text-muted);font-size:10px;line-height:1.6">产物自动成为新内容节点并连线 → 可改参数再 Run、可继续连到下一个生成节点 → <b style="color:var(--ws-text)">无限迭代，无审批</b></div>
+        <div style="position:absolute;left:22px;right:16px;bottom:18px;color:var(--ws-text-subtle);font-size:10px;border-top:1px dashed var(--ws-border);padding-top:8px">删除/改名/重连随时可做，不影响已产出资源</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= BOARD C：工作流选择（生成节点 Run 前唯一配置） ================= -->
+<div class="board-cap"><span class="idx">图 3 · 生成节点选工作流</span><b>仅限系统配置的工作流库（Workflow / WorkflowVersion · 含创作生成的全部工作流）→ Run 入平台队列（VC-F2）</b><small>唯一"阻断"：未选工作流或连线输入为空时 Run 置灰</small></div>
+<section>
+  <div class="ghost-canvas">
+    <div class="modal-layer">
+      <div class="modal">
+        <header>
+          <span style="width:24px;height:24px;display:grid;place-items:center;color:var(--ws-on-primary);background:var(--ws-primary);border-radius:7px;font-style:normal;font-size:12px">✦</span>
+          <div><h3>选择工作流</h3><small>仅系统工作流库（Workflow / WorkflowVersion）· 含创作生成的全部工作流 · 本机 ComfyUI</small></div>
+          <button class="x">✕</button>
+        </header>
+        <div class="wf-body">
+          <div class="wf-search">🔍 按名称/能力筛选本地工作流…</div>
+          <div class="wf-row on">
+            <span class="wi">🎬</span>
+            <div><b>首尾帧图生视频 · v14 <span style="color:var(--ws-success);font:9px var(--mono)">本机 WorkflowVersion</span></b><small>首图 + 可选尾图 → 5s 视频 · <i>CFG 7.5</i> · 32 节点 · 上次运行 10:21</small></div>
+            <span class="pill run" style="padding:2px 8px;border-radius:999px;font-size:9.5px;color:var(--ws-on-primary);background:var(--ws-primary)">已选</span>
+          </div>
+          <div class="wf-row">
+            <span class="wi">🎞</span>
+            <div><b>文生视频 · v07 <span style="color:var(--ws-success);font:9px var(--mono)">本机 WorkflowVersion</span></b><small>纯提示词直出 · <i>10s</i> · 24 节点 · 产物为视频资源</small></div>
+          </div>
+          <div class="wf-row">
+            <span class="wi">🖼</span>
+            <div><b>首帧备图 · 文生图 v03 <span style="color:var(--ws-success);font:9px var(--mono)">本机 WorkflowVersion</span></b><small>先出参考帧再接 i2v · <i>1024²</i> · SDSwitch 采样</small></div>
+          </div>
+          <div class="wf-row">
+            <span class="wi">🎵</span>
+            <div><b>环境音成段 · 音频 v02 <span style="color:var(--ws-success);font:9px var(--mono)">本机 WorkflowVersion</span></b><small>雨声/心跳氛围音 · <i>15s</i> · 产物为音频资源</small></div>
+          </div>
+        </div>
+        <footer>
+          <div class="sum"><b>将按当前连线与参数执行</b><small>1 任务 · 入平台队列 · 产物自动落回画布</small></div>
+          <button>取消</button><button class="primary">选定并 Run</button>
+        </footer>
+        <p class="queue-note">⇢ 仅限系统配置的工作流：列表来自平台工作流库全量（Workflow / WorkflowVersion，含创作生成的），任务先入平台队列再派发 ComfyUI（不直连节点队列）· 无外部 API 模型 · 无门禁 · 无审批 · 无预置状态机</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+</body>
+</html>

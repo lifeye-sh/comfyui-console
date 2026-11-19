@@ -1,0 +1,1129 @@
+<script setup lang="ts">
+// 自由画布主视图（RFC §13）：画布=第一事实源；节点 content/generator/note；连线即数据流；无门禁无审批。
+// 顶栏仅 ‹ 返回 + 画布切换 + 标题 + 保存状态；底部入口浮条（上传图片/素材库/新建生成节点/便签）。
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { VueFlow, useVueFlow, type Connection, type Edge as FlowEdge, type Node as FlowNode, type NodeMouseEvent, type GraphNode } from '@vue-flow/core'
+import '@vue-flow/core/dist/style.css'
+import '@vue-flow/minimap/dist/style.css'
+import '@vue-flow/controls/dist/style.css'
+import { Background } from '@vue-flow/background'
+import { MiniMap } from '@vue-flow/minimap'
+import { Controls } from '@vue-flow/controls'
+import { freeCanvasApi, resourceApi, type FreeCanvasBoard, type FreeCanvasBoardSummary } from '@/api/modules'
+import type { ResourceItem } from '@/v2/features/assets/model'
+import { onWsEvent } from '@/ws/client'
+import { CANVAS_API_KEY, type CanvasApi, type CanvasNodeData, type CanvasKind } from './context'
+import AssetPicker from '@/v2/components/AssetPicker.vue'
+import ContentNode from './ContentNode.vue'
+import GeneratorNode from './GeneratorNode.vue'
+import NoteNode from './NoteNode.vue'
+import LabelPopover from './LabelPopover.vue'
+import RunBar from './RunBar.vue'
+import WorkflowPickerModal from './WorkflowPickerModal.vue'
+
+const route = useRoute()
+const router = useRouter()
+
+const projectId = computed(() => Number(route.params.projectId))
+const routeBoardId = computed(() => (route.params.boardId ? Number(route.params.boardId) : null))
+
+const boards = ref<FreeCanvasBoardSummary[]>([])
+const board = ref<FreeCanvasBoard | null>(null)
+const labels = ref<{ id: number; name: string; color: string }[]>([])
+const loadError = ref('')
+const loading = ref(true)
+const saveState = ref<'saved' | 'dirty' | 'saving' | 'conflict' | 'error'>('saved')
+
+const flowNodes = ref<FlowNode<CanvasNodeData>[]>([])
+const flowEdges = ref<FlowEdge[]>([])
+const selectedIds = ref<Set<string>>(new Set())
+
+const viewport = reactive({ x: 0, y: 0, zoom: 1 })
+const FLOW_ID = 'free-canvas-flow'
+const {
+  onConnect,
+  onNodeDragStop,
+  onPaneClick,
+  onMoveEnd,
+  onNodeClick: onFlowNodeClick,
+  onNodeContextMenu: onFlowNodeContextMenu,
+  onSelectionEnd,
+  fitView,
+  getSelectedNodes,
+  addSelectedNodes,
+  removeSelectedNodes,
+} = useVueFlow(FLOW_ID)
+
+/* ── API 注入（子组件 ↔ 主视图契约） ─────────────────────── */
+
+const pickerOpen = ref(false)
+const pickerCurrentVersion = ref<number | null>(null)
+let pickerTarget = ''
+
+const canvasApi: CanvasApi = {
+  labels: computed(() => labels.value).value,
+  updatePayload(nodeId, patch, opts) {
+    const n = flowNodes.value.find((x) => x.id === nodeId)
+    if (!n) return
+    const canvas = (n.data as CanvasNodeData).canvas
+    canvas.payload = { ...canvas.payload, ...patch }
+    // silent 仅表示不打断输入焦点的轻量保存；非 silent（工作流绑定等）也走同一防抖管道。
+    queueNodeForSave(n)
+    scheduleSave()
+  },
+  setNodeLabels(nodeId, labelIds) {
+    const n = flowNodes.value.find((x) => x.id === nodeId)
+    if (!n) return
+    ;(n.data as CanvasNodeData).canvas.label_ids = [...labelIds]
+    queueNodeForSave(n)
+    scheduleSave()
+  },
+  openWorkflowPicker(nodeId) {
+    const n = flowNodes.value.find((x) => x.id === nodeId)
+    if (!n) return
+    pickerTarget = nodeId
+    pickerCurrentVersion.value = (n.data as CanvasNodeData).canvas.payload?.workflow_version_id ?? null
+    pickerOpen.value = true
+  },
+  async runNode(nodeId) {
+    await runFromCanvas([nodeId])
+  },
+  removeNode(nodeId) {
+    applyDelta({ remove_node_ids: [nodeId] })
+  },
+}
+provide(CANVAS_API_KEY, canvasApi)
+
+/* ── 加载 ──────────────────────────────────────────────── */
+
+async function load() {
+  loading.value = true
+  loadError.value = ''
+  try {
+    if (!boards.value.length) boards.value = await freeCanvasApi.listBoards(projectId.value)
+    labels.value = await freeCanvasApi.listLabels(projectId.value)
+    let target = routeBoardId.value ?? boards.value[0]?.id ?? null
+    if (!target) {
+      const created = await freeCanvasApi.createBoard(projectId.value, { title: '画布 1' })
+      boards.value = [created as unknown as FreeCanvasBoardSummary, ...boards.value]
+      target = created.id
+    }
+    if (target !== routeBoardId.value) {
+      router.replace({ name: 'v2-drama-free-canvas', params: { projectId: String(projectId.value), boardId: String(target) } })
+      return // watch routeBoardId 会再触发 load
+    }
+    const got = await freeCanvasApi.getBoard(target)
+    board.value = got
+    lockVersion.value = got.lock_version
+    viewport.x = got.viewport?.x ?? 0
+    viewport.y = got.viewport?.y ?? 0
+    viewport.zoom = got.viewport?.zoom ?? 1
+    flowNodes.value = (got.nodes || []).map(nodeToFlow)
+    flowEdges.value = (got.edges || []).map((e: FreeCanvasBoard['edges'][number]) => ({
+      id: String(e.id),
+      source: String(e.from_node_id),
+      target: String(e.to_node_id),
+      sourceHandle: e.from_port || 'out',
+      targetHandle: e.to_port || 'in',
+    }))
+    await nextTick()
+    fitView({ padding: 0.2, maxZoom: 1.1 })
+  } catch (e: any) {
+    loadError.value = e?.response?.data?.message || e?.message || '画布加载失败'
+  } finally {
+    loading.value = false
+  }
+}
+
+function nodeToFlow(n: FreeCanvasBoard['nodes'][number]): FlowNode<CanvasNodeData> {
+  const canvas = n.payload && n.payload.canvas ? (n.payload.canvas as CanvasNodeData['canvas']) : { kind: 'content' as CanvasKind, payload: n.payload || {}, label_ids: n.label_ids || [] }
+  return {
+    id: String(n.id),
+    type: canvas.kind,
+    position: { x: n.pos_x, y: n.pos_y },
+    ...(n.width ? { width: n.width } : {}),
+    ...(n.height ? { height: n.height } : {}),
+    data: { canvas: { kind: canvas.kind, payload: canvas.payload || {}, label_ids: canvas.label_ids || [] } },
+  }
+}
+
+watch(routeBoardId, (id) => { if (id) void load() })
+onMounted(() => { void load() })
+
+/* ── 保存管线（防抖 800ms + 乐观锁 + delta/patch 串行单飞） ── */
+
+const lockVersion = ref(0)
+let saveTimer: number | null = null
+let saveFlight: Promise<void> = Promise.resolve()
+let viewportDirty = false
+const pendingDelta = reactive({
+  upsert_nodes: [] as any[],
+  remove_node_ids: [] as (number | string)[],
+  upsert_edges: [] as any[],
+  remove_edge_ids: [] as (number | string)[],
+})
+
+function scheduleSave() {
+  saveState.value = 'dirty'
+  if (saveTimer) window.clearTimeout(saveTimer)
+  saveTimer = window.setTimeout(() => {
+    saveTimer = null
+    saveFlight = saveFlight.then(() => flushSave())
+  }, 800)
+}
+
+/** delta 与 patchBoard 共用串行队列：锁版以最后完成的请求为准，避免并发互踩。 */
+async function withSaveLock(fn: () => Promise<void>) {
+  saveFlight = saveFlight.then(fn).catch(() => {})
+  await saveFlight
+}
+
+function nodeToUpsert(n: FlowNode, id: number | null = Number(n.id)): Record<string, any> {
+  const canvas = (n.data as CanvasNodeData).canvas
+  return {
+    id,
+    kind: canvas.kind,
+    pos_x: n.position?.x ?? 0,
+    pos_y: n.position?.y ?? 0,
+    ...(n.width ? { width: Number(n.width) } : {}),
+    ...(n.height ? { height: Number(n.height) } : {}),
+    payload: canvas.payload,
+    label_ids: canvas.label_ids,
+  }
+}
+
+function applyDelta(patch: Partial<typeof pendingDelta>) {
+  if (patch.upsert_nodes?.length) pendingDelta.upsert_nodes.push(...patch.upsert_nodes)
+  if (patch.remove_node_ids?.length) pendingDelta.remove_node_ids.push(...patch.remove_node_ids)
+  if (patch.upsert_edges?.length) pendingDelta.upsert_edges.push(...patch.upsert_edges)
+  if (patch.remove_edge_ids?.length) pendingDelta.remove_edge_ids.push(...patch.remove_edge_ids)
+  scheduleSave()
+}
+
+/** 把节点并入（替换）pendingDelta.upsert_nodes：delta 同节点后提交者为准。 */
+function queueNodeForSave(n: FlowNode) {
+  const list = pendingDelta.upsert_nodes
+  const idx: number = list.findIndex((item: any) => item.id !== null && Number(item.id) === Number(n.id))
+  const upsert = nodeToUpsert(n)
+  if (idx >= 0) list[idx] = upsert
+  else list.push(upsert)
+}
+
+async function flushSave() {
+  if (saveTimer) { window.clearTimeout(saveTimer); saveTimer = null }
+  if (!board.value) return
+  const hasChanges =
+    pendingDelta.upsert_nodes.length || pendingDelta.remove_node_ids.length || pendingDelta.upsert_edges.length || pendingDelta.remove_edge_ids.length
+  const wantsViewport = viewportDirty
+  if (!hasChanges && !wantsViewport) return
+
+  // 先快照并清空：保存期间新到的改动会另起下一次 flush（saveFlight 串行），不会丢
+  const snapshot = {
+    upsert_nodes: [...pendingDelta.upsert_nodes],
+    remove_node_ids: [...new Set(pendingDelta.remove_node_ids.map(Number).filter((x) => Number.isFinite(x)))],
+    upsert_edges: [...pendingDelta.upsert_edges],
+    remove_edge_ids: [...new Set(pendingDelta.remove_edge_ids.map(Number).filter((x) => Number.isFinite(x)))],
+  }
+  pendingDelta.upsert_nodes = []
+  pendingDelta.remove_node_ids = []
+  pendingDelta.upsert_edges = []
+  pendingDelta.remove_edge_ids = []
+  viewportDirty = false
+  saveState.value = 'saving'
+  try {
+    if (hasChanges) {
+      const res = await freeCanvasApi.delta(board.value.id, {
+        lock_version: lockVersion.value,
+        upsert_nodes: snapshot.upsert_nodes.map((n: any) => ({
+          ...n,
+          id: typeof n.id === 'number' && Number.isFinite(n.id) && n.id > 0 ? n.id : null,
+        })),
+        remove_node_ids: snapshot.remove_node_ids,
+        upsert_edges: snapshot.upsert_edges.map((e) => ({
+          id: typeof e.id === 'number' ? e.id : null,
+          from_node_id: Number(e.from_node_id),
+          from_port: e.from_port || 'out',
+          to_node_id: Number(e.to_node_id),
+          to_port: e.to_port || 'in',
+        })),
+        remove_edge_ids: snapshot.remove_edge_ids,
+      })
+      lockVersion.value = res.lock_version
+      // 临时 id → 后端真实 id 回填：新建节点按 pos 唯一匹配（spawn 坐标步进不重复）
+      const knownIds = new Set<number>(flowNodes.value.map((n: any) => Number(n.id)))
+      const remoteByPos = new Map<string, FreeCanvasBoard['nodes'][number]>((res.nodes || []).map((rn: any) => [`${rn.pos_x}:${rn.pos_y}`, rn]))
+      for (const item of snapshot.upsert_nodes as any[]) {
+        if (item.id !== null || !item.__tempId) continue
+        const remote = remoteByPos.get(`${item.pos_x}:${item.pos_y}`)
+        if (!remote || knownIds.has(remote.id) || !remote.id) continue
+        remapNodeId(item.__tempId, String(remote.id))
+      }
+    }
+    if (wantsViewport) {
+      const patched = await freeCanvasApi.patchBoard(board.value.id, { viewport: { ...viewport } })
+      lockVersion.value = patched.lock_version
+    }
+    saveState.value = saveTimer ? 'dirty' : 'saved'
+  } catch (e: any) {
+    if (e?.response?.status === 409) {
+      saveState.value = 'conflict'
+      window.setTimeout(() => void load(), 900)
+    } else {
+      saveState.value = 'error'
+      loadError.value = e?.response?.data?.message || e?.message || '保存失败'
+      // 失败改动放回队列等待下次 flush 重试
+      if (hasChanges) applyDelta(snapshot)
+      if (wantsViewport) viewportDirty = true
+    }
+  }
+}
+
+/** 把临时节点 id 替换为后端真实 id（新对象替换，含 edges/selection/modal 引用）。 */
+function remapNodeId(tempId: string, realId: string) {
+  if (!tempId || tempId === realId) return
+  // 逐节点浅拷贝重建（直接对 vue-flow 泛型 ref 赋值触发 TS2589，先落 any 局部再断言赋值）
+  const nextNodes: any[] = (flowNodes.value as any[]).map((n) => (n.id === tempId ? { ...n, id: realId } : { ...n }))
+  flowNodes.value = nextNodes as any
+  // 逐边浅拷贝重建（vue-flow 泛型迭代触发 TS2589，整体 any 后再回赋）
+  const nextEdges: any[] = (flowEdges.value as any[])
+    .filter((e: any) => e.source !== tempId || e.target !== tempId)
+    .map((e: any) => ({
+      ...e,
+      source: e.source === tempId ? realId : e.source,
+      target: e.target === tempId ? realId : e.target,
+    }))
+  flowEdges.value = nextEdges as any
+  if (selectedIds.value.has(tempId)) {
+    const next = new Set(selectedIds.value)
+    next.delete(tempId)
+    next.add(realId)
+    selectedIds.value = next
+  }
+  if (pickerTarget === tempId) pickerTarget = realId
+  if (labelTargetId.value === tempId) labelTargetId.value = realId
+}
+
+onBeforeUnmount(() => {
+  if (saveTimer) window.clearTimeout(saveTimer)
+  void flushSave()
+})
+
+/* ── 画布交互：连线 / 拖动 / 视口 / 选择 ─────────────────── */
+
+onConnect((c: Connection) => {
+  flowEdges.value = [
+    ...flowEdges.value.filter((e) => !(e.source === c.source && e.target === c.target)),
+    { id: `e${c.source}-${c.target}`, source: String(c.source), target: String(c.target), sourceHandle: c.sourceHandle || 'out', targetHandle: c.targetHandle || 'in' },
+  ]
+  applyDelta({
+    upsert_edges: [
+      { id: null, from_node_id: Number(c.source), from_port: c.sourceHandle || 'out', to_node_id: Number(c.target), to_port: c.targetHandle || 'in' },
+    ],
+  })
+})
+
+onNodeDragStop((ev) => {
+  const nodes: GraphNode[] = ev?.nodes || []
+  if (nodes.length) applyDelta({ upsert_nodes: nodes.map((n) => nodeToUpsert(n as unknown as FlowNode)) })
+})
+
+onMoveEnd((ev) => {
+  const t = (ev as any)?.flowTransform
+  if (t) { viewport.x = t.x; viewport.y = t.y; viewport.zoom = t.zoom }
+  viewportDirty = true
+  scheduleSave()
+})
+
+/** 单击节点=单选（Ctrl/Meta 切换多选），并同步 vue-flow 内建 selection（框选语义一致）。 */
+function onNodeClick(ev: NodeMouseEvent) {
+  const id = String(ev.node.id)
+  const native = ev.event as MouseEvent
+  const next = new Set<string>()
+  if (native && (native.ctrlKey || native.metaKey) && selectedIds.value.has(id)) {
+    for (const x of selectedIds.value) if (x !== id) next.add(x)
+    removeSelectedNodes([ev.node])
+  } else if (native && (native.ctrlKey || native.metaKey)) {
+    for (const x of selectedIds.value) next.add(x)
+    next.add(id)
+    addSelectedNodes([ev.node])
+  } else {
+    next.add(id)
+    addSelectedNodes([ev.node])
+  }
+  selectedIds.value = next
+  positionRunBarAt(ev.node)
+}
+
+/** Shift 框选松开 → 同步 selectedIds（vue-flow 已应用内建 selection）。 */
+onSelectionEnd(() => {
+  const sel = (getSelectedNodes.value || []) as GraphNode[]
+  selectedIds.value = new Set(sel.map((n) => String(n.id)))
+  if (sel.length) positionRunBarAt(sel[0])
+})
+
+/** 右键节点 → 自由标签弹层（目标节点未必处于选中态）。 */
+function onNodeContextMenu(ev: NodeMouseEvent) {
+  if (guardMobile()) return
+  ev.event.preventDefault()
+  openLabels(ev.event as MouseEvent, ev.node as unknown as FlowNode<CanvasNodeData>)
+}
+
+function positionRunBarAt(node: GraphNode) {
+  runBar.x = Math.min(window.innerWidth - 380, Math.max(12, (node.computedPosition?.x ?? node.position.x) * viewport.zoom + viewport.x + 320))
+  runBar.y = Math.min(window.innerHeight - 70, Math.max(12, (node.computedPosition?.y ?? node.position.y) * viewport.zoom + viewport.y + 8))
+}
+
+onPaneClick(() => {
+  selectedIds.value = new Set()
+})
+
+/* ── 空画布入口：上传图片 / 素材库 / 生成节点 / 便签 ────── */
+
+const assetPickerOpen = ref(false)
+const uploadInput = ref<HTMLInputElement | null>(null)
+const spawnPos = reactive({ x: 120, y: 120 })
+let spawnStep = 0
+
+function nextSpawn() {
+  const n = { x: 120 + (spawnStep % 4) * 250, y: 120 + Math.floor(spawnStep / 4) * 220 }
+  spawnStep += 1
+  return n
+}
+
+async function createNode(kind: CanvasKind, payload: Record<string, any>) {
+  if (guardMobile()) return
+  const pos = nextSpawn()
+  const tempId = `n-${Date.now()}-${spawnStep}`
+  const node: FlowNode<CanvasNodeData> = {
+    id: tempId,
+    type: kind,
+    position: pos,
+    data: { canvas: { kind, payload, label_ids: [] } },
+  }
+  const nextList: any[] = [...(flowNodes.value as any[]), node as any]
+  flowNodes.value = nextList as any
+  applyDelta({ upsert_nodes: [{ __tempId: tempId, id: null, kind, pos_x: pos.x, pos_y: pos.y, payload, label_ids: [] }] })
+}
+
+function triggerUpload() { if (guardMobile()) return; uploadInput.value?.click() }
+
+async function onUploadPick(ev: Event) {
+  const input = ev.target as HTMLInputElement
+  const files = Array.from(input.files || [])
+  input.value = ''
+  if (!files.length) return
+  for (const f of files) {
+    try {
+      const res = await resourceApi.upload(f, 'image', 'input')
+      await createNode('content', { resource_id: res.id, source: 'uploads', media_type: 'image' })
+    } catch (e: any) {
+      loadError.value = e?.response?.data?.message || e?.message || '上传失败'
+    }
+  }
+}
+
+function onLibraryPick(items: ResourceItem[]) {
+  assetPickerOpen.value = false
+  for (const it of items) {
+    void createNode('content', { resource_id: it.id, source: 'library', media_type: it.media_type })
+  }
+}
+
+/* ── 框选 Run ───────────────────────────────────────────── */
+
+const runRunning = ref(false)
+
+const selectedGenerators = computed<FlowNode<CanvasNodeData>[]>(() => {
+  const nodes = flowNodes.value as any[]
+  return [...selectedIds.value]
+    .map((id) => nodes.find((n) => n.id === id))
+    .filter((n: any): n is FlowNode<CanvasNodeData> => !!n && n.data?.canvas.kind === 'generator')
+})
+
+const runBar = reactive({ x: 0, y: 0 })
+
+async function runFromCanvas(nodeIdStrings: string[]) {
+  if (!board.value || !nodeIdStrings.length) return
+  runRunning.value = true
+  try {
+    // 连线即输入：上游 content 节点 resource_id 合入生成节点 params.source_refs，先落库再提交
+    const nodesAny = flowNodes.value as any[]
+    const kindById = new Map<string, CanvasKind>(nodesAny.map((n) => [n.id, n.data?.canvas.kind ?? 'content']))
+    const resIdByNode = new Map<string, number | null>(
+      nodesAny
+        .filter((n) => n.data?.canvas.kind === 'content')
+        .map((n) => [n.id, Number(n.data?.canvas.payload?.resource_id) || null]),
+    )
+    const upstreamByGen = new Map<string, number[]>()
+    for (const e of flowEdges.value) {
+      if (kindById.get(e.source) === 'content' && kindById.get(e.target) === 'generator') {
+        const rid = resIdByNode.get(e.source)
+        if (rid) upstreamByGen.set(e.target, [...(upstreamByGen.get(e.target) || []), rid])
+      }
+    }
+    let touched = false
+    for (const n of nodesAny) {
+      if (n.data?.canvas.kind !== 'generator') continue
+      const ids = upstreamByGen.get(n.id) || []
+      if (!ids.length) continue
+      const canvas = n.data.canvas
+      const params = { ...((canvas.payload.params as Record<string, any>) || {}) }
+      params.source_refs = ids
+      canvas.payload = { ...canvas.payload, params }
+      queueNodeForSave(n)
+      touched = true
+    }
+    if (touched) flowNodes.value = [...(flowNodes.value as any[])] as any
+    await withSaveLock(() => flushSave())
+    // 乐观状态（真实 run/lock_version 以响应为准；WS/轮询不依赖此乐观值）
+    for (const id of nodeIdStrings) {
+      const n = nodesAny.find((x) => x.id === id && x.data?.canvas.kind === 'generator')
+      if (n?.data) n.data.canvas.payload.run = { ...((n.data.canvas.payload.run as Record<string, any>) || {}), status: 'PENDING' }
+    }
+    flowNodes.value = [...(flowNodes.value as any[])] as any
+    const res = await freeCanvasApi.run(board.value.id, nodeIdStrings.map(Number).filter((x) => Number.isFinite(x)))
+    if (typeof res?.lock_version === 'number') lockVersion.value = res.lock_version
+  } catch (e: any) {
+    loadError.value = e?.response?.data?.message || e?.message || 'Run 提交失败'
+  } finally {
+    runRunning.value = false
+    selectedIds.value = new Set()
+  }
+}
+
+async function runSelection() {
+  if (guardMobile()) return
+  const ids = selectedGenerators.value.map((n) => n.id)
+  await runFromCanvas(ids)
+}
+
+/* ── 标签弹层 ───────────────────────────────────────────── */
+
+const labelPop = reactive({ open: false, x: 0, y: 0 })
+const labelTargetId = ref<string | null>(null)
+const labelActive = ref<number[]>([])
+
+function openLabels(ev: MouseEvent, node?: FlowNode<CanvasNodeData>) {
+  if (guardMobile()) return
+  const target = node || ((getSelectedNodes.value || [])[0] as unknown as FlowNode<CanvasNodeData> | undefined)
+  if (!target) return
+  labelTargetId.value = String(target.id)
+  labelActive.value = [...((target.data as CanvasNodeData).canvas.label_ids || [])]
+  labelPop.x = ev.clientX
+  labelPop.y = Math.min(window.innerHeight - 380, ev.clientY)
+  labelPop.open = true
+}
+
+function onLabelToggle(labelId: number) {
+  const next = labelActive.value.includes(labelId) ? labelActive.value.filter((x) => x !== labelId) : [...labelActive.value, labelId]
+  labelActive.value = next
+  if (labelTargetId.value) canvasApi.setNodeLabels(labelTargetId.value, next)
+}
+
+async function onLabelCreate(name: string) {
+  if (guardMobile()) return
+  try {
+    const lb = await freeCanvasApi.createLabel(projectId.value, { name })
+    labels.value = [...labels.value, lb]
+    onLabelToggle(lb.id)
+  } catch (e: any) {
+    loadError.value = e?.response?.data?.message || e?.message || '标签创建失败'
+  }
+}
+
+async function onLabelDelete(labelId: number) {
+  if (guardMobile()) return
+  try {
+    await freeCanvasApi.deleteLabel(projectId.value, labelId)
+    labels.value = labels.value.filter((l) => l.id !== labelId)
+    for (const n of flowNodes.value) {
+      const ids: number[] = n.data?.canvas.label_ids || []
+      if (ids.includes(labelId)) canvasApi.setNodeLabels(n.id, ids.filter((x) => x !== labelId))
+    }
+  } catch (e: any) {
+    loadError.value = e?.response?.data?.message || e?.message || '标签删除失败'
+  }
+}
+
+/* 工作流模态选完回填 */
+function onWorkflowPick(versionId: number, meta: { workflowId: number; name: string; versionNo: number }) {
+  if (!pickerTarget) return
+  canvasApi.updatePayload(pickerTarget, { workflow_version_id: versionId, workflow_name: meta.name, workflow_version_no: meta.versionNo || null })
+  pickerTarget = ''
+}
+
+/* ── WS 回写：状态章/进度 live 更新；completed → 整画布重拉 ── */
+
+let offWs: (() => void) | null = null
+
+function attachWs() {
+  offWs = onWsEvent((data: any) => {
+    if (!data || !data.task_id) return
+    const type = data.type as string
+    if (type === 'task.progress') {
+      progressByTask[String(data.task_id)] = { progress: data.progress, status: 'RUNNING' }
+      syncRunFromWs(String(data.task_id))
+    } else if (type === 'task.status') {
+      const status = String(data.payload?.status || '')
+      if (status) progressByTask[String(data.task_id)] = { status }
+      syncRunFromWs(String(data.task_id))
+    } else if (type === 'task.completed') {
+      void load() // 产物已由后端落节点（source=run_output + 输出边），整画布重拉对齐
+    } else if (type === 'task.failed') {
+      runByTask[String(data.task_id)] = { status: 'FAILED', error: data.payload?.error || data.payload?.message || '任务失败' }
+      syncRunFromWs(String(data.task_id))
+    }
+  })
+}
+
+const progressByTask: Record<string, { progress?: number; status: string }> = {}
+const runByTask: Record<string, { status: string; error?: string }> = {}
+
+function syncRunFromWs(taskId: string) {
+  let touched = false
+  for (const n of flowNodes.value) {
+    if (n.data?.canvas.kind !== 'generator') continue
+    const run = n.data.canvas.payload.run as { task_id?: number; status?: string; error?: string } | undefined
+    if (run && Number(run.task_id) === Number(taskId)) {
+      const upd = runByTask[taskId] || progressByTask[taskId]
+      if (upd) {
+        n.data.canvas.payload.run = { ...run, ...upd } as Record<string, any>
+        touched = true
+      }
+    }
+  }
+  if (touched) flowNodes.value = [...(flowNodes.value as any[])] as any
+}
+
+onMounted(attachWs)
+onBeforeUnmount(() => { offWs?.() })
+
+/* ── 画布切换下拉 ──────────────────────────────────────── */
+
+const boardMenuOpen = ref(false)
+
+async function onBoardMenuPick(id: number) {
+  boardMenuOpen.value = false
+  if (board.value?.id === id) return
+  await flushSave()
+  router.push({ name: 'v2-drama-free-canvas', params: { projectId: String(projectId.value), boardId: String(id) } })
+}
+
+async function onBoardCreate() {
+  if (guardMobile()) return
+  boardMenuOpen.value = false
+  try {
+    const created = await freeCanvasApi.createBoard(projectId.value, { title: `画布 ${boards.value.length + 1}` })
+    boards.value = [created as unknown as FreeCanvasBoardSummary, ...boards.value]
+    await flushSave()
+    router.push({ name: 'v2-drama-free-canvas', params: { projectId: String(projectId.value), boardId: String(created.id) } })
+  } catch (e: any) {
+    loadError.value = e?.response?.data?.message || e?.message || '画布创建失败'
+  }
+}
+
+const saveLabel = computed(
+  () =>
+    ({
+      saved: '已保存',
+      dirty: '未保存',
+      saving: '保存中…',
+      conflict: '冲突·刷新中',
+      error: '保存失败',
+    })[saveState.value],
+)
+
+/* ── VC-F3a 标签筛选（画布 dim 非命中节点） ───────────── */
+
+const labelFilterId = ref<number | null>(null)
+const filteredNodeCount = ref(0)
+
+const dimHidden = computed(() => {
+  if (labelFilterId.value == null) return null
+  const set = new Set<string>()
+  for (const n of flowNodes.value as any[]) {
+    const ids: number[] = n?.data?.canvas?.label_ids || []
+    if (!ids.includes(labelFilterId.value)) set.add(String(n.id))
+    else set.delete(String(n.id))
+  }
+  return set
+})
+
+function applyLabelDim() {
+  const root = document.querySelector('.vue-flow') as HTMLElement | null
+  if (!root) return
+  const hidden = dimHidden.value
+  let count = 0
+  for (const el of Array.from(root.querySelectorAll<HTMLElement>('.vue-flow__node'))) {
+    const id = el.getAttribute('data-id')
+    if (!id) continue
+    if (hidden && hidden.has(id)) {
+      el.classList.add('fc-dim')
+      count++
+    } else el.classList.remove('fc-dim')
+  }
+  filteredNodeCount.value = count
+}
+
+function toggleLabelFilter(labelId: number | null) {
+  labelFilterId.value = labelFilterId.value === labelId ? null : labelId
+  void nextTick(applyLabelDim)
+}
+
+function clearLabelFilter() {
+  labelFilterId.value = null
+  void nextTick(applyLabelDim)
+}
+
+/* ── VC-F3b 移动端只读 ─────────────────────────────────── */
+
+const isMobileReadonly = ref(
+  /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
+    (navigator.maxTouchPoints > 1 && Math.min(window.screen.width, window.screen.height) < 768),
+)
+const mobileHint = ref('')
+
+function guardMobile(): boolean {
+  if (isMobileReadonly.value) {
+    mobileHint.value = '移动端仅支持查看：画布浏览/缩放/漫游，编辑请在桌面端进行'
+    return true
+  }
+  return false
+}
+
+watch([flowNodes, labelFilterId], () => void nextTick(applyLabelDim), { deep: true })
+
+const nodeTypes = { content: ContentNode, generator: GeneratorNode, note: NoteNode }
+</script>
+
+<template>
+  <div class="fc v2-theme">
+    <header class="bar">
+      <button class="back" type="button" @click="router.push({ name: 'v2-drama-projects' })">‹ 项目</button>
+      <div class="switch" @click.stop>
+        <button class="cur" type="button" @click="boardMenuOpen = !boardMenuOpen">
+          {{ board?.title || '自由画布' }} ▾
+        </button>
+        <div v-if="boardMenuOpen" class="menu" @mousedown.stop>
+          <button
+            v-for="b in boards"
+            :key="b.id"
+            type="button"
+            :class="{ on: board?.id === b.id }"
+            @click="onBoardMenuPick(b.id)"
+          >
+            {{ b.title }}
+          </button>
+          <button type="button" class="new" @click="onBoardCreate">＋ 新建画布</button>
+        </div>
+      </div>
+      <span class="meta">{{ saveLabel }}</span>
+    </header>
+
+    <p v-if="loadError" class="err-strip">{{ loadError }}</p>
+    <div class="body">
+      <p v-if="loading" class="loading">画布加载中…</p>
+      <VueFlow
+        v-else
+        :id="FLOW_ID"
+        v-model:nodes="flowNodes"
+        v-model:edges="flowEdges"
+        :node-types="(nodeTypes as any)"
+        :default-viewport="{ x: viewport.x, y: viewport.y, zoom: viewport.zoom }"
+        :min-zoom="0.2"
+        :max-zoom="2"
+        :connect-on-click="false"
+        :delete-key-code="null"
+        @node-click="onNodeClick"
+        @node-context-menu="onNodeContextMenu"
+        @dragover.prevent
+        @drop.prevent
+      >
+        <Background :gap="24" color="#4a5257" />
+        <MiniMap pannable zoomable position="bottom-left" />
+        <Controls position="bottom-right" />
+      </VueFlow>
+
+      <div v-if="mobileHint" class="hint-strip">{{ mobileHint }}</div>
+
+      <div class="dock" :class="{ ro: isMobileReadonly }">
+        <template v-if="!isMobileReadonly">
+          <button type="button" @click="triggerUpload">⬆ 上传图片</button>
+          <button type="button" @click="assetPickerOpen = true">🗀 素材库</button>
+          <button type="button" @click="createNode('generator', {})">✦ 新建生成节点</button>
+          <button type="button" @click="createNode('note', { text: '' })">✎ 便签</button>
+        </template>
+        <span v-else class="ro-badge">移动端只读</span>
+      </div>
+
+      <div v-if="!isMobileReadonly" class="filter-bar">
+        <span class="fb-cap">按标签筛选</span>
+        <button
+          v-for="lb in labels"
+          :key="lb.id"
+          type="button"
+          class="fb-dot"
+          :class="{ on: labelFilterId === lb.id }"
+          :style="{ background: lb.color }"
+          :title="lb.name"
+          @click="toggleLabelFilter(lb.id)"
+        >{{ lb.name }}</button>
+        <button v-if="labelFilterId != null" type="button" class="fb-clear" @click="clearLabelFilter">✕ 还原</button>
+        <span v-if="labelFilterId != null && filteredNodeCount" class="fb-count">淡出 {{ filteredNodeCount }} 个节点</span>
+      </div>
+
+      <RunBar
+        :x="runBar.x"
+        :y="runBar.y"
+        :generator-count="selectedGenerators.length"
+        :running="runRunning"
+        @run="runSelection"
+        @clear="selectedIds = new Set()"
+      />
+      <LabelPopover
+        :open="labelPop.open"
+        :x="labelPop.x"
+        :y="labelPop.y"
+        :labels="labels"
+        :active-label-ids="labelActive"
+        @close="labelPop.open = false"
+        @toggle="onLabelToggle"
+        @create="onLabelCreate"
+        @delete-label="onLabelDelete"
+      />
+      <WorkflowPickerModal
+        :open="pickerOpen"
+        :current-version-id="pickerCurrentVersion"
+        @close="pickerOpen = false"
+        @pick="onWorkflowPick"
+      />
+      <AssetPicker
+        :open="assetPickerOpen"
+        media-type="image"
+        multiple
+        @select="onLibraryPick"
+        @close="assetPickerOpen = false"
+      />
+    </div>
+
+    <input ref="uploadInput" type="file" accept="image/*" multiple class="upload-hidden" @change="onUploadPick" />
+  </div>
+</template>
+
+<style scoped>
+.fc {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  grid-template-rows: 48px minmax(0, 1fr);
+  color: var(--ws-text);
+  background: var(--ws-bg);
+}
+.bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 14px;
+  background: var(--ws-sidebar);
+  border-bottom: 1px solid var(--ws-border);
+}
+.back {
+  padding: 6px 12px;
+  color: var(--ws-text-muted);
+  font-size: 12px;
+  cursor: pointer;
+  background: transparent;
+  border: 1px solid var(--ws-border);
+  border-radius: 8px;
+}
+.back:hover {
+  color: var(--ws-text);
+  border-color: var(--ws-border-strong);
+}
+.switch {
+  position: relative;
+}
+.cur {
+  padding: 6px 14px;
+  color: var(--ws-text);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  background: var(--ws-surface-soft);
+  border: 1px solid var(--ws-border);
+  border-radius: 8px;
+}
+.menu {
+  position: absolute;
+  z-index: 60;
+  top: calc(100% + 6px);
+  left: 0;
+  min-width: 200px;
+  display: grid;
+  padding: 6px;
+  background: var(--ws-surface-strong);
+  border: 1px solid var(--ws-border-strong);
+  border-radius: 10px;
+  box-shadow: 0 16px 44px rgba(0, 0, 0, 0.5);
+}
+.menu button {
+  padding: 7px 10px;
+  text-align: left;
+  color: var(--ws-text);
+  font-size: 12px;
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  border-radius: 7px;
+}
+.menu button:hover {
+  background: var(--ws-selected);
+}
+.menu .new {
+  color: var(--ws-primary);
+  border-top: 1px solid var(--ws-border);
+  border-radius: 0;
+}
+.meta {
+  margin-left: auto;
+  color: var(--ws-text-subtle);
+  font-size: 11px;
+}
+.err-strip {
+  position: absolute;
+  z-index: 50;
+  top: 54px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: min(640px, calc(100vw - 32px));
+  padding: 6px 16px;
+  overflow: hidden;
+  color: var(--ws-danger);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: color-mix(in srgb, var(--ws-danger) 10%, var(--ws-surface));
+  border: 1px solid color-mix(in srgb, var(--ws-danger) 40%, var(--ws-border));
+  border-radius: 999px;
+}
+.hint-strip {
+  position: absolute;
+  z-index: 49;
+  bottom: 84px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 6px 16px;
+  color: var(--ws-text-muted);
+  font-size: 12px;
+  background: color-mix(in srgb, var(--ws-info) 10%, var(--ws-surface));
+  border: 1px solid color-mix(in srgb, var(--ws-info) 40%, var(--ws-border));
+  border-radius: 999px;
+}
+.filter-bar {
+  position: absolute;
+  z-index: 48;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  max-width: calc(100vw - 220px);
+  padding: 5px 10px;
+  overflow-x: auto;
+  background: color-mix(in srgb, var(--ws-bg-elevated) 88%, transparent);
+  border: 1px solid var(--ws-border);
+  border-radius: 999px;
+  backdrop-filter: blur(4px);
+}
+.fb-cap {
+  color: var(--ws-text-subtle);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  font-family: ui-monospace, monospace;
+  white-space: nowrap;
+}
+.fb-dot {
+  display: inline-flex;
+  gap: 5px;
+  align-items: center;
+  flex: 0 0 auto;
+  padding: 3px 9px;
+  color: var(--ws-text-muted);
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+  background: transparent;
+  border: 1px solid var(--ws-border);
+  border-radius: 999px;
+}
+.fb-dot::before {
+  width: 7px;
+  height: 7px;
+  margin-right: 0;
+  content: '';
+  background: inherit;
+  border-radius: 50%;
+}
+.fb-dot:hover {
+  color: var(--ws-text);
+  border-color: var(--ws-border-strong);
+}
+.fb-dot.on {
+  color: var(--ws-on-primary);
+  background: var(--ws-primary);
+  border-color: var(--ws-primary);
+}
+.fb-dot.on::before {
+  opacity: 0.55;
+}
+.fb-clear {
+  flex: 0 0 auto;
+  padding: 3px 9px;
+  color: var(--ws-text-muted);
+  font-size: 11px;
+  cursor: pointer;
+  background: transparent;
+  border: 1px solid var(--ws-border);
+  border-radius: 999px;
+}
+.fb-clear:hover {
+  color: var(--ws-text);
+  border-color: var(--ws-border-strong);
+}
+.fb-count {
+  color: var(--ws-text-subtle);
+  font-size: 10px;
+  white-space: nowrap;
+}
+.ro-badge {
+  color: var(--ws-text-subtle);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  font-family: ui-monospace, monospace;
+}
+.dock.ro button {
+  opacity: 0.35;
+}
+.body {
+  position: relative;
+  min-height: 0;
+}
+.loading {
+  display: grid;
+  place-items: center;
+  height: 100%;
+  color: var(--ws-text-subtle);
+  font-size: 13px;
+}
+.dock {
+  position: absolute;
+  z-index: 40;
+  bottom: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 8px;
+  padding: 8px;
+  background: color-mix(in srgb, var(--ws-surface-strong) 88%, transparent);
+  backdrop-filter: blur(8px);
+  border: 1px solid var(--ws-border);
+  border-radius: 12px;
+}
+.dock button {
+  padding: 8px 14px;
+  color: var(--ws-text);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+  background: var(--ws-surface-soft);
+  border: 1px solid var(--ws-border);
+  border-radius: 9px;
+}
+.dock button:hover {
+  border-color: var(--ws-primary);
+  color: var(--ws-primary);
+}
+.upload-hidden {
+  display: none;
+}
+
+/* ── vue-flow dark 主题适配（三包 css 默认白底，需覆盖） ── */
+.fc :deep(.vue-flow__node.fc-dim) {
+  opacity: 0.16;
+  filter: grayscale(0.8);
+  transition: opacity 0.25s ease;
+}
+.fc :deep(.vue-flow__node) {
+  transition: opacity 0.25s ease;
+}
+.fc :deep(.vue-flow__selection),
+.fc :deep(.vue-flow__nodesselection-rect) {
+  background: color-mix(in srgb, var(--ws-primary) 8%, transparent);
+  border: 1px dashed color-mix(in srgb, var(--ws-primary) 55%, transparent);
+}
+.fc :deep(.vue-flow__minimap) {
+  background: var(--ws-surface);
+  border: 1px solid var(--ws-border);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.fc :deep(.vue-flow__minimap-mask) {
+  fill: color-mix(in srgb, var(--ws-bg) 78%, transparent);
+  stroke: none;
+}
+.fc :deep(.vue-flow__minimap-node) {
+  fill: var(--ws-surface-strong);
+  stroke: var(--ws-border-strong);
+}
+.fc :deep(.vue-flow__minimap-node.selected) {
+  fill: color-mix(in srgb, var(--ws-primary) 45%, var(--ws-surface-strong));
+  stroke: var(--ws-primary);
+}
+.fc :deep(.vue-flow__controls) {
+  display: grid;
+  gap: 1px;
+  padding: 1px;
+  background: var(--ws-surface);
+  border: 1px solid var(--ws-border);
+  border-radius: 10px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.4);
+}
+.fc :deep(.vue-flow__controls-button) {
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  color: var(--ws-text-muted);
+  background: var(--ws-surface);
+  border: 0;
+  border-bottom: 1px solid var(--ws-border);
+  border-radius: 0;
+}
+.fc :deep(.vue-flow__controls-button:last-child) {
+  border-bottom: 0;
+}
+.fc :deep(.vue-flow__controls-button:hover) {
+  color: var(--ws-primary);
+  background: var(--ws-surface-strong);
+}
+.fc :deep(.vue-flow__controls-button svg) {
+  fill: currentColor;
+}
+/* 自定义节点 Handle：core 无 theme-default 时默认透明圆点 → 自绘可见连接端点 */
+.fc :deep(.vue-flow__handle) {
+  width: 9px;
+  height: 9px;
+  background: var(--ws-border-strong);
+  border: 1.5px solid var(--ws-surface);
+}
+.fc :deep(.vue-flow__handle:hover),
+.fc :deep(.vue-flow__handle-connecting) {
+  background: var(--ws-primary);
+}
+.fc :deep(.vue-flow__edge.selected .vue-flow__edge-path),
+.fc :deep(.vue-flow__edge:hover .vue-flow__edge-path) {
+  stroke: var(--ws-primary);
+}
+</style>

@@ -1,7 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { getAccessToken } from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
-import { isShortDramaEnabled, isV2Enabled, isV3DirectorEnabled, preferV2 } from '@/v2/app/featureFlags'
+import { isShortDramaEnabled, isV2Enabled, isV3DirectorEnabled, isV5CanvasEnabled, preferV2 } from '@/v2/app/featureFlags'
 import { v2Routes } from '@/v2/routes'
 
 const router = createRouter({
@@ -52,6 +52,9 @@ router.beforeEach(async (to) => {
   }
   if (to.matched.some((record) => record.meta.requiresV3Director) && !isV3DirectorEnabled()) {
     return { name: 'v2-home' }
+  }
+  if (to.matched.some((record) => record.meta.requiresV5Canvas) && !isV5CanvasEnabled()) {
+    return { name: 'v2-drama-projects' }
   }
   if (to.matched.some((record) => record.meta.adminOnly) && getAccessToken()) {
     const auth = useAuthStore()

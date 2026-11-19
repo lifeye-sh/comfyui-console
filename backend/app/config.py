@@ -41,8 +41,7 @@ class Settings(BaseSettings):
     v3_director_enabled: bool = False
 
     # V4.1 AI 助手（Iris）：默认关闭，灰度开放。
-    assistant_enabled: bool = False
-    # 工具分级线：l0 只读 / l1 写提案 / l3 高危（admin 工具始终由角色控制）。
+    assistant_enabled: bool = False    # 工具分级线：l0 只读 / l1 写提案 / l3 高危（admin 工具始终由角色控制）。
     assistant_tools_enabled: str = "l1"
     # 计划单（Plan Run）
     assistant_plan_max_steps: int = 8
@@ -52,6 +51,9 @@ class Settings(BaseSettings):
     assistant_context_messages: int = 20
     assistant_tool_result_limit: int = 10
     assistant_action_ttl: int = 900
+
+    # V5 自由画布（RFC §13）：默认关闭，灰度开放。
+    v5_canvas_enabled: bool = False
 
     # 数据库
     database_url: str = f"sqlite:///{(BACKEND_DIR / 'data' / 'app.db').as_posix()}"

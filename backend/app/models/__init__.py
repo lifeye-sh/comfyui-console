@@ -12,6 +12,13 @@ from app.models.assistant import (
     AssistantUsage,
 )
 from app.models.core import Node, Setting, User
+from app.models.free_canvas import (
+    FreeCanvasBoard,
+    FreeCanvasEdge,
+    FreeCanvasLabel,
+    FreeCanvasNode,
+    FreeCanvasNodeLabel,
+)
 from app.models.production import (
     Batch,
     GenerationType,
@@ -177,4 +184,9 @@ __all__ = [
     "AssistantPlanRun",
     "AssistantPlanStep",
     "AssistantUsage",
+    "FreeCanvasBoard",
+    "FreeCanvasNode",
+    "FreeCanvasEdge",
+    "FreeCanvasLabel",
+    "FreeCanvasNodeLabel",
 ]

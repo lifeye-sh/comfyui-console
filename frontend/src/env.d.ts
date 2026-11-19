@@ -7,6 +7,7 @@ interface ImportMetaEnv {
   readonly VITE_UI_V2_1_SHORT_DRAMA_ENABLED?: string
   readonly VITE_V3_DIRECTOR_ENABLED?: string
   readonly VITE_AI_ASSISTANT_ENABLED?: string
+  readonly VITE_V5_CANVAS_ENABLED?: string
 }
 
 interface ImportMeta {
