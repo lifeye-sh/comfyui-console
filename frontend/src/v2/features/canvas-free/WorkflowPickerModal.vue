@@ -1,7 +1,8 @@
 <script setup lang="ts">
 // 工作流选择模态：数据源=系统工作流库全量（Workflow/WorkflowVersion，status=active 含创作生成的），0 外部 API 模型。
+// 分类：按生成类型（GenerationType）分组，从 genTypeApi.menu() 取启用类型名。
 import { computed, ref, watch } from 'vue'
-import { workflowApi } from '@/api/modules'
+import { genTypeApi, workflowApi } from '@/api/modules'
 
 const props = defineProps<{
   open: boolean
@@ -21,24 +22,37 @@ type WfRow = {
   tags: string[]
   status: string
   current_version_id: number | null
+  generation_type_id: number | null
 }
 
 const keyword = ref('')
 const rows = ref<WfRow[]>([])
 const loading = ref(false)
 const error = ref('')
+/** 分类：genTypeId → 名称；'all'=全部 */
+const CAT_ALL = 'all'
+const activeCat = ref<string>(CAT_ALL)
+const catNames = ref<Record<string, string>>({})
 
 watch(
   () => props.open,
   async (opened) => {
     if (!opened) return
     keyword.value = ''
+    activeCat.value = CAT_ALL
     error.value = ''
     loading.value = true
     rows.value = []
     try {
-      // 系统工作流库全量（含创作保存入库的）；选择过 status=active。
-      const all: WfRow[] = await workflowApi.list()
+      const [all, menu] = await Promise.all([
+        workflowApi.list() as Promise<WfRow[]>,
+        genTypeApi.menu().catch(() => ({}) as Record<string, any[]>),
+      ])
+      const names: Record<string, string> = {}
+      for (const items of Object.values(menu as Record<string, any[]>)) {
+        for (const t of items || []) names[String(t.id)] = t.name
+      }
+      catNames.value = names
       rows.value = (all || []).filter((w) => w.status === 'active' && !!w.current_version_id)
     } catch (e: any) {
       error.value = e?.response?.data?.message || e?.message || '工作流库读取失败'
@@ -48,10 +62,27 @@ watch(
   },
 )
 
+/** 分类列表：仅显示至少有 1 个工作流的类型，按 id 升序 */
+const categories = computed(() => {
+  const seen = new Map<string, number>()
+  for (const w of rows.value) {
+    if (w.generation_type_id == null) continue
+    const key = String(w.generation_type_id)
+    seen.set(key, (seen.get(key) || 0) + 1)
+  }
+  return [...seen.entries()]
+    .map(([key, count]) => ({ key, name: catNames.value[key] || `类型 #${key}`, count }))
+    .sort((a, b) => Number(a.key) - Number(b.key))
+})
+
 const filtered = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
-  if (!kw) return rows.value
-  return rows.value.filter(
+  let base = rows.value
+  if (activeCat.value !== CAT_ALL) {
+    base = base.filter((w) => String(w.generation_type_id) === activeCat.value)
+  }
+  if (!kw) return base
+  return base.filter(
     (w) => w.name.toLowerCase().includes(kw) || (w.description || '').toLowerCase().includes(kw) || (w.tags || []).some((t) => t.toLowerCase().includes(kw)),
   )
 })
@@ -78,6 +109,15 @@ function pick(w: WfRow) {
         </header>
         <div class="toolbar">
           <input v-model="keyword" placeholder="搜索名称 / 描述 / 标签…" spellcheck="false" />
+        </div>
+        <div v-if="categories.length" class="cats">
+          <button :class="{ active: activeCat === CAT_ALL }" @click="activeCat = CAT_ALL">全部 <small>{{ rows.length }}</small></button>
+          <button
+            v-for="c in categories"
+            :key="c.key"
+            :class="{ active: activeCat === c.key }"
+            @click="activeCat = c.key"
+          >{{ c.name }} <small>{{ c.count }}</small></button>
         </div>
         <div class="list">
           <p v-if="loading" class="hint">加载中…</p>
@@ -117,7 +157,7 @@ function pick(w: WfRow) {
   width: min(620px, calc(100vw - 32px));
   max-height: 72vh;
   display: grid;
-  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  grid-template-rows: auto auto auto minmax(0, 1fr) auto;
   overflow: hidden;
   color: var(--ws-text);
   background: var(--ws-surface);
@@ -155,6 +195,33 @@ header button {
 }
 .toolbar {
   padding: 0 20px 10px;
+}
+.cats {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 0 20px 12px;
+  max-height: 88px;
+  overflow-y: auto;
+}
+.cats button {
+  padding: 5px 10px;
+  font-size: 11px;
+  color: var(--ws-text-muted);
+  background: var(--ws-surface-soft);
+  border: 1px solid var(--ws-border);
+  border-radius: 999px;
+  cursor: pointer;
+}
+.cats button small {
+  margin-left: 4px;
+  color: var(--ws-text-subtle);
+  font: 9px ui-monospace, monospace;
+}
+.cats button.active {
+  color: var(--ws-primary);
+  border-color: var(--ws-primary);
+  background: var(--ws-selected);
 }
 .toolbar input {
   width: 100%;
