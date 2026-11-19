@@ -10,7 +10,7 @@ import '@vue-flow/controls/dist/style.css'
 import { Background } from '@vue-flow/background'
 import { MiniMap } from '@vue-flow/minimap'
 import { Controls } from '@vue-flow/controls'
-import { freeCanvasApi, resourceApi, type FreeCanvasBoard, type FreeCanvasBoardSummary } from '@/api/modules'
+import { freeCanvasApi, resourceApi, workflowApi, type FreeCanvasBoard, type FreeCanvasBoardSummary } from '@/api/modules'
 import type { ResourceItem } from '@/v2/features/assets/model'
 import { onWsEvent } from '@/ws/client'
 import { CANVAS_API_KEY, type CanvasApi, type CanvasNodeData, type CanvasKind } from './context'
@@ -485,14 +485,37 @@ async function runFromCanvas(nodeIdStrings: string[]) {
     }
     if (touched) flowNodes.value = [...(flowNodes.value as any[])] as any
     await withSaveLock(() => flushSave())
-    // 乐观状态（真实 run/lock_version 以响应为准；WS/轮询不依赖此乐观值）
+    // 乐观状态：仅标记"已提交"等待响应确认（不写 PENDING 假状态——任务管理里
+    // 校验未入队的任务是 DRAFT，画布必须与之一致，避免"画布排队中/任务未入队"错位）。
     for (const id of nodeIdStrings) {
       const n = nodesAny.find((x) => x.id === id && x.data?.canvas.kind === 'generator')
       if (n?.data) n.data.canvas.payload.run = { ...((n.data.canvas.payload.run as Record<string, any>) || {}), status: 'PENDING' }
     }
     flowNodes.value = [...(flowNodes.value as any[])] as any
-    const res = await freeCanvasApi.run(board.value.id, nodeIdStrings.map(Number).filter((x) => Number.isFinite(x)))
+    const nodeIds = nodeIdStrings.map(Number).filter((x) => Number.isFinite(x))
+    const res = await freeCanvasApi.run(board.value.id, nodeIds)
     if (typeof res?.lock_version === 'number') lockVersion.value = res.lock_version
+    // 以任务真实状态覆盖乐观值（任务管理同源：submitted=PENDING / invalid=DRAFT+error）
+    const results: Array<Record<string, any>> = res?.results || []
+    const okIds = new Set(results.filter((r) => r.ok).map((r) => Number(r.node_id)))
+    const submitted = Number(res?.submitted || 0)
+    for (const id of nodeIds) {
+      const n = nodesAny.find((x) => Number(x.id) === id && x.data?.canvas.kind === 'generator')
+      if (!n?.data) continue
+      const run = { ...((n.data.canvas.payload.run as Record<string, any>) || {}) }
+      if (okIds.has(id) && submitted > 0) {
+        run.status = 'PENDING' // 任务管理中的真实入队状态
+        run.error = null
+      } else if (!okIds.has(id)) {
+        const reason = results.find((r) => Number(r.node_id) === id)?.error || '未入队'
+        run.status = 'DRAFT'
+        run.error = reason
+      }
+      n.data.canvas.payload.run = run
+      queueNodeForSave(n)
+    }
+    flowNodes.value = [...(flowNodes.value as any[])] as any
+    void flushSave()
   } catch (e: any) {
     loadError.value = e?.response?.data?.message || e?.message || 'Run 提交失败'
   } finally {
@@ -556,10 +579,33 @@ async function onLabelDelete(labelId: number) {
 }
 
 /* 工作流模态选完回填 */
-function onWorkflowPick(versionId: number, meta: { workflowId: number; name: string; versionNo: number }) {
+async function onWorkflowPick(versionId: number, meta: { workflowId: number; name: string; versionNo: number }) {
   if (!pickerTarget) return
-  canvasApi.updatePayload(pickerTarget, { workflow_version_id: versionId, workflow_name: meta.name, workflow_version_no: meta.versionNo || null, workflow_id: meta.workflowId, params: {} })
+  const targetId = pickerTarget
   pickerTarget = ''
+  canvasApi.updatePayload(targetId, { workflow_version_id: versionId, workflow_name: meta.name, workflow_version_no: meta.versionNo || null, workflow_id: meta.workflowId, params: {} })
+  // 默认值预填（与生成页 workflowDefaults 同口径：seed 随机、spec.default 直接写入、媒体键跳过）。
+  // 后端 run_nodes 也会按 schema 补默认；这里预填是为了让节点参数面板 Run 前就能看到将要提交的值。
+  try {
+    const detail = await workflowApi.getVersionDetail(meta.workflowId, versionId)
+    const schema = (detail?.param_schema || []) as Array<Record<string, any>>
+    const defaults: Record<string, any> = {}
+    for (const spec of schema) {
+      const key = String(spec.key || '')
+      const kind = String(spec.type || '')
+      if (!key || ['image', 'video', 'audio', 'seed'].includes(kind) || key === 'prompt') continue
+      if (spec.default === null || spec.default === undefined || spec.default === '') continue
+      if (['text', 'textarea'].includes(kind) && !String(spec.default).trim()) continue
+      defaults[key] = spec.default
+    }
+    if (Object.keys(defaults).length) {
+      const n = (flowNodes.value as any[]).find((x) => x.id === targetId)
+      const existing = (n?.data?.canvas?.payload?.params as Record<string, any>) || {}
+      canvasApi.updatePayload(targetId, { params: { ...defaults, ...existing } }, { silent: true })
+    }
+  } catch {
+    /* 默认值拉取失败不阻断绑定；run_nodes 后端兜底 */
+  }
 }
 
 /* ── WS 回写：状态章/进度 live 更新；completed → 整画布重拉 ── */

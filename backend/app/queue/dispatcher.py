@@ -5,6 +5,7 @@ M1 采用轮询 /history 的方式保证可靠性（WS 仅用于实时进度推�
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import mimetypes
 import os
@@ -61,6 +62,18 @@ def resolve_multimedia_target(prompt: dict, spec: dict) -> tuple[dict, str]:
         if media_type and media_type in field.lower():
             return inputs, field
     raise RuntimeError(f"无法定位多媒体参数 {spec.get('key')} 对应的节点输入")
+
+
+# 64×64 灰色 PNG：optional 媒体参数空值时替换工作流残留的默认 LoadImage 文件名
+# （本机不存在的作者侧文件会让 /prompt 校验 400）。视频/音频占位同样嵌一小段静默 MP4（此处仅图）。
+_PLACEHOLDER_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAV0lEQVR4nO3PAQ0AAAjAIKMb3RjM7TRg9rnZ5wpoBbQCWgGt"
+    "gFZAK6AV0ApoBbQCWgGtgFZAK6AV0ApoBbQCWgGtgFZAK6AV0ApoBbQCWgGtgFZAK7DYAR8+AWlhDFgjAAAAAElFTkSuQmCC"
+)
+
+
+def _placeholder_media_bytes(media_type: str) -> bytes:
+    return _PLACEHOLDER_PNG
 
 
 class Dispatcher:
@@ -462,6 +475,56 @@ class Dispatcher:
     async def _upload_inputs(
         self, db: Session, client: ComfyUIClient, prompt: dict, param_schema: list[dict], t: Task
     ) -> dict:
+        # Optional media parameters with no wired/selected resource: the
+        # workflow may still carry the author's default LoadImage filename
+        # (e.g. "输入图片2 #11713.png"), which does not exist on this ComfyUI
+        # instance and fails /prompt validation. Neutralise such placeholders
+        # by uploading a platform placeholder instead of the stale name.
+        uploaded_placeholder: bytes | None = None
+        placeholder_names: dict[str, str] = {}
+        for spec in param_schema:
+            if spec.get("type") not in ("image", "video", "audio"):
+                continue
+            rid = t.params.get(spec["key"])
+            if rid:
+                continue
+            try:
+                target, field = resolve_multimedia_target(prompt, spec)
+            except RuntimeError:
+                continue
+            stale_name = target.get(field)
+            if not isinstance(stale_name, str) or not stale_name.strip():
+                # Empty widget value: LeaveImage-style workflows tolerate it.
+                continue
+            exists_ok = False
+            try:
+                await client.get_view_bytes(
+                    stale_name.replace("\\", "/").split("/")[-1],
+                    type_="input",
+                )
+                exists_ok = True
+            except Exception:  # noqa: BLE001 — 404/4xx means the file is absent
+                exists_ok = False
+            if exists_ok:
+                continue
+            if uploaded_placeholder is None:
+                uploaded_placeholder = _placeholder_media_bytes(spec["type"])
+            try:
+                media_type = spec.get("type") or "image"
+                if media_type not in placeholder_names:
+                    uploaded = await client.upload_image(
+                        uploaded_placeholder, f"console-placeholder-{media_type}.png"
+                    )
+                    subfolder = str(uploaded.get("subfolder") or "").strip("/\\")
+                    pname = uploaded.get("name") or f"console-placeholder-{media_type}.png"
+                    placeholder_names[media_type] = f"{subfolder}/{pname}" if subfolder else pname
+                target[field] = placeholder_names[media_type]
+                logger.info(
+                    "任务 %s 参数 %s 为空，工作流残留默认文件 %s 不存在，已替换为平台占位素材 %s",
+                    t.id, spec.get("key"), stale_name, target[field],
+                )
+            except Exception as e:  # noqa: BLE001 — placeholder upload failed; keep stale name and surface ComfyUI error
+                logger.warning("任务 %s 占位素材上传失败（%s），保留原值 %s: %s", t.id, spec.get("key"), stale_name, e)
         for spec in param_schema:
             if spec.get("type") not in ("image", "video", "audio"):
                 continue

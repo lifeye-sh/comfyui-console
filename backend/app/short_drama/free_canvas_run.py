@@ -52,6 +52,72 @@ def _workflow_version_active(db: Session, version_id: int) -> WorkflowVersion | 
     return version
 
 
+def _prompt_text_key(param_schema: list[dict] | None) -> str | None:
+    """找 schema 里承载主提示词的 text/textarea 键。
+
+    画布生成节点的提示词统一写在 payload.prompt；提交时按 schema 映射到真实键
+    （如 `text`/`prompt`/`user_prompt`），与生成页 promptParameter() 的选键口径一致：
+    负面提示词不承接主提示词；有 required 的优先。
+    """
+    specs: list[dict] = []
+    for spec in param_schema or []:
+        if not isinstance(spec, dict):
+            continue
+        if spec.get("type") not in ("text", "textarea"):
+            continue
+        key = str(spec.get("key") or "").strip()
+        if not key:
+            continue
+        specs.append(spec)
+    if not specs:
+        return None
+
+    def _rank(spec: dict) -> int:
+        text = f"{spec.get('key') or ''} {spec.get('label') or ''}".lower()
+        if "negative" in text or "负" in text:
+            return 3
+        if any(word in text for word in ("prompt", "text", "提示")):
+            return 0 if spec.get("required") else 1
+        return 2 if spec.get("required") else 4
+
+    ordered = sorted(specs, key=_rank)
+    return str(ordered[0]["key"])
+
+
+def _fill_param_defaults(db: Session, params: dict[str, Any], param_schema: list[dict] | None) -> None:
+    """按 param_schema 补默认值（与生成页 workflowDefaults 行为对齐）。
+
+    画布节点 params 只存用户手填项；媒体键由连线注入、seed 由 build_prompt 随机补，
+    这里跳过。select 无 spec.default 时取选项默认值（settings 的 {key}_default）。
+    text/textarea 默认值为空串时不补——required 校验会给用户明确的报错文案。
+    """
+    from app.services.generation_type_service import get_select_default
+
+    for spec in param_schema or []:
+        if not isinstance(spec, dict):
+            continue
+        kind = str(spec.get("type") or "")
+        key = str(spec.get("key") or "").strip()
+        if not key or kind in ("image", "video", "audio", "seed"):
+            continue
+        existing = params.get(key)
+        if existing not in (None, "", []):
+            continue
+        value = spec.get("default")
+        if value in (None, "") and kind == "select" and spec.get("options_from"):
+            value = get_select_default(db, str(spec.get("options_from")))
+        if value in (None, ""):
+            continue
+        if kind in ("text", "textarea") and not str(value).strip():
+            continue
+        if kind in ("int", "float", "slider") and isinstance(value, str):
+            try:
+                value = int(value) if kind == "int" else float(value)
+            except (TypeError, ValueError):
+                continue
+        params[key] = value
+
+
 def run_nodes(
     db: Session,
     owner_id: int,
@@ -94,8 +160,17 @@ def run_nodes(
             results.append({"node_id": node_id, "ok": False, "error": "未选择有效的工作流（仅系统工作流库）"})
             continue
         params: dict[str, Any] = dict(payload.get("params") or {})
-        if payload.get("prompt"):
-            params.setdefault("prompt", str(payload["prompt"]))
+        schema = version.param_schema or []
+        # 主提示词映射：payload.prompt → schema 里的 text/textarea 键（如 `text`/`prompt`）
+        prompt_text = str(payload.get("prompt") or "").strip()
+        if prompt_text:
+            text_key = _prompt_text_key(schema) or "prompt"
+            existing_text = params.get(text_key)
+            if existing_text in (None, ""):
+                params[text_key] = prompt_text
+        # 非媒体参数默认值回填（连线注入之前，手填项不覆盖）
+        _fill_param_defaults(db, params, schema)
+        params.pop("source_refs", None)
         # 上游 content 资源注入（画布连线 → 工作流媒体参数）：
         # 按 param_schema 的媒体键（image/video/audio，media_order 排序）逐一填入，
         # 无媒体键则退回 source_refs 兜底；用户已手填的键不覆盖。

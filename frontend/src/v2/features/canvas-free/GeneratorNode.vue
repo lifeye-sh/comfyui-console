@@ -156,7 +156,7 @@ function onInput(ev: Event) {
       </label>
     </div>
     <div class="foot">
-      <button v-if="wfVersionId" class="run" :disabled="run?.status === 'RUNNING'" @click.stop="api.runNode(id)">
+      <button v-if="wfVersionId" class="run" :disabled="run?.status === 'RUNNING' || run?.status === 'PENDING' || run?.status === 'QUEUED' || run?.status === 'DISPATCHING'" @click.stop="api.runNode(id)">
         ▶ Run
       </button>
       <span v-else class="hint">选择工作流后可 Run</span>
