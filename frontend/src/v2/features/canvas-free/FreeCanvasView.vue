@@ -86,6 +86,12 @@ const canvasApi: CanvasApi = {
     pickerCurrentVersion.value = (n.data as CanvasNodeData).canvas.payload?.workflow_version_id ?? null
     pickerOpen.value = true
   },
+  /** 素材库重选（m04506-⑥）：记住目标节点，选中后替换其 resource 而非新建。 */
+  openAssetPicker(nodeId) {
+    if (!flowNodes.value.find((x) => x.id === nodeId)) return
+    relinkTargetId.value = nodeId
+    assetPickerOpen.value = true
+  },
   async runNode(nodeId) {
     await runFromCanvas([nodeId])
   },
@@ -338,6 +344,22 @@ onConnect((c: Connection) => {
   })
 })
 
+/** 单击连线删除（m04506-③）：真实 id → delta remove；本地临时 id → 仅本地移除。 */
+function onEdgeClick(ev: { edge: { id: string | number; source: string; target: string } }) {
+  if (guardMobile()) return
+  const edge = ev?.edge
+  if (!edge) return
+  const numericId = Number(edge.id)
+  flowEdges.value = (flowEdges.value as any[]).filter((e: any) => !(e.source === edge.source && e.target === edge.target)) as any
+  if (Number.isFinite(numericId) && numericId > 0) {
+    applyDelta({ remove_edge_ids: [numericId] })
+  } else {
+    // 本地临时边（`e{src}-{tgt}`）：可能已随 onConnect 入队 upsert —— 下一次 flush 之前无法撤回；
+    // 直接等 flush 完成后 load() 对齐（后端 upsert 幂等，边已存在）。此处仅本地移除即可。
+    scheduleSave()
+  }
+}
+
 onNodeDragStop((ev) => {
   const nodes: GraphNode[] = ev?.nodes || []
   if (nodes.length) applyDelta({ upsert_nodes: nodes.map((n) => nodeToUpsert(n as unknown as FlowNode)) })
@@ -396,6 +418,8 @@ onPaneClick(() => {
 /* ── 空画布入口：上传图片 / 素材库 / 生成节点 / 便签 ────── */
 
 const assetPickerOpen = ref(false)
+/** 重选素材目标节点（openAssetPicker 设置；onLibraryPick 消费后清空）。 */
+const relinkTargetId = ref('')
 const uploadInput = ref<HTMLInputElement | null>(null)
 
 // 上传入口已并入「素材库」选择器（AssetPicker 内置上传），画布 dock 不再单独暴露文件按钮；
@@ -409,9 +433,21 @@ function nextSpawn() {
   return n
 }
 
-async function createNode(kind: CanvasKind, payload: Record<string, any>) {
+/** 视口中心（m04506-④）：新建节点落当前可见画布中心（随缩放/漫游跟随）。 */
+function viewportCenter() {
+  const w = Math.max(480, window.innerWidth - 0)
+  const h = Math.max(360, window.innerHeight - 48)
+  const cx = (w / 2 - viewport.x) / viewport.zoom
+  const cy = (h / 2 - viewport.y) / viewport.zoom
+  // 步进偏移避免连开重叠
+  const off = (spawnStep % 5) * 24
+  spawnStep += 1
+  return { x: Math.round(cx - 100 + off), y: Math.round(cy - 90 + off) }
+}
+
+async function createNode(kind: CanvasKind, payload: Record<string, any>, at?: { x: number; y: number }) {
   if (guardMobile()) return
-  const pos = nextSpawn()
+  const pos = at || nextSpawn()
   const tempId = `n-${Date.now()}-${spawnStep}`
   const node: FlowNode<CanvasNodeData> = {
     id: tempId,
@@ -444,12 +480,65 @@ async function onUploadPick(ev: Event) {
 
 function onLibraryPick(items: ResourceItem[]) {
   assetPickerOpen.value = false
+  if (relinkTargetId.value) {
+    // 重选素材（m04506-⑥）：替换目标节点 resource，不新建；首个选中生效后清目标
+    const targetId = relinkTargetId.value
+    relinkTargetId.value = ''
+    const it = items[0]
+    if (it) {
+      const n = (flowNodes.value as any[]).find((x) => x.id === targetId)
+      if (n?.data) {
+        n.data.canvas.payload = { ...n.data.canvas.payload, resource_id: it.id, media_type: it.media_type, source: 'library' }
+        queueNodeForSave(n)
+        scheduleSave()
+      } else {
+        canvasApi.updatePayload(targetId, { resource_id: it.id, media_type: it.media_type, source: 'library' })
+      }
+      flowNodes.value = [...(flowNodes.value as any[])] as any
+    }
+    return
+  }
+  const at = pendingSpawnAt.value
+  pendingSpawnAt.value = null
   for (const it of items) {
-    void createNode('content', { resource_id: it.id, source: 'library', media_type: it.media_type })
+    void createNode('content', { resource_id: it.id, source: 'library', media_type: it.media_type }, at || undefined)
   }
 }
 
-/* ── 框选 Run ───────────────────────────────────────────── */
+/* ── 空白区右键菜单（m04506-⑤）：素材库 / 新建生成节点 / 便签，按鼠标位置落节点 ── */
+
+const paneMenu = reactive({ open: false, x: 0, y: 0, flow: { x: 0, y: 0 } })
+const { screenToFlowCoordinate } = useVueFlow(FLOW_ID)
+
+function onPaneContextMenu(ev: MouseEvent) {
+  if (guardMobile()) return
+  ev.preventDefault()
+  const flow = screenToFlowCoordinate({ x: ev.clientX, y: ev.clientY })
+  paneMenu.x = Math.min(ev.clientX, window.innerWidth - 190)
+  paneMenu.y = Math.min(ev.clientY, window.innerHeight - 140)
+  paneMenu.flow = { x: Math.round(flow.x), y: Math.round(flow.y) }
+  paneMenu.open = true
+}
+
+function closePaneMenu() {
+  paneMenu.open = false
+}
+
+function paneMenuPick(kind: 'library' | 'generator' | 'note') {
+  const at = { ...paneMenu.flow }
+  closePaneMenu()
+  if (kind === 'library') {
+    pendingSpawnAt.value = at
+    assetPickerOpen.value = true
+  } else if (kind === 'generator') {
+    void createNode('generator', {}, at)
+  } else {
+    void createNode('note', { text: '' }, at)
+  }
+}
+
+/** 素材库从右键进入时：选中后在该位置落节点（onLibraryPick 消费）。 */
+const pendingSpawnAt = ref<{ x: number; y: number } | null>(null)
 
 const runRunning = ref(false)
 
@@ -802,6 +891,8 @@ const nodeTypes = { content: ContentNode, generator: GeneratorNode, note: NoteNo
         :delete-key-code="null"
         @node-click="onNodeClick"
         @node-context-menu="onNodeContextMenu"
+        @edge-click="onEdgeClick"
+        @pane-context-menu="onPaneContextMenu"
         @dragover.prevent
         @drop.prevent
       >
@@ -815,11 +906,21 @@ const nodeTypes = { content: ContentNode, generator: GeneratorNode, note: NoteNo
       <div class="dock" :class="{ ro: isMobileReadonly }">
         <template v-if="!isMobileReadonly">
           <button type="button" @click="assetPickerOpen = true">🗀 素材库</button>
-          <button type="button" @click="createNode('generator', {})">✦ 新建生成节点</button>
-          <button type="button" @click="createNode('note', { text: '' })">✎ 便签</button>
+          <button type="button" @click="createNode('generator', {}, viewportCenter())">✦ 新建生成节点</button>
+          <button type="button" @click="createNode('note', { text: '' }, viewportCenter())">✎ 便签</button>
         </template>
         <span v-else class="ro-badge">移动端只读</span>
       </div>
+
+      <!-- 空白区右键菜单（m04506-⑤）：按鼠标位置落节点 -->
+      <template v-if="paneMenu.open">
+        <div class="pane-menu-scrim" @click="closePaneMenu" @contextmenu.prevent="closePaneMenu" />
+        <div class="pane-menu" :style="{ left: paneMenu.x + 'px', top: paneMenu.y + 'px' }">
+          <button type="button" @click="paneMenuPick('library')">🗀 素材库…</button>
+          <button type="button" @click="paneMenuPick('generator')">✦ 新建生成节点</button>
+          <button type="button" @click="paneMenuPick('note')">✎ 便签</button>
+        </div>
+      </template>
 
       <div v-if="!isMobileReadonly" class="filter-bar">
         <span class="fb-cap">按标签筛选</span>
@@ -982,6 +1083,36 @@ const nodeTypes = { content: ContentNode, generator: GeneratorNode, note: NoteNo
   background: color-mix(in srgb, var(--ws-info) 10%, var(--ws-surface));
   border: 1px solid color-mix(in srgb, var(--ws-info) 40%, var(--ws-border));
   border-radius: 999px;
+}
+/* 空白区右键菜单（m04506-⑤） */
+.pane-menu-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 1270;
+}
+.pane-menu {
+  position: fixed;
+  z-index: 1271;
+  display: grid;
+  min-width: 168px;
+  overflow: hidden;
+  background: var(--ws-surface-strong);
+  border: 1px solid var(--ws-border-strong);
+  border-radius: 10px;
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.46);
+}
+.pane-menu button {
+  padding: 9px 14px;
+  color: var(--ws-text);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+}
+.pane-menu button:hover {
+  color: var(--ws-primary);
+  background: var(--ws-selected);
 }
 .filter-bar {
   position: absolute;
@@ -1188,5 +1319,12 @@ const nodeTypes = { content: ContentNode, generator: GeneratorNode, note: NoteNo
 .fc :deep(.vue-flow__edge.selected .vue-flow__edge-path),
 .fc :deep(.vue-flow__edge:hover .vue-flow__edge-path) {
   stroke: var(--ws-primary);
+}
+/* 连线可删（m04506-③）：hover 加粗提示，单击即删 */
+.fc :deep(.vue-flow__edge .vue-flow__edge-path) {
+  transition: stroke-width 0.12s ease;
+}
+.fc :deep(.vue-flow__edge:hover .vue-flow__edge-path) {
+  stroke-width: 3;
 }
 </style>

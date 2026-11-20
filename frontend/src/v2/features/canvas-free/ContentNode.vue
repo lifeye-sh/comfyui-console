@@ -9,6 +9,10 @@ import { Handle, Position, useVueFlow } from '@vue-flow/core'
 import { NodeResizer } from '@vue-flow/node-resizer'
 import { resourceApi } from '@/api/modules'
 import { getAccessToken } from '@/api/client'
+import ImageEditor from '@/v2/components/ImageEditor.vue'
+import MediaViewer from '@/v2/components/MediaViewer.vue'
+import type { ResourceItem } from '@/v2/features/assets/model'
+import type { TaskOutput } from '@/v2/features/tasks/model'
 import { CANVAS_API_KEY, type CanvasNodeData } from './context'
 
 const props = defineProps<{ id: string; data: CanvasNodeData }>()
@@ -146,6 +150,97 @@ function openPreview() {
   if (isImage.value && !fullImageUrl.value && !mediaUrl.value) void loadFullImage()
   previewOpen.value = true
 }
+
+/* ── 媒体内缩放/平移（m04506-①）：滚轮缩放 + 左键拖移；双击仍开预览灯箱 ── */
+const zoom = ref(1)
+const pan = ref({ x: 0, y: 0 })
+const panDrag = ref(false)
+let panStart = { mx: 0, my: 0, x: 0, y: 0 }
+
+function onMediaWheel(ev: WheelEvent) {
+  if (isAudio.value || broken.value) return
+  ev.preventDefault()
+  const delta = ev.deltaY > 0 ? 0.9 : 1.1
+  zoom.value = Math.min(6, Math.max(1, zoom.value * delta))
+  if (zoom.value <= 1.001) pan.value = { x: 0, y: 0 }
+}
+
+function onPanStart(ev: MouseEvent) {
+  if (!isImage.value || zoom.value <= 1.001) return
+  panDrag.value = true
+  panStart = { mx: ev.clientX, my: ev.clientY, x: pan.value.x, y: pan.value.y }
+  window.addEventListener('mousemove', onPanMove)
+  window.addEventListener('mouseup', onPanEnd)
+  window.addEventListener('mouseleave', onPanEnd)
+}
+
+function onPanMove(ev: MouseEvent) {
+  if (!panDrag.value) return
+  pan.value = { x: panStart.x + (ev.clientX - panStart.mx), y: panStart.y + (ev.clientY - panStart.my) }
+}
+
+function onPanEnd() {
+  panDrag.value = false
+  window.removeEventListener('mousemove', onPanMove)
+  window.removeEventListener('mouseup', onPanEnd)
+  window.removeEventListener('mouseleave', onPanEnd)
+}
+
+watch([resourceId, natural], () => { zoom.value = 1; pan.value = { x: 0, y: 0 } })
+
+function resetZoomPan() {
+  zoom.value = 1
+  pan.value = { x: 0, y: 0 }
+}
+
+/* ── 编辑按钮（m04506-①②）：图片→ImageEditor；视频→MediaViewer（trim/截帧） ── */
+const showImageEditor = ref(false)
+const editorResource = ref<ResourceItem | null>(null)
+const showMediaViewer = ref(false)
+const viewerOutput = ref<TaskOutput | null>(null)
+
+async function openImageEditor() {
+  if (resourceId.value == null) return
+  try {
+    const detail = await resourceApi.get(resourceId.value)
+    editorResource.value = detail as unknown as ResourceItem
+  } catch {
+    editorResource.value = {
+      id: resourceId.value,
+      owner_id: null,
+      folder_id: null,
+      media_type: 'image',
+      direction: '',
+      filename: `resource_${resourceId.value}`,
+      mime: 'image/*',
+      size: 0,
+      width: natural.value?.w ?? null,
+      height: natural.value?.h ?? null,
+      duration: null,
+      created_at: '',
+    } as unknown as ResourceItem
+  }
+  showImageEditor.value = true
+}
+
+function onEditedSaved(saved: ResourceItem) {
+  showImageEditor.value = false
+  // 编辑产出为新资源：更新指向编辑后的文件，natural 重算（watch resourceId 会重置视口）
+  api.updatePayload(props.id, { resource_id: saved.id, media_type: saved.media_type || 'image' }, { silent: false })
+}
+
+function openVideoViewer() {
+  if (resourceId.value == null) return
+  void loadMediaUrl()
+  viewerOutput.value = {
+    id: resourceId.value,
+    filename: payload.value.title || `resource_${resourceId.value}`,
+    media_type: mediaType.value as 'image' | 'video' | 'audio' | 'text',
+    mime: isVideo.value ? 'video/*' : isAudio.value ? 'audio/*' : 'image/*',
+    width: natural.value?.w ?? null,
+  } as unknown as TaskOutput
+  showMediaViewer.value = true
+}
 </script>
 
 <template>
@@ -155,15 +250,24 @@ function openPreview() {
       <span class="chip" :class="source">{{ SOURCE_LABEL[source] || source }}<i v-if="mediaType !== 'video' && mediaType !== 'image'">·{{ mediaType }}</i></span>
       <button class="del" title="删除节点" @click.stop="api.removeNode(id)">✕</button>
     </div>
-    <div class="media" :class="mediaType" :style="mediaStyle || undefined" @dblclick.stop="openPreview" :title="resourceId != null ? '双击预览（大图/全屏播放）' : ''">
-      <!-- 图片：单击放大预览 -->
+    <div
+      class="media"
+      :class="mediaType"
+      :style="mediaStyle || undefined"
+      @dblclick.stop="openPreview"
+      @wheel="onMediaWheel"
+      :title="resourceId != null ? '双击预览 · 滚轮缩放 · 缩放后可拖移' : ''"
+    >
+      <!-- 图片：滚轮缩放 + 拖移（m04506-①），双击放大预览 -->
       <img
         v-if="isImage && resourceId != null && !broken"
         :src="fullImageUrl || thumb"
         alt=""
         loading="lazy"
         draggable="false"
-        @click.stop="openPreview"
+        :style="{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`, cursor: zoom > 1 ? (panDrag ? 'grabbing' : 'grab') : 'zoom-in' }"
+        @mousedown.prevent.stop="onPanStart"
+        @click.stop="zoom <= 1.001 && openPreview()"
         @load="onMediaLoad"
         @error="onThumbError"
       />
@@ -188,6 +292,7 @@ function openPreview() {
         <span v-else class="ph">♪ 音频</span>
       </template>
       <span v-else class="ph">{{ broken ? '媒体加载失败' : '素材 #' + (resourceId ?? id) }}</span>
+      <span v-if="zoom > 1.001" class="zoom-badge">{{ Math.round(zoom * 100) }}% <button type="button" @mousedown.stop @click.stop="resetZoomPan">还原</button></span>
       <span v-if="previewOpen" class="lightbox" @click.stop="previewOpen = false">
         <img v-if="isImage && (mediaUrl || fullImageUrl || thumb)" :src="mediaUrl || fullImageUrl || thumb" alt="" />
         <video v-else-if="isVideo && mediaUrl" :src="mediaUrl" controls autoplay playsinline />
@@ -197,10 +302,19 @@ function openPreview() {
     <div class="foot">
       <span class="rid">res #{{ resourceId ?? '—' }}</span>
       <span class="title" :title="payload.title">{{ payload.title || '' }}</span>
+      <button
+        v-if="resourceId != null && (isImage || isVideo)"
+        class="edit"
+        :title="isImage ? '编辑图片（旋转/裁剪/缩放）' : '编辑视频（裁剪/截帧）'"
+        @click.stop="isImage ? openImageEditor() : openVideoViewer()"
+      >✎ 编辑</button>
+      <button v-if="resourceId != null" class="edit relink" title="重选素材" @click.stop="api.openAssetPicker(id)">重选</button>
     </div>
     <Handle type="target" :position="Position.Left" />
     <Handle type="source" :position="Position.Right" />
   </div>
+  <ImageEditor :open="showImageEditor" :resource="editorResource" @close="showImageEditor = false" @saved="onEditedSaved" />
+  <MediaViewer :open="showMediaViewer" :output="viewerOutput" :outputs="[]" @close="showMediaViewer = false" />
 </template>
 
 <style scoped>
@@ -281,6 +395,34 @@ function openPreview() {
   border-radius: 8px;
   height: 132px;
 }
+.zoom-badge {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  color: var(--ws-text-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  pointer-events: auto;
+  background: rgba(19, 22, 24, 0.82);
+  border: 1px solid var(--ws-border);
+  border-radius: 999px;
+}
+.zoom-badge button {
+  padding: 0 5px;
+  color: var(--ws-primary);
+  font-size: 10px;
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+}
+.zoom-badge button:hover {
+  text-decoration: underline;
+}
 .media.audio {
   height: 72px;
 }
@@ -344,6 +486,28 @@ function openPreview() {
   align-items: center;
   gap: 6px;
   padding: 0 9px 7px;
+}
+.edit {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  color: var(--ws-text-muted);
+  font-size: 10px;
+  cursor: pointer;
+  background: var(--ws-surface-soft);
+  border: 1px solid var(--ws-border);
+  border-radius: 6px;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+.edit:hover {
+  color: var(--ws-primary);
+  border-color: color-mix(in srgb, var(--ws-primary) 40%, var(--ws-border));
+}
+.edit.relink {
+  color: var(--ws-primary);
+}
+.content-node:hover .edit {
+  opacity: 1;
 }
 .rid {
   color: var(--ws-text-subtle);

@@ -17,6 +17,8 @@ export interface CanvasApi {
   updatePayload(nodeId: string, patch: Record<string, any>, opts?: { silent?: boolean }): void
   setNodeLabels(nodeId: string, labelIds: number[]): void
   openWorkflowPicker(nodeId: string): void
+  /** 素材库重选（m04506-⑥）：打开 AssetPicker，选中后替换该 content 节点的 resource。 */
+  openAssetPicker(nodeId: string): void
   runNode(nodeId: string): void
   removeNode(nodeId: string): void
   /** 只读快照：项目标签列表（LabelPopover 渲染用） */
