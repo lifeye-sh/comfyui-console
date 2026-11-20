@@ -32,15 +32,24 @@ class LocalFSStorage(StorageProvider):
         self.root = os.path.abspath(root)
         os.makedirs(self.root, exist_ok=True)
 
+    def _os_path(self, key: str) -> str:
+        """Join root+key tolerating surrogate/undecodable bytes from MSYS env vars.
+
+        os.path.join(root, key) 以当前 locale 解码 str 时，若 key/root 混入
+        不可解码字节会抛 UnicodeDecodeError（Windows GBK 本地开发环境实测）。
+        统一走 os.fsencode/os.fsdecode 容错路径。
+        """
+        return os.fsdecode(os.fsencode(self.root) + os.sep.encode() + os.fsencode(key))
+
     def save_bytes(self, data: bytes, key: str) -> str:
-        path = os.path.join(self.root, key)
+        path = self._os_path(key)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "wb") as f:
             f.write(data)
         return key
 
     def save_file(self, source: BinaryIO, key: str) -> str:
-        path = os.path.join(self.root, key)
+        path = self._os_path(key)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "wb") as target:
             while chunk := source.read(1024 * 1024):
@@ -48,19 +57,19 @@ class LocalFSStorage(StorageProvider):
         return key
 
     def read(self, key: str) -> bytes:
-        with open(os.path.join(self.root, key), "rb") as f:
+        with open(self._os_path(key), "rb") as f:
             return f.read()
 
     def exists(self, key: str) -> bool:
-        return os.path.exists(os.path.join(self.root, key))
+        return os.path.exists(self._os_path(key))
 
     def delete(self, key: str) -> None:
-        path = os.path.join(self.root, key)
+        path = self._os_path(key)
         if os.path.exists(path):
             os.remove(path)
 
     def abs_path(self, key: str) -> str:
-        return os.path.join(self.root, key)
+        return self._os_path(key)
 
 
 storage: StorageProvider | None = None
