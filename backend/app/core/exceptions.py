@@ -6,6 +6,11 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 
+def _sanitize_detail(errors: list[dict]) -> list[dict]:
+    """仅保留 JSON 可序列化字段（bytes 输入体会让 json.dumps 炸成 500）。"""
+    return [{k: v for k, v in err.items() if k in ("loc", "msg", "type")} for err in errors]
+
+
 def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(RequestValidationError)
     async def _validation(request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -16,7 +21,11 @@ def register_exception_handlers(app: FastAPI) -> None:
         )
         return JSONResponse(
             status_code=422,
-            content={"code": "VALIDATION_ERROR", "message": "参数校验失败", "detail": exc.errors()},
+            content={
+                "code": "VALIDATION_ERROR",
+                "message": "参数校验失败",
+                "detail": _sanitize_detail(exc.errors()[:20]),
+            },
         )
 
     @app.exception_handler(HTTPException)

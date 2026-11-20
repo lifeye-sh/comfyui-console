@@ -374,7 +374,6 @@ def list_resources(
     offset: int = 0,
     folder_id: Optional[int] = None,
 ) -> tuple[list[Resource], int]:
-    repair_resource_media_types(db)
     q = db.query(Resource).filter(Resource.deleted_at.is_(None), Resource.owner_id == owner_id)
     if folder_id is not None:
         q = q.filter(Resource.folder_id == folder_id)
