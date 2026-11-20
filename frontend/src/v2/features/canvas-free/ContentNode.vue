@@ -1,14 +1,19 @@
 <script setup lang="ts">
 // 内容节点：上传图片/视频/音频 / 素材库任意媒体 / 生成产物（run_output）。
 // 媒体自适应完整显示（object-fit: contain），视频/音频可播放；点击画布区域打开大图预览。
+// 尺寸策略（m04312-1 自适应）：加载后按媒体原始宽高比自适应节点宽度（默认 200px，
+// 窄图变窄、横图变宽、竖图加高），高度不再定死 132px 而由比例决定；
+// 手动拖拽（NodeResizer）写入 payload.width/height 后以手动尺寸优先，重载不再回弹。
 import { computed, inject, onUnmounted, ref, watch } from 'vue'
-import { Handle, Position } from '@vue-flow/core'
+import { Handle, Position, useVueFlow } from '@vue-flow/core'
+import { NodeResizer } from '@vue-flow/node-resizer'
 import { resourceApi } from '@/api/modules'
 import { getAccessToken } from '@/api/client'
 import { CANVAS_API_KEY, type CanvasNodeData } from './context'
 
 const props = defineProps<{ id: string; data: CanvasNodeData }>()
 const api = inject(CANVAS_API_KEY)!
+const { findNode } = useVueFlow()
 
 const payload = computed(() => (props.data.canvas?.payload ?? {}) as Record<string, any>)
 const resourceId = computed(() => payload.value.resource_id ?? null)
@@ -24,10 +29,65 @@ const isImage = computed(() => mediaType.value === 'image')
 const isVideo = computed(() => mediaType.value === 'video')
 const isAudio = computed(() => mediaType.value === 'audio')
 
+/* ── 自适应尺寸（m04312-1）：按媒体固有宽高比推导节点宽度/媒体区高度 ──
+   手动尺寸 payload.width/height 存在时以手动优先（拖拽调过就不再自动改）。
+   推导：mediaW = clamp(高度基准 150 × 媒体宽高比, 140..320)；竖图 mediaH 更高（≤300）。 */
+const natural = ref<{ w: number; h: number } | null>(null)
+const manualSize = computed(() => {
+  const w = Number(payload.value.width) || 0
+  const h = Number(payload.value.height) || 0
+  return w > 0 || h > 0 ? { w, h } : null
+})
+const autoMedia = computed(() => {
+  const n = natural.value
+  if (!n || isAudio.value) return null
+  const ratio = n.w > 0 && n.h > 0 ? n.w / n.h : 1
+  // 高度目标：横幅媒体高 ~170；竖图在保持比例下放大但不超过 300
+  let h = 170
+  if (ratio < 1) h = Math.min(300, Math.max(170, 170 / Math.min(ratio, 1)))
+  const w = Math.round(Math.min(320, Math.max(140, h * ratio)))
+  return { w, h: Math.round(h) }
+})
+const mediaStyle = computed(() => {
+  if (manualSize.value) {
+    const mw = manualSize.value.w - 18 // 内容区 = 节点宽 - 左右边距
+    const mh = manualSize.value.h > 90 ? manualSize.value.h - 90 : undefined // 高度 - 头/底行
+    return { width: `${mw}px`, ...(mh ? { height: `${mh}px` } : {}) } as Record<string, string>
+  }
+  const a = autoMedia.value
+  if (!a) return null
+  return { width: `${a.w - 18}px`, height: `${a.h}px` }
+})
+
+function onMediaLoad(ev: Event) {
+  const el = ev.target as (HTMLImageElement | HTMLVideoElement) | null
+  if (!el) return
+  const w = (el as HTMLImageElement).naturalWidth || (el as HTMLVideoElement).videoWidth
+  const h = (el as HTMLImageElement).naturalHeight || (el as HTMLVideoElement).videoHeight
+  if (w > 0 && h > 0) natural.value = { w, h }
+}
+
 /* ── 视频/音频：认证 blob URL（file 端点需 Authorization） ── */
 const mediaUrl = ref('')
 const mediaLoading = ref(false)
 let mediaAbort: AbortController | null = null
+
+/* ── 手动调整大小（m04312-2）：NodeResizer 拖拽 → payload.width/height 持久化 ── */
+const MIN_W = 140
+const MIN_H = 90
+
+function onResizeEnd(ev: { params?: { width?: number; height?: number } }) {
+  const w = Math.round(Number(ev?.params?.width) || 0)
+  const h = Math.round(Number(ev?.params?.height) || 0)
+  if (w >= MIN_W || h >= MIN_H) {
+    const n: any = findNode(props.id)
+    if (n) { // 拖拽期间仅改了 style；结束时把真实尺寸写进 payload 才会持久化
+      n.width = w || n.width
+      n.height = h || n.height
+    }
+    api.updatePayload(props.id, { width: w || undefined, height: h || undefined }, { silent: false })
+  }
+}
 
 async function loadMediaUrl() {
   if (!isVideo.value && !isAudio.value) { mediaUrl.value = ''; return }
@@ -90,11 +150,12 @@ function openPreview() {
 
 <template>
   <div class="content-node" :class="{ generated: isOutput }">
+    <NodeResizer :node-id="id" :min-width="140" :min-height="90" :is-visible="true" handle-class-name="fc-resize-handle" line-class-name="fc-resize-line" @resize-end="onResizeEnd" />
     <div class="head">
       <span class="chip" :class="source">{{ SOURCE_LABEL[source] || source }}<i v-if="mediaType !== 'video' && mediaType !== 'image'">·{{ mediaType }}</i></span>
       <button class="del" title="删除节点" @click.stop="api.removeNode(id)">✕</button>
     </div>
-    <div class="media" :class="mediaType" @dblclick.stop="openPreview" :title="resourceId != null ? '双击预览（大图/全屏播放）' : ''">
+    <div class="media" :class="mediaType" :style="mediaStyle || undefined" @dblclick.stop="openPreview" :title="resourceId != null ? '双击预览（大图/全屏播放）' : ''">
       <!-- 图片：单击放大预览 -->
       <img
         v-if="isImage && resourceId != null && !broken"
@@ -103,6 +164,7 @@ function openPreview() {
         loading="lazy"
         draggable="false"
         @click.stop="openPreview"
+        @load="onMediaLoad"
         @error="onThumbError"
       />
       <!-- 视频：可播放 + 海报帧 -->
@@ -114,10 +176,11 @@ function openPreview() {
           preload="metadata"
           playsinline
           class="inline-video"
+          @loadeddata="onMediaLoad"
           @click.stop
           @dblclick.stop
         />
-        <img v-else :src="thumb" alt="" loading="lazy" draggable="false" @error="onThumbError" @dblclick.stop="openPreview" class="video-poster" />
+        <img v-else :src="thumb" alt="" loading="lazy" draggable="false" @load="onMediaLoad" @error="onThumbError" @dblclick.stop="openPreview" class="video-poster" />
       </template>
       <!-- 音频：可播放 -->
       <template v-else-if="isAudio && resourceId != null && !broken">
@@ -142,7 +205,11 @@ function openPreview() {
 
 <style scoped>
 .content-node {
+  /* 自适应尺寸（m04312-1）：初始 200px；NodeResizer 拖动后用 inline style（vue-flow 写样式），
+     媒体加载后 autoMedia 以 media 区宽度驱动，节点总宽 = 媒体宽 + 18px。 */
   width: 200px;
+  min-width: 140px;
+  min-height: 90px;
   overflow: hidden;
   background: var(--ws-surface);
   border: 1px solid var(--ws-border);
@@ -203,6 +270,7 @@ function openPreview() {
   color: var(--ws-text);
   background: var(--ws-surface-soft);
 }
+/* 媒体区：默认高度 132px；自适应/手动尺寸驱动时以 inline :style 优先 */
 .media {
   position: relative;
   display: grid;
@@ -215,6 +283,17 @@ function openPreview() {
 }
 .media.audio {
   height: 72px;
+}
+/* NodeResizer 视觉（m04312-2）：选中态显示四角手柄与边框线，薄荷绿主题 */
+.content-node :deep(.vue-flow__resize-control.handle) {
+  width: 9px;
+  height: 9px;
+  background: var(--ws-primary);
+  border: 1.5px solid var(--ws-surface);
+  border-radius: 2px;
+}
+.content-node :deep(.vue-flow__resize-control.line) {
+  border-color: color-mix(in srgb, var(--ws-primary) 55%, transparent);
 }
 /* 媒体自适应完整显示（不裁切）：object-fit contain + 居中 */
 .media img {

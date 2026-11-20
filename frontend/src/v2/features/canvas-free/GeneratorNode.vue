@@ -3,7 +3,8 @@
 // 参数面板（RFC §13 / m02562 反馈）：选定工作流后拉取 param_schema，
 // 渲染可编辑参数（size/int/float/bool/select/text）；媒体参数由画布连线自动填充（只读显示）。
 import { computed, inject, ref, watch } from 'vue'
-import { Handle, Position } from '@vue-flow/core'
+import { Handle, Position, useVueFlow } from '@vue-flow/core'
+import { NodeResizer } from '@vue-flow/node-resizer'
 import { workflowApi } from '@/api/modules'
 import { CANVAS_API_KEY, type CanvasNodeData } from './context'
 
@@ -109,10 +110,27 @@ const rows = computed(() => Math.min(6, Math.max(3, Math.ceil(prompt.value.lengt
 function onInput(ev: Event) {
   api.updatePayload(props.id, { prompt: (ev.target as HTMLTextAreaElement).value }, { silent: true })
 }
+
+/* ── 手动调整大小（m04312-2）：NodeResizer 拖拽 → payload.width/height 持久化 ── */
+const { findNode } = useVueFlow()
+
+function onResizeEnd(ev: { params?: { width?: number; height?: number } }) {
+  const w = Math.round(Number(ev?.params?.width) || 0)
+  const h = Math.round(Number(ev?.params?.height) || 0)
+  if (w >= 180 || h >= 120) {
+    const n: any = findNode(props.id)
+    if (n) {
+      n.width = w || n.width
+      n.height = h || n.height
+    }
+    api.updatePayload(props.id, { width: w || undefined, height: h || undefined }, { silent: false })
+  }
+}
 </script>
 
 <template>
   <div class="gen-node" :data-status="run?.status || ''">
+    <NodeResizer :node-id="id" :min-width="180" :min-height="120" :is-visible="true" handle-class-name="fc-resize-handle" line-class-name="fc-resize-line" @resize-end="onResizeEnd" />
     <div class="head">
       <span class="chip">生成</span>
       <span v-if="runMeta" class="status" :class="runMeta.className">{{ runMeta.label }}</span>
@@ -185,6 +203,8 @@ function onInput(ev: Event) {
 <style scoped>
 .gen-node {
   width: 236px;
+  min-width: 180px;
+  min-height: 120px;
   overflow: hidden;
   background: var(--ws-surface);
   border: 1px solid color-mix(in srgb, var(--ws-primary) 30%, var(--ws-border));
@@ -194,6 +214,17 @@ function onInput(ev: Event) {
 }
 .gen-node:hover {
   border-color: color-mix(in srgb, var(--ws-primary) 55%, var(--ws-border));
+}
+/* NodeResizer 视觉（m04312-2）：薄荷绿手柄与边线 */
+.gen-node :deep(.vue-flow__resize-control.handle) {
+  width: 9px;
+  height: 9px;
+  background: var(--ws-primary);
+  border: 1.5px solid var(--ws-surface);
+  border-radius: 2px;
+}
+.gen-node :deep(.vue-flow__resize-control.line) {
+  border-color: color-mix(in srgb, var(--ws-primary) 55%, transparent);
 }
 .head {
   display: flex;

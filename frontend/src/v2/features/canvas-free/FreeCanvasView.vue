@@ -187,13 +187,17 @@ async function withSaveLock(fn: () => Promise<void>) {
 
 function nodeToUpsert(n: FlowNode, id: number | null = Number(n.id)): Record<string, any> {
   const canvas = (n.data as CanvasNodeData).canvas
+  // 手动尺寸（m04312-2）优先 payload.width/height（onResizeEnd 期间 NodeResizer 只改节点 style，
+  // n.width 可能尚未同步）；节点字段回退。
+  const mw = Number(canvas.payload?.width) || Number(n.width) || 0
+  const mh = Number(canvas.payload?.height) || Number(n.height) || 0
   return {
     id,
     kind: canvas.kind,
     pos_x: n.position?.x ?? 0,
     pos_y: n.position?.y ?? 0,
-    ...(n.width ? { width: Number(n.width) } : {}),
-    ...(n.height ? { height: Number(n.height) } : {}),
+    ...(mw ? { width: mw } : {}),
+    ...(mh ? { height: mh } : {}),
     payload: canvas.payload,
     label_ids: canvas.label_ids,
   }
