@@ -450,6 +450,30 @@ def _find_node(db: Session, task: Task) -> FreeCanvasNode | None:
     )
 
 
+def reconcile_canvas_outputs(db: Session, task: Task) -> bool:
+    """任务在系统外被找回（任务管理"再检查"/重试等）后，把最终状态与产物回写画布节点。
+
+    成功→复用 _write_outputs（更新 run 状态 + 落产物节点，幂等）；
+    失败→_mark_failed。返回是否处理（无画布引用返回 False）。
+    """
+    ref = (task.params or {}).get(CANVAS_REF_KEY)
+    if not isinstance(ref, dict) or not ref.get("board_id") or not ref.get("node_id"):
+        return False
+    if task.status == "SUCCESS":
+        resource_ids = [
+            row.resource_id
+            for row in db.query(TaskResource.resource_id).filter(
+                TaskResource.task_id == task.id, TaskResource.role == "output"
+            )
+        ]
+        _write_outputs(db, task, ref, resource_ids)
+    elif task.status == "FAILED":
+        _mark_failed(db, task, str(task.error or "任务失败"))
+    else:
+        return False
+    return True
+
+
 def _write_outputs(db: Session, task: Task, ref: dict[str, Any], resource_ids: list[int]) -> None:
     board = db.get(FreeCanvasBoard, int(ref["board_id"]))
     node = _find_node(db, task)

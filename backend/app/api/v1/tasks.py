@@ -320,6 +320,8 @@ async def recheck_task(tid: int, user: CurrentUser, db: DBSession) -> dict:
 
     try:
         # 客户端及其所有请求必须始终运行在当前 ASGI 事件循环。
+        from app.short_drama.free_canvas_run import reconcile_canvas_outputs
+
         hist = await client.get_history(t.prompt_id)
         entry = hist.get(t.prompt_id)
         if entry:
@@ -334,11 +336,18 @@ async def recheck_task(tid: int, user: CurrentUser, db: DBSession) -> dict:
                 t.error = None
                 from datetime import datetime as dt
                 t.finished_at = dt.now()
-                db.commit()
                 sync_pending = reconcile_shot_outputs()
+                # 画布任务（__canvas_ref）找回后回写生成节点状态与产物
+                canvas_synced = False
+                try:
+                    canvas_synced = reconcile_canvas_outputs(db, t)
+                except Exception:  # noqa: BLE001
+                    db.rollback()
+                    db.commit()
+                db.commit()
                 return {
                     "ok": True,
-                    "message": "已找到任务记录并回收输出" + ("，镜头关联将在后台重试" if sync_pending else ""),
+                    "message": "已找到任务记录并回收输出" + ("，镜头关联将在后台重试" if sync_pending else "") + ("，画布节点已同步" if canvas_synced else ""),
                     "status": "SUCCESS",
                     "take_sync_pending": sync_pending,
                 }
@@ -383,11 +392,18 @@ async def recheck_task(tid: int, user: CurrentUser, db: DBSession) -> dict:
                         t.error = None
                         from datetime import datetime as dt
                         t.finished_at = dt.now()
-                        db.commit()
                         sync_pending = reconcile_shot_outputs()
+                        # 画布任务（__canvas_ref）找回后回写生成节点状态与产物
+                        canvas_synced = False
+                        try:
+                            canvas_synced = reconcile_canvas_outputs(db, t)
+                        except Exception:  # noqa: BLE001
+                            db.rollback()
+                            db.commit()
+                        db.commit()
                         return {
                             "ok": True,
-                            "message": f"通过文件搜索找到输出：{fname}" + ("，镜头关联将在后台重试" if sync_pending else ""),
+                            "message": f"通过文件搜索找到输出：{fname}" + ("，镜头关联将在后台重试" if sync_pending else "") + ("，画布节点已同步" if canvas_synced else ""),
                             "status": "SUCCESS",
                             "take_sync_pending": sync_pending,
                         }
