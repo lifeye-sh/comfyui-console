@@ -446,6 +446,7 @@ def _write_outputs(db: Session, task: Task, ref: dict[str, Any], resource_ids: l
             payload={
                 "source": "run_output",
                 "resource_id": int(rid),
+                "media_type": _resource_media_type(db, int(rid)) or "image",
                 "label_ids": [],
                 "title": (node.payload or {}).get("title") or "生成产物",
                 "run_task_id": task.id,

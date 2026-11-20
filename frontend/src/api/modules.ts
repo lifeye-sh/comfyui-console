@@ -800,6 +800,8 @@ export const resourceApi = {
   },
   thumbUrl: (id: number) => `/api/v1/resources/${id}/thumb?v=2-hd`,
   fileUrl: (id: number) => `/api/v1/resources/${id}/file`,
+  /** 认证媒体 URL（fetch 生成 blob 用）；thumb 同理需要 token 的场景 */
+  fileFetchUrl: (id: number) => `/api/v1/resources/${id}/file`,
   generationInfo: (id: number) => http.get(`/resources/${id}/generation-info`).then((r) => r.data),
   get: (id: number) => http.get(`/resources/${id}`).then((r) => r.data),
   recycle: () => http.get('/resources/recycle/list').then((r) => r.data),

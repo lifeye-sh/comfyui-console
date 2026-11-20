@@ -426,8 +426,9 @@ async function onUploadPick(ev: Event) {
   if (!files.length) return
   for (const f of files) {
     try {
-      const res = await resourceApi.upload(f, 'image', 'input')
-      await createNode('content', { resource_id: res.id, source: 'uploads', media_type: 'image' })
+      const guessed = f.type.startsWith('video/') ? 'video' : f.type.startsWith('audio/') ? 'audio' : 'image'
+      const res = await resourceApi.upload(f, guessed, 'input')
+      await createNode('content', { resource_id: res.id, source: 'uploads', media_type: guessed })
     } catch (e: any) {
       loadError.value = e?.response?.data?.message || e?.message || '上传失败'
     }
@@ -857,14 +858,13 @@ const nodeTypes = { content: ContentNode, generator: GeneratorNode, note: NoteNo
       />
       <AssetPicker
         :open="assetPickerOpen"
-        media-type="image"
         multiple
         @select="onLibraryPick"
         @close="assetPickerOpen = false"
       />
     </div>
 
-    <input ref="uploadInput" type="file" accept="image/*" multiple class="upload-hidden" @change="onUploadPick" />
+    <input ref="uploadInput" type="file" accept="image/*,video/*,audio/*" multiple class="upload-hidden" @change="onUploadPick" />
   </div>
 </template>
 
