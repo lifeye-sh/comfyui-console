@@ -26,8 +26,12 @@ import WorkflowPickerModal from './WorkflowPickerModal.vue'
 const route = useRoute()
 const router = useRouter()
 
-const projectId = computed(() => Number(route.params.projectId))
+const projectId = computed(() => Number(route.params.projectId) || persistedProjectId.value || 0)
 const routeBoardId = computed(() => (route.params.boardId ? Number(route.params.boardId) : null))
+
+/* 承载项目（m05057 迁移）：画布已从短剧项目内迁出为独立功能。旧 drama 路由带 projectId；
+   新独立路由 /v2/canvas 不带——首块画布由后端默认项目接口创建，project_id 从响应回填。 */
+const persistedProjectId = ref<number | null>(null)
 
 const boards = ref<FreeCanvasBoardSummary[]>([])
 const board = ref<FreeCanvasBoard | null>(null)
@@ -112,6 +116,11 @@ async function load() {
   loading.value = true
   loadError.value = ''
   try {
+    if (!projectId.value) {
+      // 独立入口首载（无 projectId）：拿当前用户的默认画布项目（后端自动建"个人画布"项目）
+      const proj = await freeCanvasApi.ensureProject()
+      persistedProjectId.value = Number(proj.id)
+    }
     if (!boards.value.length) boards.value = await freeCanvasApi.listBoards(projectId.value)
     labels.value = await freeCanvasApi.listLabels(projectId.value)
     let target = routeBoardId.value ?? boards.value[0]?.id ?? null
@@ -121,7 +130,7 @@ async function load() {
       target = created.id
     }
     if (target !== routeBoardId.value) {
-      router.replace({ name: 'v2-drama-free-canvas', params: { projectId: String(projectId.value), boardId: String(target) } })
+      router.replace({ name: 'v2-free-canvas', params: { boardId: String(target) } })
       return // watch routeBoardId 会再触发 load
     }
     const got = await freeCanvasApi.getBoard(target)
@@ -762,7 +771,7 @@ async function onBoardMenuPick(id: number) {
   boardMenuOpen.value = false
   if (board.value?.id === id) return
   await flushSave()
-  router.push({ name: 'v2-drama-free-canvas', params: { projectId: String(projectId.value), boardId: String(id) } })
+  router.push({ name: 'v2-free-canvas', params: { boardId: String(id) } })
 }
 
 async function onBoardCreate() {
@@ -772,7 +781,7 @@ async function onBoardCreate() {
     const created = await freeCanvasApi.createBoard(projectId.value, { title: `画布 ${boards.value.length + 1}` })
     boards.value = [created as unknown as FreeCanvasBoardSummary, ...boards.value]
     await flushSave()
-    router.push({ name: 'v2-drama-free-canvas', params: { projectId: String(projectId.value), boardId: String(created.id) } })
+    router.push({ name: 'v2-free-canvas', params: { boardId: String(created.id) } })
   } catch (e: any) {
     loadError.value = e?.response?.data?.message || e?.message || '画布创建失败'
   }
@@ -855,7 +864,7 @@ const nodeTypes = { content: ContentNode, generator: GeneratorNode, note: NoteNo
 <template>
   <div class="fc v2-theme">
     <header class="bar">
-      <button class="back" type="button" @click="router.push({ name: 'v2-drama-projects' })">‹ 项目</button>
+      <button class="back" type="button" :title="route.params.projectId ? '返回短剧项目' : '返回系统概览'" @click="route.params.projectId ? router.push({ name: 'v2-drama-projects' }) : router.push({ name: 'v2-home' })">‹ 返回</button>
       <div class="switch" @click.stop>
         <button class="cur" type="button" @click="boardMenuOpen = !boardMenuOpen">
           {{ board?.title || '自由画布' }} ▾

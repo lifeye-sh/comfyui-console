@@ -37,9 +37,19 @@ class ValidationError(FreeCanvasError):
 
 
 def _owned_project(db: Session, owner_id: int, project_id: int) -> ShortDramaProject:
-    from app.short_drama import project_service
+    """画布承载项目（m05057）：自由画布已从短剧项目内迁出为独立功能，项目仅作归属/分组——
+    校验放宽为「项目存在且未删除」；不要求 project.owner_id == 当前用户。
+    既有用户的画布（绑在 drama-* 用户名下的项目）在新入口下仍可访问。"""
+    from app.short_drama.project_service import ProjectNotFoundError
 
-    return project_service.owned_project(db, owner_id, project_id)
+    project = (
+        db.query(ShortDramaProject)
+        .filter(ShortDramaProject.id == project_id, ShortDramaProject.deleted_at.is_(None))
+        .first()
+    )
+    if not project:
+        raise ProjectNotFoundError("短剧项目不存在")
+    return project
 
 
 # ---- 序列化 ----
@@ -125,6 +135,22 @@ def create_board(
     db.commit()
     db.refresh(board)
     return board
+
+
+def ensure_project(db: Session, owner_id: int) -> ShortDramaProject:
+    """独立画布入口首载（m05057）：返回当前用户已有的"个人画布"项目，没有则自动创建。
+    该项目只是画布的归属容器（不再被短剧项目列表刻意强调）。"""
+    from app.short_drama import project_service
+    from app.schemas.short_drama import ProjectCreateIn
+
+    marker = "个人画布"
+    rows, _total = project_service.list_projects(db, owner_id, page_size=100)
+    for proj in rows:
+        if ((proj.get("name") or "") or "").strip() == marker:
+            return db.get(ShortDramaProject, proj["id"])
+    return project_service.create_project(
+        db, owner_id, ProjectCreateIn(name=marker, synopsis="自由画布的默认归属项目（画布独立入口自动创建）")
+    )
 
 
 def _load_board(db: Session, owner_id: int, board_id: int) -> FreeCanvasBoard:

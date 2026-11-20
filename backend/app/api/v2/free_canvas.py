@@ -77,6 +77,14 @@ class DeltaIn(BaseModel):
 
 # ---- boards ----
 
+@router.get("/ensure-project")
+def ensure_project(user: CurrentUser, db: DBSession) -> dict[str, Any]:
+    """独立画布入口（m05057）：返回用户的"个人画布"承载项目，没有则自动创建。"""
+    _require_canvas()
+    project = svc.ensure_project(db, user.id)
+    return {"id": project.id, "name": project.name}
+
+
 @router.get("/projects/{project_id}/boards")
 def list_boards(project_id: int, user: CurrentUser, db: DBSession) -> list[dict[str, Any]]:
     _require_canvas()

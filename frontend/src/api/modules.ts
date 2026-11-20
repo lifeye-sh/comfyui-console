@@ -750,6 +750,8 @@ export type FreeCanvasLabel = {
 }
 export type FreeCanvasDeltaResult = FreeCanvasBoard
 export const freeCanvasApi = {
+  ensureProject: () =>
+    http.get('free-canvas/ensure-project', { baseURL: '/api/v2' }).then((r) => r.data) as Promise<{ id: number; name: string }>,
   listBoards: (projectId: number) =>
     http.get(`free-canvas/projects/${projectId}/boards`, { baseURL: '/api/v2' }).then((r) => r.data),
   createBoard: (projectId: number, body: { title?: string; episode_id?: number | null }) =>
