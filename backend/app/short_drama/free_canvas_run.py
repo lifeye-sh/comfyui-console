@@ -52,6 +52,12 @@ def _workflow_version_active(db: Session, version_id: int) -> WorkflowVersion | 
     return version
 
 
+def _workflow_type_id(db: Session, version: WorkflowVersion) -> int | None:
+    """工作流绑定的生成类型（批次/任务大类，任务管理中显示用）。"""
+    workflow = db.get(Workflow, version.workflow_id)
+    return workflow.generation_type_id if workflow else None
+
+
 def _prompt_text_key(param_schema: list[dict] | None) -> str | None:
     """找 schema 里承载主提示词的 text/textarea 键。
 
@@ -212,7 +218,7 @@ def run_nodes(
         rows.append(
             BatchRowIn(
                 row_no=len(rows),
-                generation_type_id=payload.get("generation_type_id"),
+                generation_type_id=_workflow_type_id(db, version),
                 workflow_version_id=version.id,
                 params=params,
             )

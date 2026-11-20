@@ -141,7 +141,9 @@ async function load() {
 }
 
 function nodeToFlow(n: FreeCanvasBoard['nodes'][number]): FlowNode<CanvasNodeData> {
-  const canvas = n.payload && n.payload.canvas ? (n.payload.canvas as CanvasNodeData['canvas']) : { kind: 'content' as CanvasKind, payload: n.payload || {}, label_ids: n.label_ids || [] }
+  // kind 以后端字段为准（节点表列），payload 只是自由 JSON 不携带 kind；
+  // 旧 payload.canvas 包装仅作兼容兜底，kind 一律不信 payload。
+  const canvas = { kind: (n.kind as CanvasKind) || 'content' as CanvasKind, payload: n.payload || {}, label_ids: n.label_ids || [] }
   return {
     id: String(n.id),
     type: canvas.kind,
