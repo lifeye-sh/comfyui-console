@@ -63,6 +63,14 @@ const mediaStyle = computed(() => {
   return { width: `${a.w - 18}px`, height: `${a.h}px` }
 })
 
+/** 节点根宽度跟随媒体（m04936-2）：autoMedia/手动尺寸直接驱动 .content-node 宽，
+ *  竖图媒体区和节点框同步变窄/变高，不再出现节点框比媒体区宽的黑边。 */
+const nodeWidth = computed(() => {
+  if (isAudio.value) return null
+  const w = manualSize.value?.w || autoMedia.value?.w || 0
+  return w >= MIN_W ? `${Math.round(w)}px` : null
+})
+
 function onMediaLoad(ev: Event) {
   const el = ev.target as (HTMLImageElement | HTMLVideoElement) | null
   if (!el) return
@@ -244,7 +252,7 @@ function openVideoViewer() {
 </script>
 
 <template>
-  <div class="content-node" :class="{ generated: isOutput }">
+  <div class="content-node" :class="{ generated: isOutput }" :style="nodeWidth ? { width: nodeWidth } : undefined">
     <NodeResizer :node-id="id" :min-width="140" :min-height="90" :is-visible="true" handle-class-name="fc-resize-handle" line-class-name="fc-resize-line" @resize-end="onResizeEnd" />
     <div class="head">
       <span class="chip" :class="source">{{ SOURCE_LABEL[source] || source }}<i v-if="mediaType !== 'video' && mediaType !== 'image'">·{{ mediaType }}</i></span>

@@ -7,6 +7,7 @@ import { VueFlow, useVueFlow, type Connection, type Edge as FlowEdge, type Node 
 import '@vue-flow/core/dist/style.css'
 import '@vue-flow/minimap/dist/style.css'
 import '@vue-flow/controls/dist/style.css'
+import '@vue-flow/node-resizer/dist/style.css'
 import { Background } from '@vue-flow/background'
 import { MiniMap } from '@vue-flow/minimap'
 import { Controls } from '@vue-flow/controls'
