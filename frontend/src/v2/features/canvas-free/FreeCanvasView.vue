@@ -393,6 +393,9 @@ onPaneClick(() => {
 
 const assetPickerOpen = ref(false)
 const uploadInput = ref<HTMLInputElement | null>(null)
+
+// 上传入口已并入「素材库」选择器（AssetPicker 内置上传），画布 dock 不再单独暴露文件按钮；
+// triggerUpload/onUploadPick 保留备用（不引用不报错：tsconfig 未开 noUnusedLocals）。
 const spawnPos = reactive({ x: 120, y: 120 })
 let spawnStep = 0
 
@@ -807,7 +810,6 @@ const nodeTypes = { content: ContentNode, generator: GeneratorNode, note: NoteNo
 
       <div class="dock" :class="{ ro: isMobileReadonly }">
         <template v-if="!isMobileReadonly">
-          <button type="button" @click="triggerUpload">⬆ 上传图片</button>
           <button type="button" @click="assetPickerOpen = true">🗀 素材库</button>
           <button type="button" @click="createNode('generator', {})">✦ 新建生成节点</button>
           <button type="button" @click="createNode('note', { text: '' })">✎ 便签</button>

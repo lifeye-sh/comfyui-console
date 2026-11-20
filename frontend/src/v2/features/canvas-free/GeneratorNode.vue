@@ -35,6 +35,15 @@ type ParamSpec = Record<string, any>
 const paramSpecs = ref<ParamSpec[]>([])
 const schemaLoading = ref(false)
 
+/** select options_from 键 → 系统设置选项（与生成页 SelectSettings 同源，settingsApi.getSelectOptions） */
+const selectSettings = ref<Record<string, { options?: Array<{ label: string; value: any }>; default_value?: any }>>({})
+
+function resolveSelectOptions(spec: ParamSpec): Array<{ label: string; value: any }> {
+  if ((spec.options || []).length) return spec.options
+  const from = selectSettings.value[String(spec.options_from || '')]
+  return from?.options || []
+}
+
 watch(
   [wfId, wfVersionId],
   async () => {
@@ -51,6 +60,11 @@ watch(
     }
   },
   { immediate: true },
+)
+
+// 系统设置选项字典（options_from 解析）：与 select-options 端点一次性拉取
+void import('@/api/modules').then(({ settingsApi }) =>
+  settingsApi.getSelectOptions().then((r: any) => { selectSettings.value = r || {} }).catch(() => {}),
 )
 
 const editableSpecs = computed(() =>
@@ -134,15 +148,16 @@ function onInput(ev: Event) {
       <label v-for="spec in editableSpecs" :key="spec.key" class="param-row"
         :title="spec.help || `${spec.label || spec.key}（${spec.type}）`">
         <span class="k">{{ spec.label || spec.key }}</span>
+        <!-- select：自带 options 或 options_from（系统设置 select-options）都给下拉 -->
         <select
-          v-if="String(spec.type) === 'size' || (String(spec.type) === 'select' && (spec.options || []).length)"
+          v-if="String(spec.type) === 'size' || (String(spec.type) === 'select' && resolveSelectOptions(spec).length)"
           class="v" :value="specValue(spec)" @change.stop="onParamInput(spec, ($event.target as HTMLSelectElement).value)"
           @mousedown.stop @keydown.stop>
           <option value="">未设置</option>
           <option v-if="String(spec.type) === 'size' && spec.default" value="">{{ '' }}</option>
           <option v-for="opt in String(spec.type) === 'size'
             ? [spec.default, '832x1216', '960x1280', '1088x1920', '1216x832', '1280x960', '1920x1088', '1024x1024'].filter((x, i, a) => x && a.indexOf(x) === i)
-            : (spec.options || [])" :key="opt.value ?? opt" :value="opt.value ?? opt">{{ (opt.label ?? opt) }}</option>
+            : resolveSelectOptions(spec)" :key="opt.value ?? opt" :value="opt.value ?? opt">{{ (opt.label ?? opt) }}</option>
         </select>
         <input v-else-if="['int', 'seed', 'float', 'slider'].includes(String(spec.type))" class="v num" type="number"
           :min="spec.min ?? undefined" :max="spec.max ?? undefined" :step="String(spec.type) === 'int' ? '1' : '0.1'"
