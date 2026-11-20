@@ -124,6 +124,45 @@ def _fill_param_defaults(db: Session, params: dict[str, Any], param_schema: list
         params[key] = value
 
 
+def _coerce_param_values(params: dict[str, Any], param_schema: list[dict] | None) -> None:
+    """把画布节点 params 里用户手填的字符串值转换为 schema 期望的类型。
+
+    画布参数面板是简化表单，历史值（或未来其他入口）可能存 '0.9'/'15' 这类字符串，
+    validate_task_params 对 int/float/size 是严格类型校验（字符串直接报"必须是数字"/
+    "不是有效尺寸"）。这里按 schema 宽进严出：数字类型转数值、size 转 WxH 规范串、
+    bool 转开关；无法转换的保留原值（让 validate 给出报错文案）。
+    """
+    for spec in param_schema or []:
+        if not isinstance(spec, dict):
+            continue
+        kind = str(spec.get("type") or "")
+        key = str(spec.get("key") or "").strip()
+        if not key or key not in params:
+            continue
+        value = params[key]
+        if value in (None, "", []):
+            continue
+        if kind in ("int", "seed") and not isinstance(value, bool):
+            try:
+                params[key] = int(float(str(value)))
+            except (TypeError, ValueError):
+                continue
+        elif kind in ("float", "slider") and not isinstance(value, bool):
+            if isinstance(value, str):
+                try:
+                    params[key] = float(value)
+                except (TypeError, ValueError):
+                    continue
+        elif kind == "bool" and isinstance(value, str):
+            params[key] = value.strip().lower() in ("1", "true", "是", "开", "on", "yes")
+        elif kind == "size" and isinstance(value, str):
+            from app.comfy.prompt_builder import parse_size_value
+
+            parsed = parse_size_value(value)
+            if parsed:
+                params[key] = f"{parsed[0]}x{parsed[1]}"
+
+
 def run_nodes(
     db: Session,
     owner_id: int,
@@ -176,6 +215,8 @@ def run_nodes(
                 params[text_key] = prompt_text
         # 非媒体参数默认值回填（连线注入之前，手填项不覆盖）
         _fill_param_defaults(db, params, schema)
+        # 手填字符串值按 schema 转换（'0.9'→0.9、'1088x1920' 规范化），避免 validate 误报
+        _coerce_param_values(params, schema)
         params.pop("source_refs", None)
         # 上游 content 资源注入（画布连线 → 工作流媒体参数）：
         # 按 param_schema 的媒体键（image/video/audio，media_order 排序）逐一填入，

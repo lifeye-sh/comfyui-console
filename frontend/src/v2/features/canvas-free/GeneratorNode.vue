@@ -45,6 +45,15 @@ function resolveSelectOptions(spec: ParamSpec): Array<{ label: string; value: an
   return from?.options || []
 }
 
+/** size 参数选项：与生成页同源（param_schema.options → settings[sizeSpec.options_from]），
+ *  不再使用硬编码列表（硬编码值可能不在该工作流的合法选项内，Run 时被校验拒绝）。 */
+function sizeOptions(spec: ParamSpec): Array<{ label: string; value: any }> {
+  const opts = resolveSelectOptions(spec)
+  if (opts.length) return opts
+  // settings 未就绪时的兜底：仅当前默认值（保证至少能选/显示已选值）
+  return spec.default ? [{ label: String(spec.default), value: spec.default }] : []
+}
+
 watch(
   [wfId, wfVersionId],
   async () => {
@@ -172,9 +181,8 @@ function onResizeEnd(ev: { params?: { width?: number; height?: number } }) {
           class="v" :value="specValue(spec)" @change.stop="onParamInput(spec, ($event.target as HTMLSelectElement).value)"
           @mousedown.stop @keydown.stop>
           <option value="">未设置</option>
-          <option v-if="String(spec.type) === 'size' && spec.default" value="">{{ '' }}</option>
           <option v-for="opt in String(spec.type) === 'size'
-            ? [spec.default, '832x1216', '960x1280', '1088x1920', '1216x832', '1280x960', '1920x1088', '1024x1024'].filter((x, i, a) => x && a.indexOf(x) === i)
+            ? sizeOptions(spec)
             : resolveSelectOptions(spec)" :key="opt.value ?? opt" :value="opt.value ?? opt">{{ (opt.label ?? opt) }}</option>
         </select>
         <input v-else-if="['int', 'seed', 'float', 'slider'].includes(String(spec.type))" class="v num" type="number"
