@@ -306,6 +306,14 @@ def run_nodes(
                 "error": task.error or (None if task.status != "DRAFT" else "参数校验未通过，未入队"),
             }
         node.payload = payload
+        # run 响应同步带出 task_id / status：前端立即回填 payload.run（不等 WS），
+        # 生成节点据此显示"排队中"并出现取消按钮（m05309-1/2）。
+        entry = next((r for r in results if r.get("node_id") == node_id), None)
+        if entry is not None and task:
+            entry["task_id"] = task.id
+            entry["status"] = task.status
+            if task.error:
+                entry["error"] = task.error
     board.lock_version = (board.lock_version or 0) + 1
     db.commit()
 
@@ -417,6 +425,12 @@ async def _on_task_event(payload: dict[str, Any]) -> None:
             _mark_failed(db, task, str((payload.get("payload") or {}).get("error") or task.error or "任务失败"))
             db.commit()
             return
+        # 用户在任务管理取消（task.cancel → CANCELLED，无 bus 事件）：下次画布加载时
+        # 按任务真实状态覆盖节点 run.status（reconcile 每次取全量画布都会跑到的兜底）。
+        elif task.status == "CANCELLED":
+            _mark_failed(db, task, None)
+            db.commit()
+            return
         resource_ids = [row.resource_id for row in db.query(TaskResource.resource_id).filter(TaskResource.task_id == task_id, TaskResource.role == "output")]
         _write_outputs(db, task, ref, resource_ids)
         db.commit()
@@ -427,13 +441,18 @@ async def _on_task_event(payload: dict[str, Any]) -> None:
         db.close()
 
 
-def _mark_failed(db: Session, task: Task, message: str) -> None:
+def _mark_failed(db: Session, task: Task, message: str | None) -> None:
     node = _find_node(db, task)
     if not node:
         return
     payload = dict(node.payload or {})
     run = dict(payload.get("run") or {})
-    run.update({"task_id": task.id, "batch_id": task.batch_id, "status": "FAILED", "error": message})
+    run.update({
+        "task_id": task.id,
+        "batch_id": task.batch_id,
+        "status": "CANCELLED" if message is None else "FAILED",
+        "error": message,
+    })
     payload["run"] = run
     node.payload = payload
 
@@ -469,6 +488,9 @@ def reconcile_canvas_outputs(db: Session, task: Task) -> bool:
         _write_outputs(db, task, ref, resource_ids)
     elif task.status == "FAILED":
         _mark_failed(db, task, str(task.error or "任务失败"))
+    elif task.status == "CANCELLED":
+        # 任务管理里被取消的任务：画布加载时把 run.status 对齐为 CANCELLED（否则节点永远显示"排队中"）。
+        _mark_failed(db, task, None)
     else:
         return False
     return True

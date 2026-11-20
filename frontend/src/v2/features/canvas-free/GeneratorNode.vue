@@ -5,11 +5,29 @@
 import { computed, inject, ref, watch } from 'vue'
 import { Handle, Position, useVueFlow } from '@vue-flow/core'
 import { NodeResizer } from '@vue-flow/node-resizer'
-import { workflowApi } from '@/api/modules'
+import { taskApi, workflowApi } from '@/api/modules'
 import { CANVAS_API_KEY, type CanvasNodeData } from './context'
 
-const props = defineProps<{ id: string; data: CanvasNodeData }>()
+const props = defineProps<{ id: string; data: CanvasNodeData; selected?: boolean }>()
 const api = inject(CANVAS_API_KEY)!
+const { findNode } = useVueFlow()
+
+/* ── 取消（m05309-2）：排队中任务直接停 ── */
+const cancelling = ref(false)
+
+async function cancelRun() {
+  const taskId = Number((payload.value.run as Record<string, any> | undefined)?.task_id)
+  if (!taskId || cancelling.value) return
+  cancelling.value = true
+  try {
+    await taskApi.cancel(taskId)
+    api.updatePayload(props.id, { run: { ...(payload.value.run as Record<string, any> || {}), status: 'CANCELLED', error: null } }, { silent: true })
+  } catch (e: any) {
+    api.updatePayload(props.id, { run: { ...(payload.value.run as Record<string, any> || {}), error: e?.response?.data?.message || e?.message || '取消失败' } }, { silent: true })
+  } finally {
+    cancelling.value = false
+  }
+}
 
 const payload = computed(() => (props.data.canvas?.payload ?? {}) as Record<string, any>)
 const wfVersionId = computed(() => payload.value.workflow_version_id ?? null)
@@ -25,11 +43,19 @@ const STATUS_META: Record<string, { label: string; className: string }> = {
   QUEUED: { label: '排队中', className: 'pending' },
   DISPATCHING: { label: '调度中', className: 'pending' },
   RUNNING: { label: '生成中', className: 'running' },
+  FINALIZING: { label: '生成中', className: 'running' },
   SUCCESS: { label: '已完成', className: 'success' },
   FAILED: { label: '失败', className: 'failed' },
+  CANCELLED: { label: '已取消', className: 'failed' },
   DRAFT: { label: '未入队', className: 'failed' },
 }
 const runMeta = computed(() => (run.value?.status ? STATUS_META[run.value.status] || null : null))
+
+/** 可取消状态（m05309-2）：排队/调度/运行中的任务显示取消按钮；
+ *  取消走任务管理同源端点 taskApi.cancel，无 bus 事件 → 主视图同步本地置 CANCELLED。 */
+const cancellable = computed(() =>
+  ['PENDING', 'QUEUED', 'DISPATCHING', 'RUNNING', 'FINALIZING'].includes(String(run.value?.status || '')),
+)
 
 /* ── 参数 schema 拉取（选定工作流后） ─────────────────── */
 type ParamSpec = Record<string, any>
@@ -121,7 +147,15 @@ function onInput(ev: Event) {
 }
 
 /* ── 手动调整大小（m04312-2）：NodeResizer 拖拽 → payload.width/height 持久化 ── */
-const { findNode } = useVueFlow()
+
+function onResizing(ev: { params?: { width?: number; height?: number } }) {
+  const w = Math.round(Number(ev?.params?.width) || 0)
+  const h = Math.round(Number(ev?.params?.height) || 0)
+  const n: any = findNode(props.id)
+  if (!n || !w || !h) return
+  n.dimensions = { ...(n.dimensions || {}), width: w, height: h }
+  n.style = { ...(n.style || {}), width: `${w}px`, height: `${h}px` }
+}
 
 function onResizeEnd(ev: { params?: { width?: number; height?: number } }) {
   const w = Math.round(Number(ev?.params?.width) || 0)
@@ -139,7 +173,7 @@ function onResizeEnd(ev: { params?: { width?: number; height?: number } }) {
 
 <template>
   <div class="gen-node" :data-status="run?.status || ''">
-    <NodeResizer :node-id="id" :min-width="180" :min-height="120" :is-visible="true" handle-class-name="fc-resize-handle" line-class-name="fc-resize-line" @resize-end="onResizeEnd" />
+    <NodeResizer :node-id="id" :min-width="180" :min-height="120" :is-visible="selected" :auto-scale="false" handle-class-name="fc-resize-handle" line-class-name="fc-resize-line" @resize="onResizing" @resize-end="onResizeEnd" />
     <div class="head">
       <span class="chip">生成</span>
       <span v-if="runMeta" class="status" :class="runMeta.className">{{ runMeta.label }}</span>
@@ -197,10 +231,13 @@ function onResizeEnd(ev: { params?: { width?: number; height?: number } }) {
       </label>
     </div>
     <div class="foot">
-      <button v-if="wfVersionId" class="run" :disabled="run?.status === 'RUNNING' || run?.status === 'PENDING' || run?.status === 'QUEUED' || run?.status === 'DISPATCHING'" @click.stop="api.runNode(id)">
+      <button v-if="wfVersionId" class="run" :disabled="run?.status === 'RUNNING' || run?.status === 'PENDING' || run?.status === 'QUEUED' || run?.status === 'DISPATCHING' || run?.status === 'FINALIZING'" @click.stop="api.runNode(id)">
         ▶ Run
       </button>
       <span v-else class="hint">选择工作流后可 Run</span>
+      <button v-if="cancellable" type="button" class="cancel" :disabled="cancelling" title="取消排队中的任务（任务管理同一取消通道）" @click.stop="cancelRun">
+        {{ cancelling ? '取消中…' : '取消' }}
+      </button>
       <span v-if="run?.error" class="err" :title="run.error">{{ String(run.error).slice(0, 60) }}</span>
     </div>
     <Handle type="target" :position="Position.Left" />
@@ -222,6 +259,23 @@ function onResizeEnd(ev: { params?: { width?: number; height?: number } }) {
 }
 .gen-node:hover {
   border-color: color-mix(in srgb, var(--ws-primary) 55%, var(--ws-border));
+}
+.cancel {
+  min-height: 30px;
+  padding: 0 10px;
+  color: var(--ws-danger);
+  font-size: 11px;
+  cursor: pointer;
+  background: color-mix(in srgb, var(--ws-danger) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ws-danger) 36%, transparent);
+  border-radius: 8px;
+}
+.cancel:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.cancel:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ws-danger) 20%, transparent);
 }
 /* NodeResizer 视觉（m04312-2）：薄荷绿手柄与边线 */
 .gen-node :deep(.vue-flow__resize-control.handle) {

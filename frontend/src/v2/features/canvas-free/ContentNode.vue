@@ -15,7 +15,7 @@ import type { ResourceItem } from '@/v2/features/assets/model'
 import type { TaskOutput } from '@/v2/features/tasks/model'
 import { CANVAS_API_KEY, type CanvasNodeData } from './context'
 
-const props = defineProps<{ id: string; data: CanvasNodeData }>()
+const props = defineProps<{ id: string; data: CanvasNodeData; selected?: boolean }>()
 const api = inject(CANVAS_API_KEY)!
 const { findNode } = useVueFlow()
 
@@ -88,6 +88,20 @@ let mediaAbort: AbortController | null = null
 const MIN_W = 140
 const MIN_H = 90
 
+/** 选中态（m05309-3）：手柄只挂选中节点（is-visible="selected"），消除"每个节点都浮着手柄"的错位观感。 */
+const selected = computed(() => props.selected !== false)
+
+/** 拖拽过程实时跟随（m05309-3 错位主修）：resizer 发出的 dimensions 变化带 updateStyle，
+ *  vue-flow 会把它写进 node.style → wrapper inline width/height 与手柄基准同步，手柄不再悬空。 */
+function onResizing(ev: { params?: { node?: { id?: string }; width?: number; height?: number } }) {
+  const w = Math.round(Number(ev?.params?.width) || 0)
+  const h = Math.round(Number(ev?.params?.height) || 0)
+  const n: any = findNode(props.id)
+  if (!n || !w || !h) return
+  n.dimensions = { ...(n.dimensions || {}), width: w, height: h }
+  n.style = { ...(n.style || {}), width: `${w}px`, height: `${h}px` }
+}
+
 function onResizeEnd(ev: { params?: { width?: number; height?: number } }) {
   const w = Math.round(Number(ev?.params?.width) || 0)
   const h = Math.round(Number(ev?.params?.height) || 0)
@@ -149,6 +163,18 @@ function unloadUrl() {
 }
 watch([isVideo, isAudio, isImage, resourceId], () => { unloadUrl(); broken.value = false; void loadMediaUrl() }, { immediate: true })
 onUnmounted(unloadUrl)
+
+/** 手动刷新（m05309-4）：产物显示过期/破图时重新拉取媒体（缩略/原图/视频 URL 全部重建）。 */
+async function retryMedia() {
+  broken.value = false
+  natural.value = null
+  zoom.value = 1
+  pan.value = { x: 0, y: 0 }
+  unloadUrl()
+  fullImageUrl.value = ''
+  if (isImage.value) { void loadFullImage(); return }
+  await loadMediaUrl()
+}
 
 /* ── 预览（图片放大 / 视频全屏） ── */
 const previewOpen = ref(false)
@@ -253,7 +279,7 @@ function openVideoViewer() {
 
 <template>
   <div class="content-node" :class="{ generated: isOutput }" :style="nodeWidth ? { width: nodeWidth } : undefined">
-    <NodeResizer :node-id="id" :min-width="140" :min-height="90" :is-visible="true" handle-class-name="fc-resize-handle" line-class-name="fc-resize-line" @resize-end="onResizeEnd" />
+    <NodeResizer :node-id="id" :min-width="140" :min-height="90" :is-visible="selected" :auto-scale="false" handle-class-name="fc-resize-handle" line-class-name="fc-resize-line" @resize="onResizing" @resize-end="onResizeEnd" />
     <div class="head">
       <span class="chip" :class="source">{{ SOURCE_LABEL[source] || source }}<i v-if="mediaType !== 'video' && mediaType !== 'image'">·{{ mediaType }}</i></span>
       <button class="del" title="删除节点" @click.stop="api.removeNode(id)">✕</button>
@@ -300,6 +326,7 @@ function openVideoViewer() {
         <span v-else class="ph">♪ 音频</span>
       </template>
       <span v-else class="ph">{{ broken ? '媒体加载失败' : '素材 #' + (resourceId ?? id) }}</span>
+      <button v-if="broken" type="button" class="retry" title="重新加载媒体" @click.stop="retryMedia">⟳ 重试</button>
       <span v-if="zoom > 1.001" class="zoom-badge">{{ Math.round(zoom * 100) }}% <button type="button" @mousedown.stop @click.stop="resetZoomPan">还原</button></span>
       <span v-if="previewOpen" class="lightbox" @click.stop="previewOpen = false">
         <img v-if="isImage && (mediaUrl || fullImageUrl || thumb)" :src="mediaUrl || fullImageUrl || thumb" alt="" />
@@ -317,6 +344,7 @@ function openVideoViewer() {
         @click.stop="isImage ? openImageEditor() : openVideoViewer()"
       >✎ 编辑</button>
       <button v-if="resourceId != null" class="edit relink" title="重选素材" @click.stop="api.openAssetPicker(id)">重选</button>
+      <button v-if="resourceId != null" class="edit" title="刷新产物：重新拉取该素材（产物显示过期时用）" @click.stop="retryMedia">⟳ 刷新</button>
     </div>
     <Handle type="target" :position="Position.Left" />
     <Handle type="source" :position="Position.Right" />
@@ -434,7 +462,9 @@ function openVideoViewer() {
 .media.audio {
   height: 72px;
 }
-/* NodeResizer 视觉（m04312-2）：选中态显示四角手柄与边框线，薄荷绿主题 */
+/* NodeResizer 视觉（m04312-2）：选中态显示四角手柄与边框线，薄荷绿主题。
+   m05309-3 错位修复：手柄/边线 absolute 定位以 .vue-flow__node wrapper 为基准，
+   组件根节点自身不得设 position:relative（否则基准分裂、手柄悬空）。 */
 .content-node :deep(.vue-flow__resize-control.handle) {
   width: 9px;
   height: 9px;
@@ -467,6 +497,23 @@ function openVideoViewer() {
 .ph {
   color: var(--ws-text-subtle);
   font-size: 11px;
+}
+.retry {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  z-index: 6;
+  transform: translate(-50%, -50%);
+  padding: 3px 10px;
+  color: var(--ws-primary);
+  font-size: 11px;
+  cursor: pointer;
+  background: var(--ws-surface-strong);
+  border: 1px solid var(--ws-border-strong);
+  border-radius: 999px;
+}
+.retry:hover {
+  border-color: color-mix(in srgb, var(--ws-primary) 55%, var(--ws-border-strong));
 }
 /* 双击预览灯箱（画布内轻量预览，Escape/点击关闭） */
 .lightbox {

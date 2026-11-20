@@ -173,6 +173,19 @@ function nodeToFlow(n: FreeCanvasBoard['nodes'][number]): FlowNode<CanvasNodeDat
 watch(routeBoardId, (id) => { if (id) void load() })
 onMounted(() => { void load() })
 
+/** 整画布重载（m05309-4）：产物/状态显示异常时的兜底——后端按任务真实状态重建节点 payload。 */
+const refreshing = ref(false)
+async function reloadBoard() {
+  if (refreshing.value) return
+  refreshing.value = true
+  try {
+    await flushSave()
+    await load()
+  } finally {
+    refreshing.value = false
+  }
+}
+
 /* ── 保存管线（防抖 800ms + 乐观锁 + delta/patch 串行单飞） ── */
 
 const lockVersion = ref(0)
@@ -620,6 +633,14 @@ async function runFromCanvas(nodeIdStrings: string[]) {
         run.status = 'DRAFT'
         run.error = reason
       }
+      // results 现在带 task_id/status（后端 run_nodes 回写 payload 后同步带出）：
+      // 立即回填，WS 事件才能按 task_id 匹配到该节点（m05309-1 状态不同步根因）。
+      const entry = results.find((r) => Number(r.node_id) === id)
+      if (entry && entry.task_id) {
+        run.task_id = Number(entry.task_id)
+        run.batch_id = Number(entry.batch_id) || run.batch_id
+        if (entry.status) run.status = String(entry.status)
+      }
       n.data.canvas.payload.run = run
       queueNodeForSave(n)
     }
@@ -735,7 +756,10 @@ function attachWs() {
     } else if (type === 'task.completed') {
       void load() // 产物已由后端落节点（source=run_output + 输出边），整画布重拉对齐
     } else if (type === 'task.failed') {
-      runByTask[String(data.task_id)] = { status: 'FAILED', error: data.payload?.error || data.payload?.message || '任务失败' }
+      const errTxt = data.payload?.error || data.payload?.message
+      // CANCELLED 无独立事件；dispatcher 把取消兜底/恢复丢失都按 "failed" 发，按错误文案区分
+      const status = String(errTxt || '').includes('取消') ? 'CANCELLED' : 'FAILED'
+      runByTask[String(data.task_id)] = { status, error: errTxt || (status === 'CANCELLED' ? null : '任务失败') }
       syncRunFromWs(String(data.task_id))
     }
   })
@@ -883,6 +907,9 @@ const nodeTypes = { content: ContentNode, generator: GeneratorNode, note: NoteNo
         </div>
       </div>
       <span class="meta">{{ saveLabel }}</span>
+      <button class="reload" type="button" title="重新加载整块画布（状态/产物不同步时的兜底，m05309-4）" @click="reloadBoard">
+        {{ refreshing ? '⟳ 加载中…' : '⟳ 重载画布' }}
+      </button>
     </header>
 
     <p v-if="loadError" class="err-strip">{{ loadError }}</p>
@@ -1063,6 +1090,20 @@ const nodeTypes = { content: ContentNode, generator: GeneratorNode, note: NoteNo
   margin-left: auto;
   color: var(--ws-text-subtle);
   font-size: 11px;
+}
+.reload {
+  flex-shrink: 0;
+  padding: 4px 10px;
+  color: var(--ws-text-muted);
+  font-size: 11px;
+  cursor: pointer;
+  background: var(--ws-surface-soft);
+  border: 1px solid var(--ws-border);
+  border-radius: 8px;
+}
+.reload:hover {
+  color: var(--ws-primary);
+  border-color: color-mix(in srgb, var(--ws-primary) 40%, var(--ws-border));
 }
 .err-strip {
   position: absolute;
