@@ -551,3 +551,152 @@ def _write_outputs(db: Session, task: Task, ref: dict[str, Any], resource_ids: l
             )
         )
     board.lock_version = (board.lock_version or 0) + 1
+
+
+# ---- 尾帧图（m05771-1）：视频 content 节点一键截取最后一帧为新图片资源 + 新 content 节点 ----
+
+def extract_tail_frame(db: Session, owner_id: int, board_id: int, node_id: int) -> dict[str, Any]:
+    """截取视频节点的尾帧（最后一帧）为图片资源并落一个新 content 节点。
+
+    资源与节点幂等：同一视频只生成一次尾帧（Resource.meta.extract=tail_frame + source_video）。
+    """
+    import io
+    import os
+    import subprocess
+    from datetime import datetime, timezone
+
+    from app.services.resource_service import _sha256, thumbnail_storage_key
+    from app.storage.local_fs import get_storage
+
+    board = _load_board(db, owner_id, board_id)
+    node = next((n for n in board.nodes if n.id == int(node_id)), None)
+    if not node:
+        raise BoardNotFoundError("节点不存在")
+    if node.kind != "content":
+        raise ValidationError("只有内容节点可以截取尾帧")
+    payload = node.payload or {}
+    if str(payload.get("media_type") or "") != "video":
+        raise ValidationError("只有视频节点可以截取尾帧")
+    resource_id = int(payload.get("resource_id") or 0)
+    video = db.get(Resource, resource_id)
+    if not video or video.deleted_at is not None:
+        raise ValidationError("视频资源不存在")
+
+    # 幂等：该视频已有尾帧资源 → 直接复用（节点已存在则返回它）
+    # meta.source_video 写入为 int，sqlite/MySQL 的 JSON 文本比较需 CAST 成 TEXT
+    from sqlalchemy import cast as sa_cast, String as sa_String
+
+    existing_res = (
+        db.query(Resource)
+        .filter(
+            Resource.meta["extract"].as_string() == "tail_frame",
+            sa_cast(Resource.meta["source_video"].as_string(), sa_String) == str(video.id),
+        )
+        .first()
+    )
+    if existing_res:
+        existing_node = (
+            db.query(FreeCanvasNode)
+            .filter(
+                FreeCanvasNode.board_id == board.id,
+                FreeCanvasNode.kind == "content",
+            )
+            .all()
+        )
+        for n in existing_node:
+            if n.payload and int((n.payload or {}).get("resource_id") or 0) == int(existing_res.id):
+                return {"node": node_out(db, n), "resource_id": int(existing_res.id), "created": False}
+
+    storage = get_storage()
+    if not storage.exists(video.storage_key):
+        raise ValidationError("视频文件不存在")
+    src_path = storage.abs_path(video.storage_key)
+
+    # 末帧抽取（实测：-ss 越界出 0 字节；-sseof 逆序 seek 安全，-0.35s 覆盖末 GOP 至最后 1 帧）
+    proc = subprocess.run(
+        ["ffmpeg", "-v", "error", "-sseof", "-0.35", "-i", src_path, "-frames:v", "1",
+         "-q:v", "2", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"],
+        capture_output=True, timeout=60,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        raise ValidationError("尾帧抽取失败（ffmpeg 无输出）")
+    data = proc.stdout
+
+    sha = _sha256(data)
+    stem = os.path.splitext(os.path.basename(video.filename or f"video_{video.id}"))[0][:180]
+    filename = f"{stem}_tail.jpg"
+    key = f"resources/{datetime.now(timezone.utc):%Y-%m}/{sha[:16]}/{filename}"
+    thumb_key = thumbnail_storage_key(key)
+    saved_keys: list[str] = []
+    try:
+        storage.save_bytes(data, key)
+        saved_keys.append(key)
+        from app.services.resource_service import build_image_thumbnail
+
+        thumb_data, thumb_w, thumb_h = build_image_thumbnail(data)
+        storage.save_bytes(thumb_data, thumb_key)
+        saved_keys.append(thumb_key)
+        # 实际像素尺寸：用 PIL 读（JPEG 头解析，失败则用缩略图尺寸兜底）
+        width = height = None
+        try:
+            from PIL import Image
+
+            with Image.open(io.BytesIO(data)) as im:
+                width, height = im.size
+        except Exception:  # noqa: BLE001
+            width, height = thumb_w, thumb_h
+        tail = Resource(
+            owner_id=video.owner_id,
+            folder_id=video.folder_id,
+            media_type="image",
+            direction="output",
+            filename=filename,
+            mime="image/jpeg",
+            size=len(data),
+            sha256=sha,
+            storage_key=key,
+            thumb_key=thumb_key,
+            width=width,
+            height=height,
+            visibility=video.visibility,
+            meta={"source_video": video.id, "extract": "tail_frame"},
+        )
+        db.add(tail)
+        db.flush()
+
+        tail_node = FreeCanvasNode(
+            board_id=board.id,
+            kind="content",
+            pos_x=float(node.pos_x) + 28.0,
+            pos_y=float(node.pos_y) + 196.0,
+            width=220.0,
+            height=180.0,
+            payload={
+                "source": "run_output",
+                "resource_id": int(tail.id),
+                "media_type": "image",
+                "label_ids": [],
+                "title": f"尾帧 · {stem}",
+                "tail_of": int(video.id),
+            },
+        )
+        db.add(tail_node)
+        db.flush()
+        board.lock_version = (board.lock_version or 0) + 1
+        db.commit()
+        db.refresh(tail_node)
+        return {"node": node_out(db, tail_node), "resource_id": int(tail.id), "created": True}
+    except Exception:
+        db.rollback()
+        for saved_key in saved_keys:
+            try:
+                storage.delete(saved_key)
+            except Exception:  # noqa: BLE001
+                pass
+        raise
+
+
+def node_out(db: Session, node: FreeCanvasNode) -> dict[str, Any]:
+    from app.short_drama.free_canvas_service import node_out as svc_node_out
+
+    return svc_node_out(node)

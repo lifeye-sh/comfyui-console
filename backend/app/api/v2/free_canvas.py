@@ -162,6 +162,18 @@ def run_board(board_id: int, body: RunIn, user: CurrentUser, db: DBSession) -> d
 
 # ---- nodes / edges 批量 ----
 
+@router.post("/boards/{board_id}/nodes/{node_id}/tail-frame")
+def extract_tail_frame(board_id: int, node_id: int, user: CurrentUser, db: DBSession) -> dict[str, Any]:
+    """视频 content 节点 → 截取尾帧为新图片资源 + 新 content 节点（m05771-1）。"""
+    _require_canvas()
+    from app.short_drama import free_canvas_run
+
+    try:
+        return free_canvas_run.extract_tail_frame(db, user.id, board_id, node_id)
+    except (svc.BoardNotFoundError, svc.ValidationError, ProjectNotFoundError) as exc:
+        raise _translate(exc) from exc
+
+
 @router.post("/boards/{board_id}/delta")
 def apply_delta(board_id: int, body: DeltaIn, user: CurrentUser, db: DBSession) -> dict[str, Any]:
     _require_canvas()

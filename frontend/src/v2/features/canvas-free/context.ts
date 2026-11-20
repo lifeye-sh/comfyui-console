@@ -21,6 +21,8 @@ export interface CanvasApi {
   openAssetPicker(nodeId: string): void
   runNode(nodeId: string): void
   removeNode(nodeId: string): void
+  /** 视频尾帧图（m05771-1）：截取该视频 content 节点的最后一帧为新图片节点。 */
+  extractTailFrame(nodeId: string): void
   /** 只读快照：项目标签列表（LabelPopover 渲染用） */
   labels: { id: number; name: string; color: string }[]
 }

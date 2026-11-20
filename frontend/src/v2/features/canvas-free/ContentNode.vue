@@ -263,6 +263,22 @@ function onEditedSaved(saved: ResourceItem) {
   api.updatePayload(props.id, { resource_id: saved.id, media_type: saved.media_type || 'image' }, { silent: false })
 }
 
+/** 尾帧图（m05771-1）：点击 → api.extractTailFrame（主视图实现 POST + 乐观插入）。
+ *  主视图同时置 runRunning 侧 flag 不可行（跨组件），这里本地 loading 由注入回调的返回 Promise 控制。 */
+const tailRunning = ref(false)
+
+function onTailFrame() {
+  if (tailRunning.value) return
+  tailRunning.value = true
+  try {
+    const r = api.extractTailFrame(props.id) as unknown as Promise<unknown> | void
+    if (r && typeof (r as Promise<unknown>).finally === 'function') (r as Promise<unknown>).finally(() => { tailRunning.value = false })
+    else tailRunning.value = false
+  } catch {
+    tailRunning.value = false
+  }
+}
+
 function openVideoViewer() {
   if (resourceId.value == null) return
   void loadMediaUrl()
@@ -344,6 +360,9 @@ function openVideoViewer() {
         @click.stop="isImage ? openImageEditor() : openVideoViewer()"
       >✎ 编辑</button>
       <button v-if="resourceId != null" class="edit relink" title="重选素材" @click.stop="api.openAssetPicker(id)">重选</button>
+      <button v-if="isVideo && resourceId != null" class="edit tail" :disabled="tailRunning" title="截取视频最后一帧为新图片节点" @click.stop="onTailFrame">
+        {{ tailRunning ? '⏳ 尾帧' : '⇥ 尾帧' }}
+      </button>
       <button v-if="resourceId != null" class="edit" title="刷新产物：重新拉取该素材（产物显示过期时用）" @click.stop="retryMedia">⟳ 刷新</button>
     </div>
     <Handle type="target" :position="Position.Left" />
@@ -560,6 +579,13 @@ function openVideoViewer() {
 }
 .edit.relink {
   color: var(--ws-primary);
+}
+.edit.tail {
+  color: var(--ws-primary);
+}
+.edit.tail:disabled {
+  cursor: default;
+  opacity: 0.55;
 }
 .content-node:hover .edit {
   opacity: 1;

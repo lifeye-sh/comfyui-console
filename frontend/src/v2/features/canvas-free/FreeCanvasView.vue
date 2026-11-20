@@ -11,7 +11,7 @@ import '@vue-flow/node-resizer/dist/style.css'
 import { Background } from '@vue-flow/background'
 import { MiniMap } from '@vue-flow/minimap'
 import { Controls } from '@vue-flow/controls'
-import { freeCanvasApi, resourceApi, workflowApi, type FreeCanvasBoard, type FreeCanvasBoardSummary } from '@/api/modules'
+import { freeCanvasApi, resourceApi, taskApi, workflowApi, type FreeCanvasBoard, type FreeCanvasBoardSummary } from '@/api/modules'
 import type { ResourceItem } from '@/v2/features/assets/model'
 import { onWsEvent } from '@/ws/client'
 import { CANVAS_API_KEY, type CanvasApi, type CanvasNodeData, type CanvasKind } from './context'
@@ -100,6 +100,9 @@ const canvasApi: CanvasApi = {
   async runNode(nodeId) {
     await runFromCanvas([nodeId])
   },
+  extractTailFrame(nodeId) {
+    return extractTailFrameFromCanvas(nodeId)
+  },
   removeNode(nodeId) {
     // 乐观移除：真实 id 立即从画布消失；临时 id 未回填前也只标记 delta（回填后自动生效）
     const list: any[] = (flowNodes.value as any[]).filter((n) => n.id !== nodeId)
@@ -139,7 +142,19 @@ async function load() {
     viewport.x = got.viewport?.x ?? 0
     viewport.y = got.viewport?.y ?? 0
     viewport.zoom = got.viewport?.zoom ?? 1
-    flowNodes.value = (got.nodes || []).map(nodeToFlow)
+    const remoteNodes = got.nodes || []
+    const realKeys = new Set(remoteNodes.map((n: any) => `${(n.payload || {}).run_task_id || ''}:${(n.payload || {}).resource_id || ''}`))
+    // 本地占位产物节点（m05771-2 增量合并产物用的临时 id）：与远端真实节点同键则丢弃，避免重复
+    const keptPlaceholders = (flowNodes.value as any[]).filter((n) => {
+      const pid = String(n.id)
+      // 占位产物节点：id 形如 n-<taskId>-<rid> 且 payload 带 run_task_id
+      if (!/^n-\d+-\d+$/.test(pid)) return true
+      const p = n.data?.canvas?.payload || {}
+      if (!p.run_task_id) return true
+      const key = `${p.run_task_id || ''}:${p.resource_id || ''}`
+      return !realKeys.has(key)
+    })
+    flowNodes.value = [...keptPlaceholders, ...remoteNodes.map(nodeToFlow)] as any
     flowEdges.value = (got.edges || []).map((e: FreeCanvasBoard['edges'][number]) => ({
       id: String(e.id),
       source: String(e.from_node_id),
@@ -156,12 +171,12 @@ async function load() {
   }
 }
 
-function nodeToFlow(n: FreeCanvasBoard['nodes'][number]): FlowNode<CanvasNodeData> {
+function nodeToFlow(n: FreeCanvasBoard['nodes'][number], overrideId?: string): FlowNode<CanvasNodeData> {
   // kind 以后端字段为准（节点表列），payload 只是自由 JSON 不携带 kind；
   // 旧 payload.canvas 包装仅作兼容兜底，kind 一律不信 payload。
   const canvas = { kind: (n.kind as CanvasKind) || 'content' as CanvasKind, payload: n.payload || {}, label_ids: n.label_ids || [] }
   return {
-    id: String(n.id),
+    id: overrideId || String(n.id),
     type: canvas.kind,
     position: { x: n.pos_x, y: n.pos_y },
     ...(n.width ? { width: n.width } : {}),
@@ -242,6 +257,7 @@ function applyDelta(patch: Partial<typeof pendingDelta>) {
 
 /** 把节点并入（替换）pendingDelta.upsert_nodes：delta 同节点后提交者为准。 */
 function queueNodeForSave(n: FlowNode) {
+  if (String(n.id).startsWith('n-')) return // 占位产物节点（m05771-2 增量合并）：无真实 id，不入保存管线
   const list = pendingDelta.upsert_nodes
   const idx: number = list.findIndex((item: any) => item.id !== null && Number(item.id) === Number(n.id))
   const upsert = nodeToUpsert(n)
@@ -565,6 +581,49 @@ const pendingSpawnAt = ref<{ x: number; y: number } | null>(null)
 
 const runRunning = ref(false)
 
+/** 尾帧图（m05771-1）：后端截帧 → 新图片资源 + 新 content 节点，乐观插入（id 由后端回填）。 */
+const tailRunning = ref<string | null>(null)
+
+async function extractTailFrameFromCanvas(nodeId: string) {
+  if (guardMobile() || !board.value || tailRunning.value) return
+  const n = (flowNodes.value as any[]).find((x) => x.id === nodeId)
+  if (!n?.data || n.data.canvas.kind !== 'content') return
+  const payload = n.data.canvas.payload || {}
+  if (String(payload.media_type || '') !== 'video' || !payload.resource_id) {
+    loadError.value = '只有视频内容节点可以截取尾帧'
+    return
+  }
+  tailRunning.value = nodeId
+  try {
+    const res = await freeCanvasApi.extractTailFrame(board.value.id, nodeId)
+    if (typeof res?.created !== 'boolean' || res.created) {
+      // 新建：插入真实 id 的节点（同后端 node_out 全字段）
+      const rn = res.node
+      flowNodes.value = [...(flowNodes.value as any[]), nodeToFlow(rn) as any] as any
+      lockVersion.value = await ensureLockAlignment()
+    } else {
+      // 幂等复用：后端返回已存在的尾帧节点（可能此前已生成过）——若画布里没有则也插入
+      const exists = (flowNodes.value as any[]).some((x) => Number(x.id) === Number(res.node.id))
+      if (!exists) flowNodes.value = [...(flowNodes.value as any[]), nodeToFlow(res.node) as any] as any
+    }
+  } catch (e: any) {
+    loadError.value = e?.response?.data?.message || e?.message || '尾帧截取失败'
+  } finally {
+    tailRunning.value = null
+  }
+}
+
+/** 尾帧接口自身会 +1 lock_version：与本地对齐（直接取后端 board 概要以免整画布重拉）。 */
+async function ensureLockAlignment(): Promise<number> {
+  try {
+    const boards = await freeCanvasApi.listBoards(projectId.value)
+    const hit = boards.find((b: any) => Number(b.id) === Number(board.value?.id))
+    return Number(hit?.lock_version) || lockVersion.value
+  } catch {
+    return lockVersion.value
+  }
+}
+
 const selectedGenerators = computed<FlowNode<CanvasNodeData>[]>(() => {
   const nodes = flowNodes.value as any[]
   return [...selectedIds.value]
@@ -754,7 +813,10 @@ function attachWs() {
       if (status) progressByTask[String(data.task_id)] = { status }
       syncRunFromWs(String(data.task_id))
     } else if (type === 'task.completed') {
-      void load() // 产物已由后端落节点（source=run_output + 输出边），整画布重拉对齐
+      // 产物已由后端落节点（_write_outputs，幂等 by run_task_id）。
+      // 增量刷新（m05771-2）：不再整画布 load()（多产物连发时反复 unmount+fitView 视口跳动）——
+      // 改为对该任务只补产物节点 + 生成节点 run.status 本地对齐；节点已存在则跳过。
+      void mergeCompletedOutputs(String(data.task_id))
     } else if (type === 'task.failed') {
       const errTxt = data.payload?.error || data.payload?.message
       // CANCELLED 无独立事件；dispatcher 把取消兜底/恢复丢失都按 "failed" 发，按错误文案区分
@@ -763,6 +825,68 @@ function attachWs() {
       syncRunFromWs(String(data.task_id))
     }
   })
+}
+
+/** task.completed 增量合并（m05771-2）：按 task_id 拉 outputs，把缺失的产物节点补进画布。
+ *  幂等：与后端 _write_outputs 同键（payload.run_task_id）；已存在的产物/生成状态不重复插入。 */
+const mergingTasks = new Set<string>()
+
+async function mergeCompletedOutputs(taskId: string) {
+  if (mergingTasks.has(taskId)) return
+  mergingTasks.add(taskId)
+  try {
+    const outputs: Array<Record<string, any>> = await taskApi.outputs(Number(taskId))
+    let changed = false
+    for (const out of outputs) {
+      const rid = Number(out.id)
+      if (!Number.isFinite(rid)) continue
+      const exists = (flowNodes.value as any[]).some(
+        (n) => n.data?.canvas.kind === 'content' && Number((n.data.canvas.payload || {}).resource_id) === rid,
+      )
+      if (exists) continue
+      // 找到画布里 run.task_id 匹配的生成节点（产物挂在它右侧；找不到就放画布可视区右上）
+      const gen = (flowNodes.value as any[]).find((n) => Number((n.data?.canvas.payload?.run as any)?.task_id) === Number(taskId))
+      const sx = Number(gen?.position?.x) || 0
+      const sy = Number(gen?.position?.y) || 0
+      const sameCol = (flowNodes.value as any[]).filter(
+        (n) => Math.abs(Number(n.position?.x) - (sx + 280)) < 1 && n.data?.canvas.kind === 'content',
+      )
+      const pos = { x: sx + 280, y: sy + sameCol.length * 180 }
+      const rn: Record<string, any> = {
+        id: 0,
+        kind: 'content',
+        pos_x: pos.x,
+        pos_y: pos.y,
+        width: 220,
+        height: 180,
+        payload: {
+          source: 'run_output',
+          resource_id: rid,
+          media_type: String(out.media_type || 'image'),
+          label_ids: [],
+          title: '生成产物',
+          run_task_id: Number(taskId),
+        },
+        label_ids: [],
+      }
+      const placeholderId = `n-${taskId}-${rid}`
+      flowNodes.value = [...(flowNodes.value as any[]), nodeToFlow(rn as any, placeholderId) as any] as any
+      // 后端已持久化；本地补一条连线（gen→产物）。占位节点不进 delta（无真实 id），
+      // 下次整画布 load() 会以真实 id 重建并按 (run_task_id,resource_id) 去重占位节点。
+      if (gen) {
+        flowEdges.value = [...(flowEdges.value as any[]), { id: `tmp-${taskId}-${rid}`, source: String(gen.id), target: placeholderId, sourceHandle: 'out', targetHandle: 'in' } as any] as any
+      }
+      changed = true
+    }
+    // 生成节点 run.status → SUCCESS（runByTask 的 completed 无显式处理，这里对齐）
+    runByTask[taskId] = { status: 'SUCCESS' }
+    syncRunFromWs(taskId)
+    if (changed) flowNodes.value = [...(flowNodes.value as any[])] as any
+  } catch {
+    // outputs 拉取失败：静默——下一次 load() / 重载画布兜底对齐
+  } finally {
+    mergingTasks.delete(taskId)
+  }
 }
 
 const progressByTask: Record<string, { progress?: number; status: string }> = {}
