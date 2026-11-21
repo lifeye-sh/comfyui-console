@@ -19,7 +19,7 @@ export function useResourceThumbs(){
         const item=items[cursor++]
         if(thumbs.value[item.id]||item.media_type==='audio')continue
         try{
-          const blob=await fetchBlob(resourceApi.thumbUrl(item.id))
+          const blob=await fetchBlob(resourceApi.gridThumbUrl(item.id))
           if(gen!==generation){URL.revokeObjectURL(blob);return} // 被取消，释放 blob
           thumbs.value[item.id]=blob
         }catch{}

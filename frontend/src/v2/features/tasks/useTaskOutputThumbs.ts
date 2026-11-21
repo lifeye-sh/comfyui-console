@@ -21,7 +21,8 @@ export function useTaskOutputThumbs() {
       if (item.media_type === 'audio' || item.media_type === 'text') return item
       try {
         const options: RequestInit = { headers: { Authorization: `Bearer ${getAccessToken() || ''}` }, cache: 'default' }
-        const response = await fetch(resourceApi.thumbUrl(item.id), options)
+        // 列表网格用 384px 小图（体积 ~1/5），点开预览才加载原图
+        const response = await fetch(resourceApi.gridThumbUrl(item.id), options)
         // Never fall back to the original asset in a list. Decoding several
         // 4K/8K images on the main thread can freeze the entire page.
         if (!response.ok) return item

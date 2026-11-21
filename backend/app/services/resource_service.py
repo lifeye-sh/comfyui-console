@@ -24,6 +24,8 @@ MAX_SIZE = 2 * 1024 * 1024 * 1024  # 2GB
 UPLOAD_CHUNK_SIZE = 1024 * 1024
 THUMBNAIL_SIZE = (1024, 1024)
 THUMBNAIL_VERSION = "v2-hd"
+GRID_VERSION = "v1-grid"
+GRID_THUMBNAIL_SIZE = (384, 384)
 VIDEO_EXTENSIONS = {".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v", ".gif"}
 AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac"}
 CROP_RATIOS = {
@@ -48,6 +50,46 @@ def thumbnail_storage_key(storage_key: str) -> str:
     """Return a deterministic thumbnail key for a stored image."""
     stem, _ = os.path.splitext(storage_key)
     return f"{stem}.thumb-{THUMBNAIL_VERSION}.jpg"
+
+
+def grid_thumb_storage_key(storage_key: str) -> str:
+    """列表网格用小缩略图 key（384px，比 HD thumb 小 ~5 倍）。"""
+    stem, _ = os.path.splitext(storage_key)
+    return f"{stem}.grid-{GRID_VERSION}.jpg"
+
+
+def ensure_grid_thumbnail(db: Session, resource: Resource) -> bool:
+    """确保列表网格小图存在；从已有 HD thumb 或原文件派生，不触碰原资源记录。"""
+    from PIL import Image
+
+    if resource.media_type not in ("image", "video") or not resource.thumb_key:
+        return False
+    storage = get_storage()
+    grid_key = grid_thumb_storage_key(resource.storage_key)
+    if storage.exists(grid_key):
+        return True
+    try:
+        if storage.exists(resource.thumb_key):
+            with Image.open(io.BytesIO(storage.read(resource.thumb_key))) as img:
+                thumb = img.copy()
+        elif storage.exists(resource.storage_key):
+            if resource.media_type == "video":
+                thumb_data = build_video_thumbnail(storage.abs_path(resource.storage_key))
+                thumb = Image.open(io.BytesIO(thumb_data))
+            else:
+                thumb = Image.open(io.BytesIO(storage.read(resource.storage_key)))
+        else:
+            return False
+        thumb.thumbnail(GRID_THUMBNAIL_SIZE)
+        if thumb.mode not in ("RGB", "L"):
+            thumb = thumb.convert("RGB")
+        output = io.BytesIO()
+        thumb.save(output, format="JPEG", quality=82, optimize=True, progressive=True)
+        storage.save_bytes(output.getvalue(), grid_key)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("列表网格缩略图生成失败 resource=%s: %s", resource.id, exc)
+        return False
 
 
 def infer_media_type(filename: str, mime: str, fallback: str = "image") -> str:

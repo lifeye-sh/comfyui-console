@@ -172,6 +172,29 @@ def get_thumb(rid: int, user: CurrentUser, db: DBSession):
     )
 
 
+@router.get("/{rid}/grid")
+def get_grid_thumb(rid: int, user: CurrentUser, db: DBSession):
+    """列表网格专用小缩略图（384px）：比 /thumb（≤1024px）小 ~5 倍，列表页批量加载用。"""
+    r = resource_service.get(db, rid)
+    if not r or r.owner_id != user.id and user.role != "admin":
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "资源不存在")
+    if not resource_service.ensure_thumbnail(db, r):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "缩略图不存在")
+    storage = get_storage()
+    if not resource_service.ensure_grid_thumbnail(db, r):
+        # 派生失败时降级回 HD thumb
+        return FileResponse(
+            storage.abs_path(r.thumb_key),
+            media_type="image/jpeg",
+            headers={"Cache-Control": "private, max-age=86400"},
+        )
+    return FileResponse(
+        storage.abs_path(resource_service.grid_thumb_storage_key(r.storage_key)),
+        media_type="image/jpeg",
+        headers={"Cache-Control": "private, max-age=86400"},
+    )
+
+
 @router.patch("/{rid}", response_model=ResourceOut)
 def patch(rid: int, body: ResourcePatchIn, user: CurrentUser, db: DBSession) -> ResourceOut:
     r = resource_service.get(db, rid)

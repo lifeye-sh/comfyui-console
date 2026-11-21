@@ -772,6 +772,13 @@ export const freeCanvasApi = {
     http.post(`free-canvas/boards/${boardId}/delta`, body, { baseURL: '/api/v2' }).then((r) => r.data),
   run: (boardId: number, nodeIds: number[]) =>
     http.post(`free-canvas/boards/${boardId}/run`, { node_ids: nodeIds }, { baseURL: '/api/v2' }).then((r) => r.data),
+  /** 视频尾帧图（m05771-1）：POST 截帧 → 新图片资源 + 新 content 节点。 */
+  extractTailFrame: (boardId: number, nodeId: number | string) =>
+    http.post(`free-canvas/boards/${boardId}/nodes/${nodeId}/tail-frame`, {}, { baseURL: '/api/v2' }).then((r) => r.data) as Promise<{
+      node: FreeCanvasNode
+      resource_id: number
+      created: boolean
+    }>,
   listLabels: (projectId: number) =>
     http.get(`free-canvas/projects/${projectId}/labels`, { baseURL: '/api/v2' }).then((r) => r.data),
   createLabel: (projectId: number, body: { name: string; color?: string }) =>
@@ -801,6 +808,8 @@ export const resourceApi = {
       .then((r) => r.data)
   },
   thumbUrl: (id: number) => `/api/v1/resources/${id}/thumb?v=2-hd`,
+  /** 列表网格小图（384px，体积 ~1/5）：任务列表/素材库批量加载用 */
+  gridThumbUrl: (id: number) => `/api/v1/resources/${id}/grid`,
   fileUrl: (id: number) => `/api/v1/resources/${id}/file`,
   /** 认证媒体 URL（fetch 生成 blob 用）；thumb 同理需要 token 的场景 */
   fileFetchUrl: (id: number) => `/api/v1/resources/${id}/file`,
