@@ -71,6 +71,26 @@ const nodeWidth = computed(() => {
   return w >= MIN_W ? `${Math.round(w)}px` : null
 })
 
+/* 手柄错位根治（m06814-2）：.vue-flow__node wrapper 的 inline 尺寸只有通过
+ * style 属性 / dimensions change 才会更新（applyChanges 只处理 select/position/
+ * dimensions/remove 四类 change，对组件内部 autoMedia 的宽度变化永远无感）。
+ * 组件根在这里自算宽度后，把结果直接写回 wrapper（node.style + dimensions），
+ * 让 resizer 手柄的 absolute 基准与内容框始终一致；manualSize 优先、autoMedia 兜底。 */
+const autoNodeSize = computed(() => {
+  if (isAudio.value) return null
+  const w = manualSize.value?.w || autoMedia.value?.w || 0
+  if (w < MIN_W) return null
+  const h = manualSize.value?.h || (autoMedia.value ? autoMedia.value.h + 90 : 0) // +90 = head/foot 行
+  return { w: Math.round(w), h: Math.round(h) }
+})
+watch(autoNodeSize, (size) => {
+  const n: any = findNode(props.id)
+  if (!n || !size) return
+  if ((n.dimensions?.width || 0) === size.w && (n.dimensions?.height || 0) === size.h) return
+  n.dimensions = { ...(n.dimensions || {}), width: size.w, height: size.h }
+  n.style = { ...(n.style || {}), width: `${size.w}px`, height: `${size.h}px` }
+}, { flush: 'post' })
+
 function onMediaLoad(ev: Event) {
   const el = ev.target as (HTMLImageElement | HTMLVideoElement) | null
   if (!el) return
@@ -365,8 +385,8 @@ function openVideoViewer() {
       </button>
       <button v-if="resourceId != null" class="edit" title="刷新产物：重新拉取该素材（产物显示过期时用）" @click.stop="retryMedia">⟳ 刷新</button>
     </div>
-    <Handle type="target" :position="Position.Left" />
-    <Handle type="source" :position="Position.Right" />
+    <Handle id="in" type="target" :position="Position.Left" />
+    <Handle id="out" type="source" :position="Position.Right" />
   </div>
   <ImageEditor :open="showImageEditor" :resource="editorResource" @close="showImageEditor = false" @saved="onEditedSaved" />
   <MediaViewer :open="showMediaViewer" :output="viewerOutput" :outputs="[]" @close="showMediaViewer = false" />

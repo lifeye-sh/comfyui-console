@@ -175,12 +175,19 @@ function nodeToFlow(n: FreeCanvasBoard['nodes'][number], overrideId?: string): F
   // kind 以后端字段为准（节点表列），payload 只是自由 JSON 不携带 kind；
   // 旧 payload.canvas 包装仅作兼容兜底，kind 一律不信 payload。
   const canvas = { kind: (n.kind as CanvasKind) || 'content' as CanvasKind, payload: n.payload || {}, label_ids: n.label_ids || [] }
+  // 手动尺寸才同步 wrapper style（m06814-2）：后端列上的 220/180 默认值不代表
+  // 节点真实可见尺寸（autoMedia 自适应），无手动尺寸时让 wrapper 按 DOM 实测，
+  // 否则 resizer 手柄会锚在过期的列尺寸上悬空。
+  const manualW = (canvas.payload as any)?.width
+  const manualH = (canvas.payload as any)?.height
+  const style: Record<string, string> = {}
+  if (manualW) style.width = `${manualW}px`
+  if (manualH) style.height = `${manualH}px`
   return {
     id: overrideId || String(n.id),
     type: canvas.kind,
     position: { x: n.pos_x, y: n.pos_y },
-    ...(n.width ? { width: n.width } : {}),
-    ...(n.height ? { height: n.height } : {}),
+    ...(Object.keys(style).length ? { style } : {}),
     data: { canvas: { kind: canvas.kind, payload: canvas.payload || {}, label_ids: canvas.label_ids || [] } },
   }
 }

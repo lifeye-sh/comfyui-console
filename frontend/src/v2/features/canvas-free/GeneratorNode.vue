@@ -2,7 +2,7 @@
 // 生成节点：绑定系统工作流库的本地工作流版本 + 提示词 + 参数面板 → Run 提交平台队列。
 // 参数面板（RFC §13 / m02562 反馈）：选定工作流后拉取 param_schema，
 // 渲染可编辑参数（size/int/float/bool/select/text）；媒体参数由画布连线自动填充（只读显示）。
-import { computed, inject, ref, watch } from 'vue'
+import { computed, inject, onUpdated, ref, watch } from 'vue'
 import { Handle, Position, useVueFlow } from '@vue-flow/core'
 import { NodeResizer } from '@vue-flow/node-resizer'
 import { taskApi, workflowApi } from '@/api/modules'
@@ -169,10 +169,32 @@ function onResizeEnd(ev: { params?: { width?: number; height?: number } }) {
     api.updatePayload(props.id, { width: w || undefined, height: h || undefined }, { silent: false })
   }
 }
+
+/* 手柄错位根治（m06814-2）：生成节点内容高度随 prompt 行数/参数行数变化，
+ * 把实测 DOM 尺寸同步回 vue-flow wrapper（style+dimensions），手柄基准不再漂移。 */
+const manualSize = computed(() => {
+  const w = Number(payload.value.width) || 0
+  const h = Number(payload.value.height) || 0
+  return w > 0 || h > 0 ? true : false
+})
+const el = ref<HTMLElement | null>(null)
+function syncWrapperSize() {
+  if (!el.value) return
+  const rect = el.value.getBoundingClientRect()
+  const w = Math.round(rect.width)
+  const h = Math.round(rect.height)
+  if (w < 40 || h < 40) return
+  const n: any = findNode(props.id)
+  if (!n || ((n.dimensions?.width || 0) === w && (n.dimensions?.height || 0) === h)) return
+  n.dimensions = { ...(n.dimensions || {}), width: w, height: h }
+  n.style = { ...(n.style || {}), width: `${w}px`, height: `${h}px` }
+}
+watch([params, prompt, paramSpecs, manualSize], () => { requestAnimationFrame(syncWrapperSize) }, { flush: 'post' })
+onUpdated(() => { requestAnimationFrame(syncWrapperSize) })
 </script>
 
 <template>
-  <div class="gen-node" :data-status="run?.status || ''">
+  <div ref="el" class="gen-node" :data-status="run?.status || ''">
     <NodeResizer :node-id="id" :min-width="180" :min-height="120" :is-visible="selected" :auto-scale="false" handle-class-name="fc-resize-handle" line-class-name="fc-resize-line" @resize="onResizing" @resize-end="onResizeEnd" />
     <div class="head">
       <span class="chip">生成</span>
@@ -240,8 +262,8 @@ function onResizeEnd(ev: { params?: { width?: number; height?: number } }) {
       </button>
       <span v-if="run?.error" class="err" :title="run.error">{{ String(run.error).slice(0, 60) }}</span>
     </div>
-    <Handle type="target" :position="Position.Left" />
-    <Handle type="source" :position="Position.Right" />
+    <Handle id="in" type="target" :position="Position.Left" />
+    <Handle id="out" type="source" :position="Position.Right" />
   </div>
 </template>
 

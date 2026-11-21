@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 便签节点：纯文字，自由备注。
-import { computed, inject, ref } from 'vue'
+import { computed, inject, onUpdated, ref, watch } from 'vue'
 import { Handle, Position, useVueFlow } from '@vue-flow/core'
 import { NodeResizer } from '@vue-flow/node-resizer'
 import { CANVAS_API_KEY, type CanvasNodeData } from './context'
@@ -29,10 +29,26 @@ function onResizeEnd(ev: { params?: { width?: number; height?: number } }) {
     api.updatePayload(props.id, { width: w || undefined, height: h || undefined }, { silent: false })
   }
 }
+
+/* 手柄错位根治（m06814-2）：便签高度随 rows 变化，实测尺寸同步 wrapper。 */
+const el = ref<HTMLElement | null>(null)
+function syncWrapperSize() {
+  if (!el.value) return
+  const rect = el.value.getBoundingClientRect()
+  const w = Math.round(rect.width)
+  const h = Math.round(rect.height)
+  if (w < 40 || h < 40) return
+  const n: any = findNode(props.id)
+  if (!n || ((n.dimensions?.width || 0) === w && (n.dimensions?.height || 0) === h)) return
+  n.dimensions = { ...(n.dimensions || {}), width: w, height: h }
+  n.style = { ...(n.style || {}), width: `${w}px`, height: `${h}px` }
+}
+watch([text], () => { requestAnimationFrame(syncWrapperSize) }, { flush: 'post' })
+onUpdated(() => { requestAnimationFrame(syncWrapperSize) })
 </script>
 
 <template>
-  <div class="note-node">
+  <div ref="el" class="note-node">
     <NodeResizer :node-id="id" :min-width="140" :min-height="80" :is-visible="true" handle-class-name="fc-resize-handle" line-class-name="fc-resize-line" @resize-end="onResizeEnd" />
     <div class="cap">
       <span>便签</span>
@@ -48,7 +64,7 @@ function onResizeEnd(ev: { params?: { width?: number; height?: number } }) {
       @mousedown.stop
       @keydown.stop
     />
-    <Handle type="source" :position="Position.Right" />
+    <Handle id="out" type="source" :position="Position.Right" />
   </div>
 </template>
 

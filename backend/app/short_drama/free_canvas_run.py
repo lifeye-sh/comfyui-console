@@ -521,6 +521,16 @@ def _write_outputs(db: Session, task: Task, ref: dict[str, Any], resource_ids: l
     # 幂等：同一任务只落一次产物节点
     if task.id in known_sources:
         return
+    # 幂等加固（m06814-1）：同画布内同一 resource 只保留一个产物节点——
+    # 事件通道与"再检查"通道并发/反复触发时，按产物资源去重，保留最早节点。
+    existing_rids = {
+        int(rid)
+        for n in existing
+        if (rid := (n.payload or {}).get("resource_id")) is not None
+    }
+    resource_ids = [rid for rid in resource_ids if int(rid) not in existing_rids]
+    if not resource_ids:
+        return
     created: list[FreeCanvasNode] = []
     for rid in resource_ids:
         out = FreeCanvasNode(
