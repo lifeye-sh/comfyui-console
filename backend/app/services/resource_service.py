@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import UploadFile
-from sqlalchemy import func
+from sqlalchemy import func, text
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
@@ -512,3 +512,135 @@ def permanently_delete_resource(db: Session, resource: Resource) -> tuple[str, s
         except Exception as exc:  # noqa: BLE001
             logger.warning("永久删除素材文件失败 resource=%s key=%s: %s", resource_id, key, exc)
     return "deleted", None
+
+
+def _resource_file_exists(resource: Resource) -> bool:
+    """True when the primary storage file for a resource still exists on disk."""
+    key = resource.storage_key
+    if not key:
+        return False
+    try:
+        return get_storage().exists(key)
+    except Exception:  # noqa: BLE001
+        logger.warning("失效检测读取存储失败 resource=%s key=%s", resource.id, key)
+        return False
+
+
+def scan_missing_resources(db: Session, limit: int = 200, offset: int = 0) -> dict:
+    """List active resources whose primary file is missing from storage (dry-run view)."""
+    from app.models import TaskResource
+
+    rows = (
+        db.query(Resource)
+        .filter(Resource.deleted_at.is_(None))
+        .order_by(Resource.id)
+        .all()
+    )
+    missing = [r for r in rows if not _resource_file_exists(r)]
+    total = len(missing)
+    page = missing[offset: offset + limit]
+    now = datetime.now(timezone.utc)
+    items = []
+    for r in page:
+        take_hit = db.execute(
+            text("SELECT 1 FROM drama_takes WHERE resource_id = :rid LIMIT 1"),
+            {"rid": r.id},
+        ).first()
+        items.append(
+            {
+                "id": r.id,
+                "media_type": r.media_type,
+                "direction": r.direction,
+                "title": os.path.basename(r.storage_key or "") or None,
+                "storage_key": r.storage_key,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+                "referenced_by_task": bool(
+                    db.query(TaskResource.id)
+                    .filter(TaskResource.resource_id == r.id)
+                    .first()
+                ),
+                "in_take": bool(take_hit),
+            }
+        )
+    return {"total": total, "items": items}
+
+
+def purge_missing_resources(db: Session, actor_is_admin: bool = True, lock_version_note: str | None = None) -> dict:
+    """Remove DB records whose primary file is gone; detach task links; archive FK-locked ones.
+
+    Rules:
+    - Scanned set: active (deleted_at IS NULL) resources with missing primary file.
+    - Referenced by Take (RESTRICT FK drama_takes.resource_id): move to recycle bin
+      (deleted_at=now) instead of hard delete, so history panels keep rows while the
+      library stops showing broken tiles.
+    - Otherwise: detach TaskResource rows (they only record task provenance), then
+      permanently delete the record. thumb/grid sidecar files, when partially
+      present, are also dropped.
+    """
+    from app.models import TaskResource
+
+    removed = 0
+    archived = 0
+    freed_rows = 0
+    protected: list[int] = []
+    detail = {"removed_ids": [], "archived_ids": []}
+
+    rows = (
+        db.query(Resource)
+        .filter(Resource.deleted_at.is_(None))
+        .order_by(Resource.id)
+        .all()
+    )
+    storage = get_storage()
+    for r in rows:
+        if _resource_file_exists(r):
+            continue
+        rid = r.id
+        stem, _ = os.path.splitext(r.storage_key or "")
+        sidecar_keys = [
+            k
+            for k in (
+                r.thumb_key,
+                grid_thumb_storage_key(r.storage_key) if r.storage_key else None,
+                f"{stem}.thumb.jpg" if stem else None,
+            )
+            if k
+        ]
+        # drama_takes RESTRICT guard via raw text (model import kept local)
+        has_take = db.execute(
+            text("SELECT 1 FROM drama_takes WHERE resource_id = :rid LIMIT 1"),
+            {"rid": rid},
+        ).first()
+        if has_take:
+            r.deleted_at = datetime.now(timezone.utc)
+            archived += 1
+            detail["archived_ids"].append(rid)
+            continue
+        # detach task provenance rows that point at the dead resource
+        freed_rows += (
+            db.query(TaskResource)
+            .filter(TaskResource.resource_id == rid)
+            .delete(synchronize_session=False)
+        )
+        db.delete(r)
+        db.flush()
+        removed += 1
+        detail["removed_ids"].append(rid)
+        for key in sidecar_keys:
+            try:
+                storage.delete(key)
+            except Exception:  # noqa: BLE001
+                pass
+    db.commit()
+    logger.info(
+        "失效资源清理: removed=%s archived=%s detached_task_links=%s",
+        removed,
+        archived,
+        freed_rows,
+    )
+    return {
+        "removed": removed,
+        "archived": archived,
+        "detached_task_links": freed_rows,
+        **detail,
+    }

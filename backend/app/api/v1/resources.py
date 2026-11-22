@@ -35,6 +35,29 @@ class ResourceBatchCropOut(BaseModel):
     failed: list[dict]
 
 
+class PurgeMissingPreview(BaseModel):
+    confirm: bool = False
+
+
+@router.get("/missing/scan")
+def scan_missing(user: CurrentUser, db: DBSession, page: int = 1, page_size: int = 50) -> dict:
+    """失效资源预览：主文件已丢失的活动素材（dry-run，不删任何东西）。"""
+    if user.role != "admin":
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "仅管理员可扫描失效资源")
+    items = resource_service.scan_missing_resources(db, limit=page_size, offset=(page - 1) * page_size)
+    return items
+
+
+@router.post("/missing/purge")
+def purge_missing(body: PurgeMissingPreview, user: CurrentUser, db: DBSession) -> dict:
+    """清理失效资源：主文件已丢失的记录移除；仍被镜头版本引用的转入回收站。"""
+    if user.role != "admin":
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "仅管理员可清理失效资源")
+    if not body.confirm:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "缺少 confirm=true 确认")
+    return resource_service.purge_missing_resources(db)
+
+
 @router.post("", response_model=ResourceOut, status_code=201)
 async def upload(
     user: CurrentUser,

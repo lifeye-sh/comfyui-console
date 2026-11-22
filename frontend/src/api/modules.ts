@@ -836,6 +836,17 @@ export const resourceApi = {
       restored: Array<{ resource_id: number; reason: string }>
       failed: Array<{ resource_id: number; reason: string }>
     }),
+  scanMissing: () =>
+    http.get('/resources/missing/scan', { params: { page: 1, page_size: 5 } }).then((r) => r.data as {
+      total: number
+      items: Array<{ id: number; media_type: string; direction: string; title: string | null; in_take: boolean }>
+    }),
+  purgeMissing: () =>
+    http.post('/resources/missing/purge', { confirm: true }).then((r) => r.data as {
+      removed: number
+      archived: number
+      detached_task_links: number
+    }),
   trimVideo: (id: number, start: number, end: number) =>
     http.post(`/resources/${id}/trim`, { start, end }).then((r) => r.data),
   mergeVideos: (resource_ids: number[]) =>
