@@ -606,7 +606,10 @@ def purge_missing_resources(db: Session, actor_is_admin: bool = True, lock_versi
             )
             if k
         ]
-        # drama_takes RESTRICT guard via raw text (model import kept local)
+        # RESTRICT FK guard via raw text: drama_takes → archive to recycle bin;
+        # source_documents / project_resource_links → detach their rows
+        # (they are provenance links to a now-dead file); any other FK-protected
+        # row fails safe and archives the resource.
         has_take = db.execute(
             text("SELECT 1 FROM drama_takes WHERE resource_id = :rid LIMIT 1"),
             {"rid": rid},
@@ -616,6 +619,35 @@ def purge_missing_resources(db: Session, actor_is_admin: bool = True, lock_versi
             archived += 1
             detail["archived_ids"].append(rid)
             continue
+        for link_table in ("source_documents", "project_resource_links"):
+            link_hit = db.execute(
+                text(f"SELECT 1 FROM {link_table} WHERE resource_id = :rid LIMIT 1"),
+                {"rid": rid},
+            ).first()
+            if not link_hit:
+                continue
+            if link_table == "source_documents":
+                # v3_script_ledger_versions.document_id is NO ACTION — a ledger
+                # version pins its document; archive the resource instead of
+                # tearing provenance history away underneath it.
+                ledger_hit = db.execute(
+                    text(
+                        "SELECT 1 FROM v3_script_ledger_versions v "
+                        "JOIN source_documents sd ON sd.id = v.document_id "
+                        "WHERE sd.resource_id = :rid LIMIT 1"
+                    ),
+                    {"rid": rid},
+                ).first()
+                if ledger_hit:
+                    r.deleted_at = datetime.now(timezone.utc)
+                    archived += 1
+                    detail["archived_ids"].append(rid)
+                    continue
+            db.execute(
+                text(f"DELETE FROM {link_table} WHERE resource_id = :rid"),
+                {"rid": rid},
+            )
+            freed_rows += 1
         # detach task provenance rows that point at the dead resource
         freed_rows += (
             db.query(TaskResource)
@@ -623,7 +655,19 @@ def purge_missing_resources(db: Session, actor_is_admin: bool = True, lock_versi
             .delete(synchronize_session=False)
         )
         db.delete(r)
-        db.flush()
+        try:
+            db.flush()
+        except Exception:  # noqa: BLE001 — last-resort FK guard: archive instead of failing the whole purge
+            db.rollback()
+            fresh = db.get(Resource, rid)
+            if fresh is None:
+                continue
+            if not _resource_file_exists(fresh):
+                fresh.deleted_at = datetime.now(timezone.utc)
+                archived += 1
+                detail["archived_ids"].append(rid)
+                db.commit()
+            continue
         removed += 1
         detail["removed_ids"].append(rid)
         for key in sidecar_keys:
@@ -631,6 +675,8 @@ def purge_missing_resources(db: Session, actor_is_admin: bool = True, lock_versi
                 storage.delete(key)
             except Exception:  # noqa: BLE001
                 pass
+        if removed % 200 == 0:
+            db.commit()
     db.commit()
     logger.info(
         "失效资源清理: removed=%s archived=%s detached_task_links=%s",
