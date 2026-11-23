@@ -591,6 +591,7 @@ def permanently_delete_resource(
         try:
             db.delete(resource)
             db.flush()
+            db.commit()
         except Exception:  # noqa: BLE001 — residual FK pins the row; report failure cleanly
             db.rollback()
             raise
