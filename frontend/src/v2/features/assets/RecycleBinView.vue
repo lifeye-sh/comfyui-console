@@ -63,9 +63,9 @@ async function purgeAll() {
 }
 
 async function purgeOne(item: ResourceItem) {
-  if (!confirm(`确认永久删除「${item.filename}」？\n此操作将删除物理文件，无法恢复。`)) return
+  if (!confirm(`确认永久删除「${item.filename}」？\n引用该素材的记录（镜头版本等）也会一并清除，物理文件将被删除，无法恢复。`)) return
   try {
-    const result = await resourceApi.batchPurge([item.id])
+    const result = await resourceApi.batchPurge([item.id], true)
     if (result.failed.length) { alert(result.failed[0].reason); return }
     items.value = items.value.filter(v => v.id !== item.id)
     if (thumbs.value[item.id]) { URL.revokeObjectURL(thumbs.value[item.id]); delete thumbs.value[item.id] }
