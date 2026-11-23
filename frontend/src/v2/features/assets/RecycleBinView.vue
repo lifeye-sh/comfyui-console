@@ -40,11 +40,11 @@ async function restore(item: ResourceItem) {
 
 async function purgeAll() {
   if (!items.value.length) return
-  if (!confirm(`确认永久删除回收站中的 ${items.value.length} 个素材？\n此操作将删除物理文件，无法恢复。`)) return
+  if (!confirm(`确认永久删除回收站中的 ${items.value.length} 个素材？\n引用这些素材的记录（镜头版本等）也会一并清除，物理文件将被删除，无法恢复。`)) return
   purging.value = true
   try {
     const ids = items.value.map(v => v.id)
-    const result = await resourceApi.batchPurge(ids)
+    const result = await resourceApi.batchPurge(ids, true)
     const failedIds = new Set(result.failed.map(item => item.resource_id))
     for (const id of ids) {
       if (failedIds.has(id) || !thumbs.value[id]) continue

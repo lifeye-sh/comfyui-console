@@ -467,11 +467,140 @@ def soft_delete(db: Session, r: Resource) -> None:
     db.commit()
 
 
-def permanently_delete_resource(db: Session, resource: Resource) -> tuple[str, str | None]:
-    """Purge a recycled resource, or restore it when active business records still use it."""
+def _resource_storage_keys(resource: Resource) -> set[str]:
+    """All storage keys (primary + thumbnails) owned by a resource."""
+    stem, _ = os.path.splitext(resource.storage_key or "")
+    return {
+        key
+        for key in (
+            resource.storage_key,
+            resource.thumb_key,
+            f"{stem}.thumb.jpg" if stem else None,
+            thumbnail_storage_key(resource.storage_key) if resource.storage_key else None,
+        )
+        if key
+    }
+
+
+def permanently_delete_resource(
+    db: Session, resource: Resource, force: bool = False
+) -> tuple[str, str | None]:
+    """Purge a recycled resource, or restore it when active business records still use it.
+
+    force=True: user explicitly confirmed purging referenced materials — clear every
+    referencing row (takes pinned by them included) instead of restoring.
+    """
     from app.models import ProjectResourceLink, Share, SourceDocument, Take, TaskResource
 
     resource_id = resource.id
+    if force:
+        from sqlalchemy import text
+
+        freed = (
+            db.query(TaskResource)
+            .filter(TaskResource.resource_id == resource_id)
+            .delete(synchronize_session=False)
+        )
+        freed += (
+            db.query(ProjectResourceLink)
+            .filter(ProjectResourceLink.resource_id == resource_id)
+            .delete(synchronize_session=False)
+        )
+        source_docs = (
+            db.query(SourceDocument.id).filter(SourceDocument.resource_id == resource_id).all()
+        )
+        for (sd_id,) in source_docs:
+            # Pin chain: source_chapters / adaptation_candidates pin document_id
+            # (NOT NULL); v3_script_ledger_versions pins both document_id and
+            # analysis_id → novel_analysis_versions. Force mode deletes these
+            # descendant rows outright: ledger rows first, then chapters /
+            # candidates / analyses, then the document row itself.
+            analysis_ids = [
+                row[0]
+                for row in db.execute(
+                    text("SELECT id FROM novel_analysis_versions WHERE document_id = :d"),
+                    {"d": sd_id},
+                ).fetchall()
+            ]
+            ledger_cond = (
+                f"analysis_id IN ({','.join(str(a) for a in analysis_ids)}) "
+                if analysis_ids
+                else ""
+            ) + " OR document_id = :d"
+            ledger_ids = [
+                row[0]
+                for row in db.execute(
+                    text(f"SELECT id FROM v3_script_ledger_versions WHERE {ledger_cond}"),
+                    {"d": sd_id},
+                ).fetchall()
+            ]
+            if ledger_ids:
+                # Ledger versions are pinned by their own beat/decision/scene
+                # children (NO ACTION) — clear those descendants first.
+                lid_list = ",".join(str(l) for l in ledger_ids)
+                freed += db.execute(
+                    text(f"DELETE FROM v3_story_beats WHERE ledger_id IN ({lid_list})")
+                ).rowcount
+                freed += db.execute(
+                    text(f"DELETE FROM v3_ledger_decisions WHERE ledger_version_id IN ({lid_list})")
+                ).rowcount
+                freed += db.execute(
+                    text(f"DELETE FROM v3_ledger_scenes WHERE ledger_version_id IN ({lid_list})")
+                ).rowcount
+                freed += db.execute(
+                    text(f"DELETE FROM v3_script_ledger_versions WHERE id IN ({lid_list})")
+                ).rowcount
+            freed += db.execute(
+                text("DELETE FROM source_chapters WHERE document_id = :d"),
+                {"d": sd_id},
+            ).rowcount
+            freed += db.execute(
+                text("DELETE FROM adaptation_candidates WHERE document_id = :d"),
+                {"d": sd_id},
+            ).rowcount
+            for a_id in analysis_ids:
+                freed += db.execute(
+                    text("DELETE FROM novel_analysis_versions WHERE id = :a"),
+                    {"a": a_id},
+                ).rowcount
+            db.query(SourceDocument).filter(SourceDocument.id == sd_id).delete(synchronize_session=False)
+            freed += 1
+        take_hit = (
+            db.query(Take.id).filter(Take.resource_id == resource_id).first()
+        )
+        if take_hit:
+            from app.models import ShotTaskLink, V3ManifestItemTaskLink
+
+            take_ids = db.query(Take.id).filter(Take.resource_id == resource_id)
+            freed += (
+                db.query(ShotTaskLink)
+                .filter(ShotTaskLink.take_id.in_(take_ids))
+                .delete(synchronize_session=False)
+            )
+            freed += (
+                db.query(V3ManifestItemTaskLink)
+                .filter(V3ManifestItemTaskLink.take_id.in_(take_ids))
+                .delete(synchronize_session=False)
+            )
+            freed += (
+                db.query(Take).filter(Take.resource_id == resource_id).delete(synchronize_session=False)
+            )
+        freed += (
+            db.query(Share).filter(Share.resource_id == resource_id).delete(synchronize_session=False)
+        )
+        try:
+            db.delete(resource)
+            db.flush()
+        except Exception:  # noqa: BLE001 — residual FK pins the row; report failure cleanly
+            db.rollback()
+            raise
+        storage = get_storage()
+        for key in _resource_storage_keys(resource):
+            try:
+                storage.delete(key)
+            except Exception:  # noqa: BLE001
+                logger.warning("强制删除素材文件失败 resource=%s key=%s", resource_id, key)
+        return "deleted", str(freed)
     protected_by: list[str] = []
     if db.query(Take.id).filter(Take.resource_id == resource_id).first():
         protected_by.append("镜头版本")
@@ -487,15 +616,7 @@ def permanently_delete_resource(db: Session, resource: Resource) -> tuple[str, s
         db.refresh(resource)
         return "restored", f"仍被{'、'.join(protected_by)}使用，已自动恢复"
 
-    stem, _ = os.path.splitext(resource.storage_key or "")
-    storage_keys = {
-        key for key in (
-            resource.storage_key,
-            resource.thumb_key,
-            f"{stem}.thumb.jpg" if stem else None,
-            thumbnail_storage_key(resource.storage_key) if resource.storage_key else None,
-        ) if key
-    }
+    storage_keys = _resource_storage_keys(resource)
     try:
         db.query(TaskResource).filter(TaskResource.resource_id == resource_id).delete(synchronize_session=False)
         db.delete(resource)

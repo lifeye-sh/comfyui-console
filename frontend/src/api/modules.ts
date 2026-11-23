@@ -830,8 +830,8 @@ export const resourceApi = {
       created: Array<{ id: number; filename: string }>
       failed: Array<{ resource_id: number; reason: string }>
     }),
-  batchPurge: (resource_ids: number[]) =>
-    http.post('/resources/batch-purge', { resource_ids }).then((r) => r.data as {
+  batchPurge: (resource_ids: number[], force = false) =>
+    http.post('/resources/batch-purge', { resource_ids, force }).then((r) => r.data as {
       deleted: number
       restored: Array<{ resource_id: number; reason: string }>
       failed: Array<{ resource_id: number; reason: string }>

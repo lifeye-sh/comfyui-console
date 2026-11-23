@@ -293,9 +293,9 @@ def permanent_delete(rid: int, user: CurrentUser, db: DBSession) -> None:
     if outcome == "restored":
         raise HTTPException(status.HTTP_409_CONFLICT, reason or "素材仍在使用，已自动恢复")
 
-
 class BatchDeleteIn(BaseModel):
     resource_ids: list[int]
+    force: bool = False
 
 
 @router.post("/batch-delete", status_code=200)
@@ -321,7 +321,7 @@ def batch_delete(body: BatchDeleteIn, user: CurrentUser, db: DBSession) -> dict:
 
 @router.post("/batch-purge", status_code=200)
 def batch_purge(body: BatchDeleteIn, user: CurrentUser, db: DBSession) -> dict:
-    """批量清理回收站；仍被业务使用的素材会安全恢复。"""
+    """批量清理回收站；force=true 时无引用限制，一并清掉引用行。"""
     if not body.resource_ids:
         return {"deleted": 0, "restored": [], "failed": []}
     deleted = 0
@@ -339,7 +339,7 @@ def batch_purge(body: BatchDeleteIn, user: CurrentUser, db: DBSession) -> dict:
             failed.append({"resource_id": rid, "reason": "不在回收站"})
             continue
         try:
-            outcome, reason = resource_service.permanently_delete_resource(db, r)
+            outcome, reason = resource_service.permanently_delete_resource(db, r, force=body.force)
             if outcome == "deleted":
                 deleted += 1
             else:
