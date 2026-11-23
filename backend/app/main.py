@@ -96,6 +96,7 @@ from app.api.v1 import (  # noqa: E402
     audit_logs as _audit,
     dashboard as _dashboard,
     runtime as _runtime,
+    database as _database,
 )
 from app.api.v2 import (  # noqa: E402
     generation_type_configs as _v2_generation_type_configs,
@@ -127,6 +128,7 @@ app.include_router(_shares.public_router)
 app.include_router(_audit.router, prefix=api_prefix)
 app.include_router(_dashboard.router, prefix=api_prefix)
 app.include_router(_runtime.router, prefix=api_prefix)
+app.include_router(_database.router, prefix=api_prefix)
 app.include_router(_v2_generation_type_configs.router, prefix="/api/v2")
 app.include_router(_v2_short_drama.router, prefix="/api/v2")
 app.include_router(_v2_short_drama_director.router, prefix="/api/v2")

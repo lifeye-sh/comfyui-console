@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useMessage } from 'naive-ui'
-import { genTypeApi, settingsApi } from '@/api/modules'
+import { genTypeApi, settingsApi, databaseApi } from '@/api/modules'
 import GlassCard from '@/v2/components/GlassCard.vue'
 import GlassDrawer from '@/v2/components/GlassDrawer.vue'
 import StatusBadge from '@/v2/components/StatusBadge.vue'
@@ -27,6 +27,12 @@ const editingDefaultValue = ref<any>(null)
 const creatingOptionProject = ref(false)
 const newOptionProjectLabel = ref('')
 const newOptionProjectValueType = ref<'string' | 'number'>('string')
+// ---- 数据管理（备份/恢复）----
+const backups = ref<Array<{ name: string; size: number; created_at: string; kind: string }>>([])
+const exporting = ref(false)
+const importing = ref(false)
+const backupFile = ref<File | null>(null)
+const importConfirmText = ref('')
 
 const resolutionOptions = [
   { label: '480p', value: 1 }, { label: '576p（默认）', value: 2 },
@@ -48,8 +54,57 @@ async function load() {
     Object.assign(settings, general)
     selectOptions.value = options
     motionSchemes.value = schemes
+    databaseApi.listBackups().then((rows) => { backups.value = rows }).catch(() => {})
   } catch { message.error('加载系统设置失败') }
   finally { loading.value = false }
+}
+
+function fmtSize(n: number) {
+  if (n >= 1024 * 1024 * 1024) return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB'
+  if (n >= 1024 * 1024) return (n / 1024 / 1024).toFixed(2) + ' MB'
+  return (n / 1024).toFixed(1) + ' KB'
+}
+
+async function exportDatabase() {
+  exporting.value = true
+  try {
+    const resp = await databaseApi.exportDatabase()
+    const blob = new Blob([resp.data], { type: 'application/octet-stream' })
+    const name = resp.headers['x-backup-filename'] || `db_backup_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.dump`
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url; a.download = name; a.click()
+    URL.revokeObjectURL(url)
+    message.success(`数据库已导出（${fmtSize(blob.size)}）`)
+    databaseApi.listBackups().then((rows) => { backups.value = rows }).catch(() => {})
+  } catch { message.error('导出失败') }
+  finally { exporting.value = false }
+}
+
+function onBackupFilePick(ev: Event) {
+  const input = ev.target as HTMLInputElement
+  backupFile.value = input.files?.[0] ?? null
+  importConfirmText.value = ''
+}
+
+async function importDatabase() {
+  if (!backupFile.value) { message.error('请先选择备份文件'); return }
+  if (importConfirmText.value !== '恢复') { message.error('请在确认框输入"恢复"后再执行'); return }
+  importing.value = true
+  try {
+    const out = await databaseApi.importDatabase(backupFile.value)
+    if (out?.restart_required) {
+      message.warning('SQLite 备份已替换，需要重启后端容器生效')
+    } else {
+      message.success('数据库已恢复（PG --clean 全量覆盖）')
+    }
+    backupFile.value = null
+    importConfirmText.value = ''
+  } catch (e: any) {
+    const detail = e?.response?.data?.detail || e?.message || '导入失败'
+    message.error(String(detail).slice(0, 300))
+  }
+  finally { importing.value = false }
 }
 
 async function saveGeneral() {
@@ -148,6 +203,7 @@ onMounted(load)
       <a href="#general"><span>01</span><b>平台参数</b><small>上传、任务和通知</small></a>
       <a href="#motion"><span>02</span><b>动作迁移方案</b><small>算法与强度预设</small></a>
       <a href="#options"><span>03</span><b>选项维护</b><small>尺寸、比例、帧数和帧率</small></a>
+      <a href="#database"><span>04</span><b>数据管理</b><small>数据库导出 / 导入恢复</small></a>
     </nav>
 
     <section id="general" class="settings-section">
@@ -196,6 +252,33 @@ onMounted(load)
       </GlassCard>
     </section>
 
+    <section id="database" class="settings-section">
+      <header class="section-heading"><div><span class="section-icon"><StudioIcon name="save"/> </span><div><h2>数据管理</h2><p>导出当前数据库备份，或从备份文件恢复（覆盖现有数据，请谨慎操作）。</p></div></div></header>
+      <div class="general-grid">
+        <GlassCard class="setting-card">
+          <div class="card-title"><span><StudioIcon name="download"/></span><div><h3>导出数据库</h3><p>PostgreSQL 18 自定义格式 dump（含全部表结构与数据）</p></div></div>
+          <p class="db-note">导出文件同时存档到服务器 <code>backend/data/backups/</code>，并立即下载到本地。</p>
+          <V2Button variant="primary" :disabled="exporting" @click="exportDatabase">{{ exporting ? '导出中…' : '⬇ 导出数据库备份' }}</V2Button>
+          <div v-if="backups.length" class="backup-list">
+            <div class="backup-row" v-for="b in backups.slice(0, 6)" :key="b.name">
+              <small>{{ b.name }}</small>
+              <span>{{ fmtSize(b.size) }}</span>
+            </div>
+          </div>
+        </GlassCard>
+        <GlassCard class="setting-card db-import-card">
+          <div class="card-title"><span><StudioIcon name="alert"/></span><div><h3>导入恢复</h3><p>上传备份文件全量覆盖当前数据库（现有数据将丢失）</p></div></div>
+          <p class="db-note">支持 PostgreSQL dump（.dump）与 SQLite 库文件（.db）。PG dump 用 pg_restore --clean 恢复；SQLite 替换后需重启后端。</p>
+          <input type="file" accept=".dump,.backup,.db,.sqlite,.bin" @change="onBackupFilePick"/>
+          <div v-if="backupFile" class="db-import-summary">
+            <small>已选择：{{ backupFile.name }}（{{ fmtSize(backupFile.size) }}）</small>
+            <V2Field label='输入"恢复"确认操作'><input v-model="importConfirmText" placeholder='输入 恢复 以启用按钮'/></V2Field>
+            <V2Button variant="danger" :disabled="importing || importConfirmText !== '恢复'" @click="importDatabase">{{ importing ? '恢复中…（请勿关闭页面）' : '⚠ 确认导入并覆盖数据库' }}</V2Button>
+          </div>
+        </GlassCard>
+      </div>
+    </section>
+
     <GlassDrawer :open="!!editingScheme" title="动作迁移参数方案" @close="editingScheme=null">
       <div v-if="editingScheme" class="drawer-form">
         <V2Field label="方案名称" required><input v-model="editingScheme.name" placeholder="输入方案名称"/></V2Field>
@@ -220,7 +303,7 @@ onMounted(load)
 </template>
 
 <style scoped>
-.settings-page{max-width:1480px}.heading,.section-heading,.section-heading>div,.card-title,.scheme-card header,.scheme-card header>div,.scheme-card footer,.option-list article,.option-main>div{display:flex;align-items:center}.heading{align-items:flex-end;justify-content:space-between;gap:18px}.heading h1{margin-top:14px}.section-nav{margin-bottom:26px;display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.section-nav a{min-height:76px;padding:14px 16px;display:grid;grid-template-columns:36px 1fr;column-gap:11px;align-items:center;color:var(--v2-text);text-decoration:none;background:var(--v2-surface);border:1px solid var(--v2-border);border-radius:15px;box-shadow:var(--v2-shadow-soft);backdrop-filter:blur(var(--v2-blur));transition:.18s}.section-nav a:hover{transform:translateY(-2px);border-color:var(--v2-primary)}.section-nav span,.section-icon,.card-title>span,.option-icon{display:grid;place-items:center;background:color-mix(in srgb, var(--ws-surface-soft) 13%, transparent);border:1px solid color-mix(in srgb, var(--ws-border) 20%, transparent);border-radius:10px}.section-nav span{grid-row:1/3;width:36px;height:36px;color:var(--v2-primary);font-size:11px}.section-nav small{color:var(--v2-text-muted)}.settings-section{padding:8px 0 32px;scroll-margin-top:90px}.section-heading{margin-bottom:14px;justify-content:space-between;gap:16px}.section-heading>div{gap:12px}.section-heading h2,.section-heading p,.card-title h3,.card-title p,.scheme-card h3,.option-main h3,.option-main p{margin:0}.section-heading h2{font-size:20px}.section-heading p,.card-title p{margin-top:4px;color:var(--v2-text-muted);font-size:12px}.section-icon{width:42px;height:42px;color:var(--v2-primary);font-size:20px}.general-grid{display:grid;grid-template-columns:1.45fr 1fr;gap:14px}.setting-card{min-width:0}.card-title{gap:11px;margin-bottom:20px}.card-title>span{width:40px;height:40px;color:var(--v2-primary);font-size:20px}.field-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.field-grid.single{grid-template-columns:1fr}.field-grid :deep(.v2-field){position:relative}.field-grid :deep(.v2-field>i){position:absolute;right:12px;top:39px;color:var(--v2-text-subtle);font-size:11px;font-style:normal}.field-grid :deep(input){padding-right:52px}.switch-row{min-height:69px;padding:12px;display:flex;align-items:center;gap:14px;background:var(--v2-surface-soft);border:1px solid var(--v2-border);border-radius:12px;cursor:pointer}.switch-row>div{flex:1;display:grid;gap:5px}.switch-row small{color:var(--v2-text-muted)}.switch-row input{display:none}.switch-row>span{width:40px;height:23px;padding:3px;background:var(--ws-surface-soft);border-radius:14px;transition:.2s}.switch-row>span:after{content:'';display:block;width:17px;height:17px;background:var(--ws-surface);border-radius:50%;transition:.2s}.switch-row input:checked+span{background:var(--v2-primary-strong)}.switch-row input:checked+span:after{transform:translateX(17px)}.switch-row.compact{min-height:48px}.scheme-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}.scheme-card{display:flex;flex-direction:column}.scheme-card header{justify-content:space-between;gap:10px}.scheme-card header>div{gap:8px}.scheme-card header>small{color:var(--v2-text-subtle)}.scheme-summary{margin:18px 0 12px;display:grid;grid-template-columns:1fr 1fr;gap:8px}.scheme-summary span{padding:9px;display:grid;gap:4px;background:var(--v2-surface-soft);border-radius:9px}.scheme-summary small{color:var(--v2-text-subtle);font-size:10px}.feature-tags{display:flex;gap:7px;margin-bottom:18px}.feature-tags span{padding:5px 8px;color:var(--v2-text-muted);background:var(--v2-surface-soft);border-radius:7px;font-size:11px}.feature-tags span.on{color:var(--v2-success);background:color-mix(in srgb, var(--ws-success) 10%, transparent)}.scheme-card footer{margin-top:auto;justify-content:flex-end;gap:7px}.add-card{min-height:265px;display:grid;place-items:center;align-content:center;gap:8px;color:var(--v2-text-muted);background:color-mix(in srgb, var(--ws-surface) 2%, transparent);border:1px dashed var(--v2-border-strong);border-radius:var(--v2-radius-lg);cursor:pointer}.add-card:hover{color:var(--v2-text);border-color:var(--v2-primary);background:color-mix(in srgb, var(--ws-selected) 5%, transparent)}.add-card span{font-size:30px}.add-card small{color:var(--v2-text-subtle)}.option-list{display:grid;gap:2px}.option-list article{min-height:86px;padding:12px 10px;gap:14px;border-bottom:1px solid var(--v2-border)}.option-list article:last-child{border:0}.option-icon{width:42px;height:42px;color:var(--v2-primary);font-size:20px}.option-main{min-width:0;flex:1}.option-main>div{gap:9px}.option-main p{margin-top:8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--v2-text-muted);font-size:12px}.drawer-form{display:grid;gap:14px}.drawer-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.option-editor{display:grid;gap:8px}.option-editor>div{display:grid;grid-template-columns:1fr 140px 36px;gap:7px}.option-editor input{min-width:0;min-height:42px;padding:9px 11px;color:var(--v2-text);background:rgba(3,12,25,.42);border:1px solid var(--v2-border);border-radius:9px;outline:none}.option-editor button{color:var(--v2-danger);background:color-mix(in srgb, var(--ws-danger) 8%, transparent);border:1px solid color-mix(in srgb, var(--ws-danger) 20%, transparent);border-radius:9px;cursor:pointer}@media(max-width:1100px){.scheme-grid{grid-template-columns:repeat(2,1fr)}}@media(max-width:850px){.general-grid{grid-template-columns:1fr}.section-nav{grid-template-columns:1fr 1fr 1fr}.section-nav a{grid-template-columns:1fr;text-align:center}.section-nav span{grid-row:auto;margin:auto}.section-nav small{display:none}}@media(max-width:650px){.heading,.section-heading{align-items:flex-start;flex-direction:column}.heading>*:last-child,.section-heading>*:last-child{width:100%}.section-nav{grid-template-columns:1fr}.section-nav a{min-height:58px;grid-template-columns:36px 1fr;text-align:left}.section-nav span{grid-row:1/3;margin:0}.section-nav small{display:block}.field-grid,.scheme-grid,.drawer-grid{grid-template-columns:1fr}.option-list article{align-items:flex-start;flex-wrap:wrap}.option-main{width:calc(100% - 58px)}.option-list article>.v2-button{width:100%}.option-editor>div{grid-template-columns:1fr 1fr 36px}}
+.settings-page{max-width:1480px}.heading,.section-heading,.section-heading>div,.card-title,.scheme-card header,.scheme-card header>div,.scheme-card footer,.option-list article,.option-main>div{display:flex;align-items:center}.heading{align-items:flex-end;justify-content:space-between;gap:18px}.heading h1{margin-top:14px}.section-nav{margin-bottom:26px;display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.section-nav a{min-height:76px;padding:14px 16px;display:grid;grid-template-columns:36px 1fr;column-gap:11px;align-items:center;color:var(--v2-text);text-decoration:none;background:var(--v2-surface);border:1px solid var(--v2-border);border-radius:15px;box-shadow:var(--v2-shadow-soft);backdrop-filter:blur(var(--v2-blur));transition:.18s}.section-nav a:hover{transform:translateY(-2px);border-color:var(--v2-primary)}.section-nav span,.section-icon,.card-title>span,.option-icon{display:grid;place-items:center;background:color-mix(in srgb, var(--ws-surface-soft) 13%, transparent);border:1px solid color-mix(in srgb, var(--ws-border) 20%, transparent);border-radius:10px}.section-nav span{grid-row:1/3;width:36px;height:36px;color:var(--v2-primary);font-size:11px}.section-nav small{color:var(--v2-text-muted)}.settings-section{padding:8px 0 32px;scroll-margin-top:90px}.section-heading{margin-bottom:14px;justify-content:space-between;gap:16px}.section-heading>div{gap:12px}.section-heading h2,.section-heading p,.card-title h3,.card-title p,.scheme-card h3,.option-main h3,.option-main p{margin:0}.section-heading h2{font-size:20px}.section-heading p,.card-title p{margin-top:4px;color:var(--v2-text-muted);font-size:12px}.section-icon{width:42px;height:42px;color:var(--v2-primary);font-size:20px}.general-grid{display:grid;grid-template-columns:1.45fr 1fr;gap:14px}.setting-card{min-width:0}.card-title{gap:11px;margin-bottom:20px}.card-title>span{width:40px;height:40px;color:var(--v2-primary);font-size:20px}.field-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.field-grid.single{grid-template-columns:1fr}.field-grid :deep(.v2-field){position:relative}.field-grid :deep(.v2-field>i){position:absolute;right:12px;top:39px;color:var(--v2-text-subtle);font-size:11px;font-style:normal}.field-grid :deep(input){padding-right:52px}.switch-row{min-height:69px;padding:12px;display:flex;align-items:center;gap:14px;background:var(--v2-surface-soft);border:1px solid var(--v2-border);border-radius:12px;cursor:pointer}.switch-row>div{flex:1;display:grid;gap:5px}.switch-row small{color:var(--v2-text-muted)}.switch-row input{display:none}.switch-row>span{width:40px;height:23px;padding:3px;background:var(--ws-surface-soft);border-radius:14px;transition:.2s}.switch-row>span:after{content:'';display:block;width:17px;height:17px;background:var(--ws-surface);border-radius:50%;transition:.2s}.switch-row input:checked+span{background:var(--v2-primary-strong)}.switch-row input:checked+span:after{transform:translateX(17px)}.switch-row.compact{min-height:48px}.scheme-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}.scheme-card{display:flex;flex-direction:column}.scheme-card header{justify-content:space-between;gap:10px}.scheme-card header>div{gap:8px}.scheme-card header>small{color:var(--v2-text-subtle)}.scheme-summary{margin:18px 0 12px;display:grid;grid-template-columns:1fr 1fr;gap:8px}.scheme-summary span{padding:9px;display:grid;gap:4px;background:var(--v2-surface-soft);border-radius:9px}.scheme-summary small{color:var(--v2-text-subtle);font-size:10px}.feature-tags{display:flex;gap:7px;margin-bottom:18px}.feature-tags span{padding:5px 8px;color:var(--v2-text-muted);background:var(--v2-surface-soft);border-radius:7px;font-size:11px}.feature-tags span.on{color:var(--v2-success);background:color-mix(in srgb, var(--ws-success) 10%, transparent)}.scheme-card footer{margin-top:auto;justify-content:flex-end;gap:7px}.add-card{min-height:265px;display:grid;place-items:center;align-content:center;gap:8px;color:var(--v2-text-muted);background:color-mix(in srgb, var(--ws-surface) 2%, transparent);border:1px dashed var(--v2-border-strong);border-radius:var(--v2-radius-lg);cursor:pointer}.add-card:hover{color:var(--v2-text);border-color:var(--v2-primary);background:color-mix(in srgb, var(--ws-selected) 5%, transparent)}.add-card span{font-size:30px}.add-card small{color:var(--v2-text-subtle)}.option-list{display:grid;gap:2px}.db-note{margin:0 0 14px;color:var(--v2-text-muted);font-size:12px;line-height:1.7}.db-note code{padding:2px 6px;background:var(--ws-surface-soft);border-radius:6px;font-size:11px}.backup-list{margin-top:16px;display:grid;gap:6px}.backup-row{display:flex;justify-content:space-between;gap:10px;padding:8px 10px;background:var(--ws-surface-soft);border-radius:8px;font-size:11px;color:var(--v2-text-muted)}.backup-row small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.db-import-card input[type=file]{margin-bottom:12px;width:100%;padding:9px;color:var(--v2-text-muted);font-size:12px}.db-import-summary{display:grid;gap:12px;margin-top:4px}.option-list article{min-height:86px;padding:12px 10px;gap:14px;border-bottom:1px solid var(--v2-border)}.option-list article:last-child{border:0}.option-icon{width:42px;height:42px;color:var(--v2-primary);font-size:20px}.option-main{min-width:0;flex:1}.option-main>div{gap:9px}.option-main p{margin-top:8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--v2-text-muted);font-size:12px}.drawer-form{display:grid;gap:14px}.drawer-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.option-editor{display:grid;gap:8px}.option-editor>div{display:grid;grid-template-columns:1fr 140px 36px;gap:7px}.option-editor input{min-width:0;min-height:42px;padding:9px 11px;color:var(--v2-text);background:rgba(3,12,25,.42);border:1px solid var(--v2-border);border-radius:9px;outline:none}.option-editor button{color:var(--v2-danger);background:color-mix(in srgb, var(--ws-danger) 8%, transparent);border:1px solid color-mix(in srgb, var(--ws-danger) 20%, transparent);border-radius:9px;cursor:pointer}@media(max-width:1100px){.scheme-grid{grid-template-columns:repeat(2,1fr)}}@media(max-width:850px){.general-grid{grid-template-columns:1fr}.section-nav{grid-template-columns:1fr 1fr 1fr}.section-nav a{grid-template-columns:1fr;text-align:center}.section-nav span{grid-row:auto;margin:auto}.section-nav small{display:none}}@media(max-width:650px){.heading,.section-heading{align-items:flex-start;flex-direction:column}.heading>*:last-child,.section-heading>*:last-child{width:100%}.section-nav{grid-template-columns:1fr}.section-nav a{min-height:58px;grid-template-columns:36px 1fr;text-align:left}.section-nav span{grid-row:1/3;margin:0}.section-nav small{display:block}.field-grid,.scheme-grid,.drawer-grid{grid-template-columns:1fr}.option-list article{align-items:flex-start;flex-wrap:wrap}.option-main{width:calc(100% - 58px)}.option-list article>.v2-button{width:100%}.option-editor>div{grid-template-columns:1fr 1fr 36px}}
 </style>
 
 <style scoped>

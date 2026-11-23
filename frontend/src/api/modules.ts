@@ -869,8 +869,18 @@ export const promptApi = {
   remove: (id: number) => http.delete(`/prompts/${id}`),
 }
 
-export const settingsApi = {
-  list: () => http.get('/settings').then((r) => r.data),
+export const databaseApi = {
+  listBackups: () => http.get('/database/backups').then((r) => r.data),
+  exportDatabase: () => http.post('/database/export', undefined, { responseType: 'blob', timeout: 1800000 }),
+  importDatabase: (file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return http.post('/database/import', fd, { headers: { 'Content-Type': 'multipart/form-data' }, timeout: 1800000 })
+      .then((r) => r.data)
+  },
+}
+
+export const settingsApi = {  list: () => http.get('/settings').then((r) => r.data),
   patch: (body: any) => http.patch('/settings', body).then((r) => r.data),
   getSelectOptions: () => http.get('/settings/select-options').then((r) => r.data),
   createSelectOptionProject: (label: string, value_type: 'string' | 'number') =>
