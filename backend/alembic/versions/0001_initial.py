@@ -23,7 +23,7 @@ def upgrade() -> None:
     sa.Column('enabled', sa.Boolean(), nullable=False),
     sa.Column('created_at', sa.DateTime(), server_default=sa.func.now(), nullable=False),
     sa.Column('updated_at', sa.DateTime(), server_default=sa.func.now(), nullable=False),
-    sa.ForeignKeyConstraint(['default_workflow_id'], ['workflows.id'], ),
+    sa.ForeignKeyConstraint(['default_workflow_id'], ['workflows.id'], use_alter=True, name='fk_generation_types_default_workflow_id'),
     sa.PrimaryKeyConstraint('id')
     )
     op.create_index(op.f('ix_generation_types_code'), 'generation_types', ['code'], unique=True)

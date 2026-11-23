@@ -12,7 +12,11 @@ from app.db import Base
 import app.models  # noqa: F401  注册全部模型
 
 config = context.config
-config.set_main_option("sqlalchemy.url", settings.database_url)
+_override = context.get_x_argument(as_dictionary=True).get("db_url")
+if _override:
+    config.set_main_option("sqlalchemy.url", _override)
+else:
+    config.set_main_option("sqlalchemy.url", settings.database_url)
 
 if config.config_file_name:
     fileConfig(config.config_file_name)

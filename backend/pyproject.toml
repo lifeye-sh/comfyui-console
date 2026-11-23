@@ -12,6 +12,7 @@ dependencies = [
   "uvicorn[standard]>=0.32",
   "sqlalchemy>=2.0.36",
   "alembic>=1.14",
+  "psycopg[binary]>=3.2",
   "httpx>=0.28",
   "websockets>=14",
   "pydantic>=2.10",
