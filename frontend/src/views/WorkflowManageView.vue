@@ -12,6 +12,69 @@ const typeInfo = ref<any>(null)
 const code = computed(() => route.params.code as string | undefined)
 const pageTitle = computed(() => typeInfo.value?.name ? `${typeInfo.value.name} · 工作流` : '工作流管理')
 
+// ---- 导出/导入工作流库 ----
+const exporting = ref(false)
+const importFileInput = ref<HTMLInputElement | null>(null)
+const importing = ref(false)
+const importSummary = ref<{ total: number; created: number; skipped: number; errors: number; results: any[] } | null>(null)
+
+function downloadBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
+async function exportWorkflows() {
+  exporting.value = true
+  try {
+    const data = await workflowApi.exportAll()
+    const ts = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
+    const fname = `workflows-export-${ts}.json`
+    downloadBlob(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }), fname)
+    message.success(`已导出 ${data.count} 个工作流：${fname}`)
+  } catch (e: any) {
+    message.error('导出失败：' + (e.response?.data?.message || e.message))
+  } finally {
+    exporting.value = false
+  }
+}
+
+function onImportFilePick(event: Event) {
+  const target = event.target as HTMLInputElement
+  const file = target.files?.[0]
+  if (!file) return
+  const reader = new FileReader()
+  reader.onload = async (e) => {
+    target.value = ''
+    let body: any
+    try {
+      body = JSON.parse(e.target?.result as string)
+    } catch {
+      message.error('不是有效的 JSON 文件')
+      return
+    }
+    if (body?.format !== 'comfyui-console-workflows-export') {
+      message.error('无法识别的文件（需要本平台「导出工作流」生成的 JSON）')
+      return
+    }
+    importing.value = true
+    try {
+      const res = await workflowApi.importAll(body)
+      importSummary.value = res
+      message.success(`导入完成：新增 ${res.created}，跳过 ${res.skipped}，失败 ${res.errors}`)
+      await load()
+    } catch (err: any) {
+      message.error('导入失败：' + (err.response?.data?.message || err.message))
+    } finally {
+      importing.value = false
+    }
+  }
+  reader.readAsText(file)
+}
+
 // 导入工作流弹窗
 const showImport = ref(false)
 const importStep = ref<'upload' | 'review'>('upload')
@@ -446,8 +509,23 @@ async function setDefault(w: any) {
   <div class="space-y-4">
     <div class="flex justify-between items-center mb-4">
       <NH2 style="margin: 0">{{ pageTitle }}</NH2>
-      <NButton v-if="code && typeInfo" type="primary" @click="showImport = true">导入工作流</NButton>
+      <NSpace :size="8">
+        <NButton :loading="exporting" @click="exportWorkflows">导出全部工作流</NButton>
+        <NButton :loading="importing" @click="importFileInput?.click()">导入工作流文件</NButton>
+        <input ref="importFileInput" type="file" accept=".json,application/json" style="display: none"
+          @change="onImportFilePick" />
+        <NButton v-if="code && typeInfo" type="primary" @click="showImport = true">导入工作流</NButton>
+      </NSpace>
     </div>
+
+    <NAlert v-if="importSummary" type="success" :title="`导入完成：新增 ${importSummary.created} · 跳过 ${importSummary.skipped} · 失败 ${importSummary.errors}`"
+      closable style="margin-bottom: 12px" @close="importSummary = null">
+      <div style="max-height: 160px; overflow: auto; font-size: 12px">
+        <div v-for="(r, i) in importSummary.results" :key="i">
+          {{ r.name || '(未命名)' }} — {{ r.status }}{{ r.reason ? `：${r.reason}` : '' }}{{ r.error ? `：${r.error}` : '' }}
+        </div>
+      </div>
+    </NAlert>
 
     <div v-if="!workflows.length" class="text-gray-400">
       {{ code ? `暂无「${typeInfo?.name}」类型的工作流，请点击「导入工作流」` : '请从具体生成类型页面进入工作流管理' }}
@@ -672,5 +750,5 @@ async function setDefault(w: any) {
 </template>
 
 <script lang="ts">
-import { NH2, NSpace, NText, NButton, NModal, NInput, NSelect, NInputNumber, NCard } from 'naive-ui'
+import { NH2, NSpace, NText, NButton, NModal, NInput, NSelect, NInputNumber, NCard, NAlert } from 'naive-ui'
 </script>

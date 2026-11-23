@@ -624,6 +624,21 @@ export const runtimeApi = {
 export const workflowApi = {
   list: (params?: any) =>
     http.get('/workflows', { params }).then((r) => r.data),
+  exportAll: (params?: { workflow_id?: number; media_type?: string }) =>
+    http.get('/workflows/export', { params }).then((r) => r.data as {
+      format: string
+      count: number
+      workflows: Array<any>
+    }),
+  importAll: (body: any) =>
+    http.post('/workflows/import', body).then((r) => r.data as {
+      total: number
+      created: number
+      skipped: number
+      errors: number
+      results: Array<{ name: string | null; status: string; reason?: string; error?: string; workflow_id?: number }>
+      workflows: Array<any>
+    }),
   create: (body: any) => http.post('/workflows', body).then((r) => r.data),
   update: (id: number, body: any) => http.patch(`/workflows/${id}`, body).then((r) => r.data),
   addVersion: (id: number, body: any) =>

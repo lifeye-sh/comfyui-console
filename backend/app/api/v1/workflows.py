@@ -1,15 +1,189 @@
 """工作流路由 /api/v1/workflows。"""
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, HTTPException, status
 
 from app.core.deps import CurrentUser, DBSession
 from app.comfy.formats import NODE_TYPE_RULES, match_input_field, parse_api_json, title_matches_parameter
-from app.models import Workflow, WorkflowVersion
+from app.models import GenerationType, Workflow, WorkflowVersion
 from app.services import workflow_service
 from app.schemas.schemas import WorkflowCreateIn, WorkflowOut, WorkflowPatchIn, WorkflowVersionIn, WorkflowVersionOut
 
 router = APIRouter(prefix="/workflows", tags=["workflows"])
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _export_one(db, w: Workflow) -> dict:
+    """单个工作流的完整导出：基本信息 + 全部版本的 api_json/param_schema/output_mapping。"""
+    versions = (
+        db.query(WorkflowVersion)
+        .filter(WorkflowVersion.workflow_id == w.id)
+        .order_by(WorkflowVersion.version.asc())
+        .all()
+    )
+    return {
+        "id": w.id,
+        "name": w.name,
+        "description": w.description,
+        "media_type": w.media_type,
+        "generation_type_id": w.generation_type_id,
+        "tags": w.tags or [],
+        "current_version_id": w.current_version_id,
+        "versions": [
+            {
+                "version": v.version,
+                "current": v.id == w.current_version_id,
+                "ui_json": v.ui_json,
+                "api_json": v.api_json,
+                "param_schema": v.param_schema or [],
+                "output_mapping": v.output_mapping or {},
+                "text_output_config": v.text_output_config or {},
+            }
+            for v in versions
+        ],
+    }
+
+
+@router.get("/export")
+def export_workflows(
+    user: CurrentUser,
+    db: DBSession,
+    workflow_id: int | None = None,
+    media_type: str | None = None,
+) -> dict:
+    """导出工作流：默认全部（active），可用 workflow_id 导出单个，media_type 过滤。
+
+    返回 JSON 供用户保存为 .json 文件；同文件可通过 POST /workflows/import 回灌。
+    """
+    q = db.query(Workflow).filter(Workflow.status == "active")
+    if workflow_id:
+        q = q.filter(Workflow.id == workflow_id)
+    if media_type:
+        q = q.filter(Workflow.media_type == media_type)
+    workflows = q.order_by(Workflow.id.asc()).all()
+    return {
+        "format": "comfyui-console-workflows-export",
+        "exported_at": _now_iso(),
+        "count": len(workflows),
+        "workflows": [_export_one(db, w) for w in workflows],
+    }
+
+
+@router.post("/import", status_code=201)
+def import_workflows(body: dict, user: CurrentUser, db: DBSession) -> dict:
+    """导入工作流（与 /export 的 JSON 配对）：逐个 create_workflow + add_version。
+
+    - name 已存在（active & 同 media_type）→ 跳过（created=False）
+    - 生成类型缺失/媒体不一致 → 跳过并记 reason（缺失类型时不阻断导入：generation_type_id 置空，保持工作流可用）
+    - 单条失败不影响其余；返回 {total,created,skipped,errors,results,workflows}
+    """
+    if body.get("format") != "comfyui-console-workflows-export":
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "无法识别的工作流导出文件（需要本平台导出的 JSON）")
+    items = body.get("workflows")
+    if not isinstance(items, list):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "导出文件缺少 workflows 数组")
+    results: list[dict] = []
+    existing = {(w.name, w.media_type) for w in db.query(Workflow).filter(Workflow.status == "active").all()}
+    for raw in items:
+        if not isinstance(raw, dict) or not raw.get("name"):
+            results.append({"name": raw.get("name") if isinstance(raw, dict) else None, "status": "error", "error": "缺少工作流名称"})
+            continue
+        media_type = raw.get("media_type") or "image"
+        name = str(raw["name"]).strip()
+        if (name, media_type) in existing:
+            results.append({"name": name, "status": "skipped", "reason": "同名工作流已存在"})
+            continue
+        try:
+            versions = raw.get("versions") or []
+            if not versions:
+                raise ValueError("没有可导入的版本")
+            generation_type_id: int | None = raw.get("generation_type_id")
+            gt_reason = None
+            if generation_type_id is not None:
+                gt = db.get(GenerationType, generation_type_id)
+                if not gt:
+                    generation_type_id = None
+                    gt_reason = "原生成类型不存在（可稍后在生成类型设置里重新归属）"
+                elif gt.media_type != media_type:
+                    generation_type_id = None
+                    gt_reason = "原生成类型媒体类型不一致（可稍后重新归属）"
+            wf = workflow_service.create_workflow(
+                db,
+                WorkflowCreateIn(
+                    name=name,
+                    description=raw.get("description") or "",
+                    media_type=media_type,
+                    generation_type_id=generation_type_id,
+                    tags=raw.get("tags") or [],
+                ),
+                user.id,
+            )
+            chosen_version = None
+            for v in versions:
+                if not isinstance(v, dict) or not v.get("api_json"):
+                    continue
+                created_v = workflow_service.add_version(
+                    db,
+                    wf.id,
+                    WorkflowVersionIn(
+                        ui_json=v.get("ui_json"),
+                        api_json=v["api_json"],
+                        param_schema=v.get("param_schema") or [],
+                        output_mapping=v.get("output_mapping") or {},
+                        text_output_config=v.get("text_output_config") or None,
+                    ),
+                )
+                if v.get("current", False):
+                    chosen_version = created_v.id
+            # 导出的 current 标记优先：把标记版本重新设为 current（add_version 逐个会覆盖 current_version_id）
+            marked = [v for v in versions if v.get("current")]
+            if marked and wf.current_version_id:
+                target = marked[-1]
+                match = next(
+                    (row for row in db.query(WorkflowVersion).filter(WorkflowVersion.workflow_id == wf.id).all()
+                     if row.version == target.get("version")),
+                    None,
+                )
+                if match:
+                    wf.current_version_id = match.id
+                    db.commit()
+            existing.add((name, media_type))
+            results.append({
+                "name": name,
+                "workflow_id": wf.id,
+                "status": "created",
+                "versions": len(versions),
+                "note": gt_reason or ("生成类型归属已保留" if generation_type_id is not None else None),
+            })
+        except ValueError as exc:
+            db.rollback()
+            results.append({"name": name, "status": "skipped", "reason": str(exc)})
+        except Exception as exc:  # noqa: BLE001
+            db.rollback()
+            results.append({"name": name, "status": "error", "error": str(exc)[:200]})
+    created_rows = []
+    for r in results:
+        wid = r.get("workflow_id")
+        if wid:
+            wf = db.get(Workflow, wid)
+            if wf:
+                created_rows.append(WorkflowOut.model_validate(wf))
+    return {
+        "total": len(results),
+        "created": sum(1 for r in results if r.get("status") == "created"),
+        "skipped": sum(1 for r in results if r.get("status") == "skipped"),
+        "errors": sum(1 for r in results if r.get("status") == "error"),
+        "results": results,
+        "workflows": created_rows,
+    }
+
+
+@router.post("/parse", response_model=None)
 
 
 @router.post("/parse", response_model=None)
