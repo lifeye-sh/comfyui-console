@@ -6,7 +6,7 @@ ComfyUI Console 是一个面向本地或远程 ComfyUI 节点的统一 AI 内容
 
 V2 媒体工作台使用石墨灰界面、统一线性 SVG 图标，以及摄影和产品截图封面。V1 与 V2 共用认证、任务、素材和工作流数据。角色图库作为独立子项目随 Console 启动，通过同一域名访问。
 
-**本机入口**　[媒体工作台](http://localhost/v2) · [角色合成台](http://localhost/gallery/studio) · [图库任务中心](http://localhost/v2/tasks?source=gallery) · [Docker 部署](#快速部署docker-compose)
+**本机入口**　[媒体工作台](http://localhost/v2) · [自由画布](http://localhost/v2/canvas) · [角色合成台](http://localhost/gallery/studio) · [图库任务中心](http://localhost/v2/tasks?source=gallery) · [Docker 部署](#快速部署docker-compose)
 
 ## v0.3.0 · 自由画布（2026-11-24）
 
@@ -14,6 +14,29 @@ V2 媒体工作台使用石墨灰界面、统一线性 SVG 图标，以及摄影
 - 框选后可对齐、等距分布或创建副本。同一浏览器标签页支持跨画布复制和粘贴，保留选区内部的连线。
 - 删除节点后可撤销，恢复原节点、端口与连线。生成任务在节点删除期间完成时，撤销后会补回产物。
 - 部署前备份数据库，使用新后端镜像运行 `docker compose run --rm --no-deps backend alembic upgrade head`，然后更新前后端容器。
+
+## 使用自由画布
+
+登录后打开 `/v2/canvas`。画布支持素材节点、生成节点和便签，可组织参考素材、工作流输入与生成结果。
+
+- **节点尺寸**　节点可按内容自适应，也可通过边框手柄手动调整。需要重新适配内容时，使用节点的自适应按钮。
+- **选择与整理**　使用框选选择多个节点，通过选区操作栏对齐、等距分布、复制或删除。节点搜索和标签可用于定位与管理内容。
+- **复制与粘贴**　在同一浏览器标签页内可跨画布复制节点，选区内部连线会一并保留。
+- **保存与恢复**　通过画布保存状态确认同步结果。连接中断时可保存本机草稿，重新连接后处理同步。同一字段发生并发修改时，使用“处理冲突”选择保留的版本，也可通过“其他页面草稿”恢复未同步内容。
+- **删除与撤销**　撤销删除会恢复原节点及其连线。删除期间完成的生成任务，在恢复节点后补回产物。任务回执按任务标识去重，减少刷新或重复回执导致的重复节点。
+
+桌面端快捷键在画布获得焦点时生效，文本输入框使用自身的编辑快捷键。macOS 使用 Command 替代 Ctrl。
+
+| 操作 | 快捷键 |
+| --- | --- |
+| 全选节点 | Ctrl+A |
+| 复制 / 粘贴节点 | Ctrl+C / Ctrl+V |
+| 创建选区副本 | Ctrl+D |
+| 撤销 | Ctrl+Z |
+| 重做 | Ctrl+Shift+Z 或 Ctrl+Y |
+| 删除选区 | Delete 或 Backspace |
+
+本机草稿依赖浏览器存储。离线页面缓存需先在线访问，使用 localhost 或 HTTPS。节点复制缓冲和操作历史属于当前页面会话。
 
 ## v0.2.0 · 本机正式版（2026-11-03）
 
@@ -161,19 +184,20 @@ V2 媒体工作台使用石墨灰界面、统一线性 SVG 图标，以及摄影
 
 ### 数据库升级
 
-升级已有部署前先备份 `backend/data`，再执行：
+本地 SQLite 部署升级前先备份数据库文件及素材目录，再执行以下命令。Docker PostgreSQL 部署使用下文的备份与升级步骤。
 
 ```bash
 cd backend
 alembic upgrade head
 ```
 
-当前新增迁移包括：
+相关迁移包括：
 
 - `0033_phase1_timestamp_defaults`：补齐第一阶段 ORM 插入所需的服务器时间默认值。
 - `0034_director_take_scopes`：按首帧、尾帧、关键帧和视频范围维护独立候选。
 - `0035_structured_drama_imports`：增加三文档分阶段导入记录和关联数据。
 - `0036_resource_size_bigint` 至 `0038_gallery_task_request`：扩展素材文件大小字段、保留历史图库引用，并为图库任务增加请求去重键。
+- `0042_canvas_node_undo` 增加节点与连线删除记录、待恢复任务产物记录，支持删除撤销时复用原有 ID。
 
 禁止只替换代码而跳过迁移，否则会出现 `no such column` 或 `no such table`。
 
@@ -183,7 +207,7 @@ alembic upgrade head
 | --- | --- |
 | 前端 | Vue 3、TypeScript、Vite、Vue Router、Pinia、Naive UI、Tailwind CSS |
 | 后端 | Python 3.11+、FastAPI、SQLAlchemy 2、Pydantic、HTTPX、WebSocket |
-| 数据库 | SQLite（默认），可扩展 PostgreSQL |
+| 数据库 | Docker Compose 使用 PostgreSQL 18，本地开发可使用 SQLite |
 | 文件存储 | 本地文件系统 `backend/data/resources` |
 | 媒体处理 | Pillow、FFmpeg/FFprobe |
 | 部署 | Docker、Docker Compose、Nginx |
@@ -297,12 +321,15 @@ python -c "import secrets; print(secrets.token_urlsafe(48))"
 
 注意：`docker-compose.yml` 会只读挂载 `backend/.env`，因此该文件必须存在。
 
+Compose 通过环境变量将数据库连接设置为 `postgresql+psycopg://comfy:comfy@db:5432/comfyui_console`，优先于上述 SQLite 示例配置。PostgreSQL 数据保存在 `pg-data` 命名卷中，素材保存在宿主机 `backend/data/resources`。生产部署需设置数据库密码，并同步调整 Compose 中的连接信息。
+
 ### 4. 构建并启动
 
 在项目根目录执行：
 
 ```bash
 docker compose build
+docker compose up -d --wait db
 docker compose run --rm --no-deps backend alembic upgrade head
 docker compose up -d
 ```
@@ -344,7 +371,32 @@ docker compose start
 docker compose down
 ```
 
-不要在未备份的情况下删除 `backend/data`，该目录包含数据库和素材文件。
+PostgreSQL 数据由 `pg-data` 命名卷持久化，素材由 `backend/data` 绑定目录持久化。备份需要同时覆盖数据库与素材。
+
+### 7. 更新已有 Docker 部署
+
+以下命令适用于仓库默认的 PostgreSQL 服务、账号和数据库名称。建议在生成任务完成后安排升级，备份素材目录并创建数据库备份。备份文件名应每次使用新的时间标记。
+
+```bash
+docker compose exec -T db pg_dump -U comfy -d comfyui_console -Fc -f /tmp/console-before-upgrade.dump
+docker compose cp db:/tmp/console-before-upgrade.dump ../console-before-upgrade-YYYYMMDD-HHMM.dump
+docker compose exec -T db pg_restore --file=/dev/null /tmp/console-before-upgrade.dump
+```
+
+确认备份已复制到宿主机且可读取后，在项目根目录更新代码并部署。
+
+```bash
+git pull --ff-only
+docker compose build backend frontend
+docker compose run --rm --no-deps backend alembic upgrade head
+docker compose up -d --no-deps --no-build backend frontend
+docker compose exec -T backend alembic current
+docker compose ps
+```
+
+v0.3.0 对应迁移 `0042_canvas_node_undo`。访问 `http://localhost:8000/health` 核对版本，再登录 `http://localhost/v2/canvas` 检查节点尺寸、保存状态和刷新后的内容。角色图库有代码更新时，可另外构建并更新 `pose-gallery` 服务。
+
+数据库备份包含业务数据，应放在仓库外的受控位置。恢复时使用 PostgreSQL 逻辑备份及对应的素材备份。`0042` 的降级脚本会清理已删除的节点与连线记录，回退前需要评估这些历史数据。
 
 ## 首次登录和初始化
 
