@@ -30,11 +30,13 @@ function downloadBlob(blob: Blob, filename: string) {
 async function exportWorkflows() {
   exporting.value = true
   try {
-    const data = await workflowApi.exportAll()
-    const ts = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
-    const fname = `workflows-export-${ts}.json`
-    downloadBlob(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }), fname)
-    message.success(`已导出 ${data.count} 个工作流：${fname}`)
+    // 逐文件打包：每个工作流一个目录（workflow.json + versions/），zip 下载
+    const resp = await workflowApi.exportZip()
+    const header = resp.headers?.['x-backup-filename'] || resp.headers?.['content-disposition'] || ''
+    const m = /filename="?([^";]+)"?/.exec(String(header))
+    const fname = m?.[1] || `workflows-export-${new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)}.zip`
+    downloadBlob(resp.data as Blob, fname)
+    message.success(`已导出工作流包：${fname}（每个工作流一个文件夹，含全部版本）`)
   } catch (e: any) {
     message.error('导出失败：' + (e.response?.data?.message || e.message))
   } finally {

@@ -630,6 +630,8 @@ export const workflowApi = {
       count: number
       workflows: Array<any>
     }),
+  exportZip: (params?: { workflow_id?: number; media_type?: string }) =>
+    http.get('/workflows/export_zip', { params, responseType: 'blob', timeout: 600000 }),
   importAll: (body: any) =>
     http.post('/workflows/import', body).then((r) => r.data as {
       total: number

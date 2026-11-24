@@ -1,9 +1,13 @@
 """工作流路由 /api/v1/workflows。"""
 from __future__ import annotations
 
+import io
+import json
+import re
+import zipfile
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Response, status
 
 from app.core.deps import CurrentUser, DBSession
 from app.comfy.formats import NODE_TYPE_RULES, match_input_field, parse_api_json, title_matches_parameter
@@ -16,6 +20,16 @@ router = APIRouter(prefix="/workflows", tags=["workflows"])
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _sanitize_name(name: str) -> str:
+    """Windows 安全目录名：去非法字符与结尾点空格，保留字加前缀，空值兜底。"""
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]', "_", name).strip(" .")
+    if not cleaned:
+        cleaned = "workflow"
+    if re.fullmatch(r"(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])", cleaned):
+        cleaned = f"_{cleaned}"
+    return cleaned[:80] or "workflow"
 
 
 def _export_one(db, w: Workflow) -> dict:
@@ -59,6 +73,7 @@ def export_workflows(
     """导出工作流：默认全部（active），可用 workflow_id 导出单个，media_type 过滤。
 
     返回 JSON 供用户保存为 .json 文件；同文件可通过 POST /workflows/import 回灌。
+    逐文件导出走 GET /export_zip（每个工作流一个 JSON + 版本子目录，打包 zip）。
     """
     q = db.query(Workflow).filter(Workflow.status == "active")
     if workflow_id:
@@ -72,6 +87,71 @@ def export_workflows(
         "count": len(workflows),
         "workflows": [_export_one(db, w) for w in workflows],
     }
+
+
+@router.get("/export_zip")
+def export_workflows_zip(
+    user: CurrentUser,
+    db: DBSession,
+    workflow_id: int | None = None,
+    media_type: str | None = None,
+) -> Response:
+    """逐文件导出：每个工作流一个目录 {name}/，内含 workflow.json + versions/v{no}.api.json + v{no}.ui.json，打包 zip 下载。
+
+    文件名做系统级清洗（Windows 保留字/非法字符），重名追加 -2/-3；media_type 过滤与 /export 相同。
+    """
+    q = db.query(Workflow).filter(Workflow.status == "active")
+    if workflow_id:
+        q = q.filter(Workflow.id == workflow_id)
+    if media_type:
+        q = q.filter(Workflow.media_type == media_type)
+    workflows = q.order_by(Workflow.id.asc()).all()
+    if not workflows:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "没有可导出的工作流")
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        used_dirs: set[str] = set()
+        for w in workflows:
+            base = _sanitize_name(str(w.name))
+            directory = base
+            suffix = 2
+            while directory in used_dirs:
+                directory = f"{base}-{suffix}"  # 同名工作流目录去重
+                suffix += 1
+            used_dirs.add(directory)
+            exported = _export_one(db, w)
+            current_version_id = exported.get("current_version_id")
+            meta = {k: exported[k] for k in exported if k != "versions"}
+            meta["version_count"] = len(exported.get("versions") or [])
+            zf.writestr(f"{directory}/workflow.json", json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+            for v in exported.get("versions") or []:
+                vdir = f"{directory}/versions"
+                zf.writestr(f"{vdir}/v{v['version']}.api.json", json.dumps(v.get("api_json"), ensure_ascii=False, indent=2) + "\n")
+                if v.get("ui_json") is not None:
+                    zf.writestr(f"{vdir}/v{v['version']}.ui.json", json.dumps(v.get("ui_json"), ensure_ascii=False, indent=2) + "\n")
+                for tail, key in (("params", "param_schema"), ("output_mapping", "output_mapping"), ("text_output", "text_output_config")):
+                    if v.get(key):
+                        zf.writestr(f"{vdir}/v{v['version']}.{tail}.json", json.dumps(v.get(key), ensure_ascii=False, indent=2) + "\n")
+                if v.get("version") == current_version_id:
+                    zf.writestr(f"{vdir}/v{v['version']}.CURRENT.txt", "当前生效版本\n")
+        manifest = {
+            "format": "comfyui-console-workflows-export-zip",
+            "exported_at": _now_iso(),
+            "count": len(workflows),
+            "workflows": [{"name": str(w.name), "media_type": w.media_type, "versions": db.query(WorkflowVersion).filter(WorkflowVersion.workflow_id == w.id).count()} for w in workflows],
+        }
+        zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+    filename = f"workflows-export-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.zip"
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Backup-Filename": filename,
+            "Access-Control-Expose-Headers": "X-Backup-Filename, Content-Disposition",
+        },
+    )
 
 
 @router.post("/import", status_code=201)
