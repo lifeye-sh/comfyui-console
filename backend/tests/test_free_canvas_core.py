@@ -100,6 +100,67 @@ def test_board_crud_roundtrip_with_flag(monkey_patch_canvas_enabled: None) -> No
     assert gone.status_code == 404
 
 
+def test_new_nodes_at_same_position_keep_identity_after_resize_and_retry(monkey_patch_canvas_enabled: None) -> None:
+    headers = _headers()
+    project_id, _ = _quick_project()
+    board = client.post(f"/api/v2/free-canvas/projects/{project_id}/boards", json={}, headers=headers).json()
+    url = f"/api/v2/free-canvas/boards/{board['id']}"
+    nodes = [
+        {"id": -1, "kind": "content", "payload": {"canvas_client_id": "first"}},
+        {"id": -2, "kind": "note", "payload": {"canvas_client_id": "second"}},
+    ]
+    saved = client.post(url + "/delta", headers=headers, json={
+        "lock_version": board["lock_version"], "upsert_nodes": nodes,
+        "upsert_edges": [{"from_node_id": -1, "to_node_id": -2}],
+    })
+    assert saved.status_code == 200, saved.text
+    graph = saved.json()
+    ids = {n["payload"]["canvas_client_id"]: n["id"] for n in graph["nodes"]}
+    nodes[1].update(pos_x=30, width=340, height=250)
+    nodes[1]["payload"].update(width=340, height=250)
+    updated = client.post(url + "/delta", headers=headers, json={
+        "lock_version": graph["lock_version"], "upsert_nodes": nodes,
+        "upsert_edges": [{"from_node_id": -1, "to_node_id": -2}],
+    })
+    assert updated.status_code == 200, updated.text
+    for _ in range(2):
+        graph = client.get(url, headers=headers).json()
+        assert len(graph["nodes"]) == 2
+        assert [(e["from_node_id"], e["to_node_id"]) for e in graph["edges"]] == [(ids["first"], ids["second"])]
+        note = next(n for n in graph["nodes"] if n["id"] == ids["second"])
+        assert (note["pos_x"], note["width"], note["height"]) == (30, 340, 250)
+        assert (note["payload"]["width"], note["payload"]["height"]) == (340, 250)
+
+
+def test_archived_nodes_and_wires_restore_only_on_their_board(monkey_patch_canvas_enabled: None) -> None:
+    headers = _headers()
+    project, _ = _quick_project()
+    def board_url():
+        board = client.post(f"/api/v2/free-canvas/projects/{project}/boards", headers=headers, json={}).json()
+        return f"/api/v2/free-canvas/boards/{board['id']}/delta"
+    url, other = board_url(), board_url()
+    label_url = f"/api/v2/free-canvas/projects/{project}/labels"
+    label_id = client.post(label_url, headers=headers, json={"name": "removed during undo"}).json()["id"]
+    originals = [{"id": -1, "kind": "note", "label_ids": [label_id], "payload": {"canvas_client_id": "v3-a", "text": "keep"}},
+                 {"id": -2, "kind": "generator", "payload": {"canvas_client_id": "v3-b"}}]
+    graph = client.post(url, headers=headers, json={"upsert_nodes": originals,
+        "upsert_edges": [{"from_node_id": -1, "to_node_id": -2, "to_port": "wf:3:0"}]}).json()
+    first = next(n for n in graph["nodes"] if n["kind"] == "note")
+    edge = graph["edges"][0]
+    hidden = client.post(url, headers=headers, json={"remove_node_ids": [first["id"]]}).json()
+    assert len(hidden["nodes"]) == 1 and hidden["edges"] == []
+    assert client.delete(f"{label_url}/{label_id}", headers=headers).status_code == 204
+    assert client.post(url, headers=headers, json={"upsert_nodes": [originals[0]]}).status_code == 409
+    assert client.post(other, headers=headers, json={"upsert_nodes": [{**first, "restore": True}]}).status_code == 409
+    undo = {"upsert_nodes": [{**originals[0], "restore": True}], "upsert_edges": [edge]}
+    for _ in range(2):
+        result = client.post(url, headers=headers, json=undo)
+        assert result.status_code == 200, result.text
+        assert {n["id"] for n in result.json()["nodes"]} == {n["id"] for n in graph["nodes"]}
+        assert next(n for n in result.json()["nodes"] if n["id"] == first["id"])["label_ids"] == []
+        assert result.json()["edges"] == [edge]
+
+
 def test_label_create_and_duplicate_rejected(monkey_patch_canvas_enabled: None) -> None:
     headers = _headers()
     project_id, _ = _quick_project()
@@ -164,6 +225,73 @@ def _setup_board_with_workflow(monkey_patch_canvas_enabled: None) -> tuple[int, 
     ).json()
     node_id = delta["nodes"][0]["id"]
     return project_id, int(board["id"]), int(node_id), version_id
+
+
+def test_media_slots_preserve_legacy_inputs_and_swap_queued_frames(monkey_patch_canvas_enabled: None) -> None:
+    from app.models import Resource, Task, WorkflowVersion
+
+    _, board_id, generator_id, version_id = _setup_board_with_workflow(monkey_patch_canvas_enabled)
+    headers = _headers()
+    url = f"/api/v2/free-canvas/boards/{board_id}"
+    with engine_session() as db:
+        version = db.get(WorkflowVersion, version_id)
+        # Schema index differs from display order; port identity must still match.
+        version.param_schema = [
+            {"type": "textarea", "key": "prompt"},
+            {"type": "image", "key": "last", "label": "尾帧", "required": True, "media_order": 2},
+            {"type": "image", "key": "first", "label": "首帧", "required": True, "media_order": 1},
+        ]
+        resources = [Resource(owner_id=_admin_id(), media_type="image", direction="input",
+                              filename=name, mime="image/png", size=1, sha256=name,
+                              storage_key=name, visibility="private", meta={})
+                     for name in ("canvas-slot-a.png", "canvas-slot-b.png")]
+        db.add_all(resources)
+        db.commit()
+        rids = [r.id for r in resources]
+
+    def save(body: dict) -> dict:
+        response = client.post(url + "/delta", headers=headers, json=body)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def run_inputs() -> tuple[int, int]:
+        response = client.post(url + "/run", headers=headers, json={"node_ids": [generator_id]})
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["submitted"] == 1
+        with engine_session() as db:
+            task = db.get(Task, result["results"][0]["task_id"])
+            return (task.params["first"], task.params["last"])
+
+    graph = save({"upsert_nodes": [
+        {"kind": "content", "payload": {"resource_id": rid, "media_type": "image"}} for rid in rids
+    ]})
+    old_generator = next(n for n in graph["nodes"] if n["id"] == generator_id)
+    assert old_generator["payload"]["workflow_id"] > 0
+    with engine_session() as db:
+        from app.models import FreeCanvasNode
+        assert "workflow_id" not in db.get(FreeCanvasNode, generator_id).payload
+    sources = {n["payload"]["resource_id"]: n["id"] for n in graph["nodes"] if n["kind"] == "content"}
+    graph = save({"upsert_edges": [
+        {"from_node_id": sources[rid], "to_node_id": generator_id} for rid in rids
+    ]})
+    assert run_inputs() == tuple(rids)
+    graph = save({
+        "remove_edge_ids": [e["id"] for e in graph["edges"]],
+        "upsert_edges": [
+            {"from_node_id": sources[rids[0]], "to_node_id": generator_id, "to_port": f"wf:{version_id}:1"},
+            {"from_node_id": sources[rids[1]], "to_node_id": generator_id, "to_port": f"wf:{version_id}:2"},
+        ],
+    })
+    assert run_inputs() == tuple(reversed(rids))
+    # A named tail binding reserves its resource before generic legacy allocation.
+    head = next(e for e in graph["edges"] if e["to_port"].endswith(":2"))
+    save({"upsert_edges": [{**head, "to_port": "in"}]})
+    assert run_inputs() == tuple(reversed(rids))
+    save({"upsert_edges": [{**head, "to_port": f"wf:{version_id + 1}:2"}]})
+    stale = client.post(url + "/run", headers=headers, json={"node_ids": [generator_id]})
+    assert stale.status_code == 422 and "旧工作流" in stale.text
+
 
 
 def test_run_requires_canvas_enabled() -> None:
@@ -247,8 +375,10 @@ def test_run_board_lifecycle(monkey_patch_canvas_enabled: None) -> None:
     assert flagged["ok"] is False and "工作流" in flagged["error"]
 
 
-def test_output_writeback_on_completed(monkey_patch_canvas_enabled: None) -> None:
+def test_output_writeback_on_completed(monkey_patch_canvas_enabled: None, caplog, monkeypatch) -> None:
     import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
 
     headers = _headers()
     project_id, board_id, node_id, version_id = _setup_board_with_workflow(monkey_patch_canvas_enabled)
@@ -274,8 +404,9 @@ def test_output_writeback_on_completed(monkey_patch_canvas_enabled: None) -> Non
         db.execute(
             sql_text(
                 "INSERT INTO task_resources (task_id, resource_id, role) "
-                f"VALUES ({task_id}, {resource_id}, 'output')"
-            )
+                "VALUES (:task, :resource, 'output'), (:task, :resource, 'output')"
+            ),
+            {"task": task_id, "resource": resource_id},
         )
         db.execute(sql_text(f"UPDATE tasks SET status = 'SUCCESS' WHERE id = {task_id}"))
         db.commit()
@@ -283,11 +414,34 @@ def test_output_writeback_on_completed(monkey_patch_canvas_enabled: None) -> Non
     # 直接触发事件订阅入口（与 dispatcher 的 completed 事件同构）
     from app.short_drama import free_canvas_run
 
-    asyncio.run(
-        free_canvas_run._on_task_event(
-            {"task_id": task_id, "type": "completed", "progress": 100, "payload": {"resource_id": resource_id}, "owner_id": 1}
+    receipts = []
+    async def capture_receipt(task, event, progress, payload, *, owner_id):
+        assert (task, event, progress, owner_id) == (task_id, "canvas_outputs", 100, _admin_id())
+        # Read from another session at the instant the browser would receive the event.
+        from app.models import FreeCanvasNode, FreeCanvasEdge
+        with engine_session() as check:
+            for n in payload["nodes"]:
+                assert check.get(FreeCanvasNode, n["id"]).board_id == board_id
+            for e in payload["edges"]:
+                assert check.get(FreeCanvasEdge, e["id"]).from_node_id == node_id
+        receipts.append(payload)
+    monkeypatch.setattr("app.core.events.publish_task_event", capture_receipt)
+
+    start = Barrier(2)
+
+    def deliver_completed() -> None:
+        start.wait(timeout=10)
+        asyncio.run(
+            free_canvas_run._on_task_event(
+                {"task_id": task_id, "type": "completed", "progress": 100, "payload": {"resource_id": resource_id}, "owner_id": 1}
+            )
         )
-    )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        deliveries = [pool.submit(deliver_completed) for _ in range(2)]
+        for delivery in deliveries:
+            delivery.result(timeout=20)
+    assert "free-canvas output writeback failed" not in caplog.text
     board = client.get(f"/api/v2/free-canvas/boards/{board_id}", headers=headers).json()
     generator = next(n for n in board["nodes"] if n["id"] == node_id)
     assert generator["payload"]["run"]["status"] == "SUCCESS"
@@ -306,7 +460,85 @@ def test_output_writeback_on_completed(monkey_patch_canvas_enabled: None) -> Non
     )
     board2 = client.get(f"/api/v2/free-canvas/boards/{board_id}", headers=headers).json()
     out2 = [n for n in board2["nodes"] if n["kind"] == "content" and n["payload"].get("source") == "run_output"]
-    assert len(out2) == 1
+    assert [n["id"] for n in out2] == [out_nodes[0]["id"]]
+    assert board2["edges"] == board["edges"]
+    assert len(board2["edges"]) == 1
+    assert board2["lock_version"] == board["lock_version"]
+
+
+    assert len(receipts) == 3
+    for receipt in receipts:
+        assert (receipt["board_id"], receipt["node_id"], receipt["task_id"]) == (board_id, node_id, task_id)
+        assert [n["id"] for n in receipt["nodes"]] == [out_nodes[0]["id"]]
+        assert receipt["edges"] == board["edges"]
+
+    # A delayed duplicate must respect an intentional deletion.
+    deleted = client.post(f"/api/v2/free-canvas/boards/{board_id}/delta", headers=headers, json={
+        "lock_version": board2["lock_version"], "remove_node_ids": [out_nodes[0]["id"]],
+    })
+    assert deleted.status_code == 200, deleted.text
+    asyncio.run(free_canvas_run._on_task_event({"task_id": task_id, "type": "completed", "payload": {}}))
+    assert receipts[-1]["nodes"] == []
+    assert receipts[-1]["edges"] == []
+
+
+def test_completion_during_deletion_is_delivered_on_undo(monkey_patch_canvas_enabled: None) -> None:
+    import asyncio
+    from sqlalchemy import select
+    from app.models import Resource, Task, TaskResource
+    from app.short_drama.free_canvas_run import _on_task_event
+
+    _, board_id, node_id, _ = _setup_board_with_workflow(monkey_patch_canvas_enabled)
+    url = f"/api/v2/free-canvas/boards/{board_id}"
+    headers = _headers()
+    task_id = client.post(url + "/run", headers=headers, json={"node_ids": [node_id]}).json()["results"][0]["task_id"]
+    snapshot = next(n for n in client.get(url, headers=headers).json()["nodes"] if n["id"] == node_id)
+    assert client.post(url + "/delta", headers=headers, json={"remove_node_ids": [node_id]}).status_code == 200
+    with engine_session() as db:
+        resource = Resource(owner_id=_admin_id(), media_type="image", direction="output", filename="held.png",
+                            mime="image/png", size=3, sha256="held-v3", storage_key="unused/held.png", visibility="private")
+        db.add(resource)
+        db.flush()
+        resource_id = resource.id
+        db.add(TaskResource(task_id=task_id, resource_id=resource.id, role="output"))
+        db.get(Task, task_id).status = "SUCCESS"
+        db.commit()
+    completed = {"task_id": task_id, "type": "completed"}
+    for _ in range(2):
+        asyncio.run(_on_task_event(completed))
+    hidden = client.get(url, headers=headers).json()
+    assert all(n["id"] != node_id and n["payload"].get("run_task_id") != task_id for n in hidden["nodes"])
+    response = client.post(url + "/delta", headers=headers, json={"lock_version": hidden["lock_version"],
+                           "upsert_nodes": [{**snapshot, "restore": True}]})
+    assert response.status_code == 200, response.text
+    restored = response.json()
+    generator = next(n for n in restored["nodes"] if n["id"] == node_id)
+    assert generator["payload"]["run"]["status"] == "SUCCESS"
+    outputs = [n for n in restored["nodes"] if n["payload"].get("run_task_id") == task_id]
+    assert [n["payload"]["resource_id"] for n in outputs] == [resource_id]
+    assert any(e["from_node_id"] == node_id and e["to_node_id"] == outputs[0]["id"] for e in restored["edges"])
+    asyncio.run(_on_task_event(completed))
+    assert client.get(url, headers=headers).json() == restored
+    with engine_session() as db:
+        assert list(db.scalars(select(Task.id).where(Task.batch_id == generator["payload"]["run"]["batch_id"]))) == [task_id]
+
+
+def test_run_checks_saved_revision_before_creating_any_task(monkey_patch_canvas_enabled: None) -> None:
+    from app.models import Batch
+    _, board_id, node_id, _ = _setup_board_with_workflow(monkey_patch_canvas_enabled)
+    headers = _headers()
+    url = f"/api/v2/free-canvas/boards/{board_id}"
+    version = client.get(url, headers=headers).json()["lock_version"]
+    with engine_session() as db:
+        before = db.query(Batch).count()
+    old = client.post(url + "/run", json={"node_ids": [node_id], "lock_version": version - 1}, headers=headers)
+    assert old.status_code == 409
+    with engine_session() as db:
+        assert db.query(Batch).count() == before
+    submitted = client.post(url + "/run", json={"node_ids": [node_id], "lock_version": version}, headers=headers)
+    assert submitted.status_code == 200, submitted.text
+    assert submitted.json()["base_version"] == version
+    assert submitted.json()["lock_version"] == version + 1
 
 
 # ---- helpers ----

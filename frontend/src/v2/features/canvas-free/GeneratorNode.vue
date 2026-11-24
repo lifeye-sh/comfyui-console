@@ -2,22 +2,36 @@
 // 生成节点：绑定系统工作流库的本地工作流版本 + 提示词 + 参数面板 → Run 提交平台队列。
 // 参数面板（RFC §13 / m02562 反馈）：选定工作流后拉取 param_schema，
 // 渲染可编辑参数（size/int/float/bool/select/text）；媒体参数由画布连线自动填充（只读显示）。
-import { computed, inject, onUpdated, ref, watch } from 'vue'
+import { computed, inject, onBeforeUnmount, ref, watch } from 'vue'
 import { Handle, Position, useVueFlow } from '@vue-flow/core'
 import { NodeResizer } from '@vue-flow/node-resizer'
 import { taskApi, workflowApi } from '@/api/modules'
+import MediaInputSlots from './MediaInputSlots.vue'
+import AutoSizeButton from './AutoSizeButton.vue'
+import { useNodeSize } from './useNodeSize'
 import { CANVAS_API_KEY, type CanvasNodeData } from './context'
 
 const props = defineProps<{ id: string; data: CanvasNodeData; selected?: boolean }>()
 const api = inject(CANVAS_API_KEY)!
-const { findNode } = useVueFlow()
+const { sizeStyle, onResizing, onResizeEnd, restoreAutoSize } = useNodeSize(props, api)
+
+// Handles inside a manually sized, scrollable card move even when its wrapper size stays fixed.
+const { updateNodeInternals } = useVueFlow()
+let scrollFrame = 0
+function syncPortPositions() {
+  if (!scrollFrame) scrollFrame = requestAnimationFrame(() => {
+    scrollFrame = 0
+    updateNodeInternals([props.id])
+  })
+}
+onBeforeUnmount(() => cancelAnimationFrame(scrollFrame))
 
 /* ── 取消（m05309-2）：排队中任务直接停 ── */
 const cancelling = ref(false)
 
 async function cancelRun() {
   const taskId = Number((payload.value.run as Record<string, any> | undefined)?.task_id)
-  if (!taskId || cancelling.value) return
+  if (api.readOnly || !taskId || cancelling.value) return
   cancelling.value = true
   try {
     await taskApi.cancel(taskId)
@@ -61,6 +75,8 @@ const cancellable = computed(() =>
 type ParamSpec = Record<string, any>
 const paramSpecs = ref<ParamSpec[]>([])
 const schemaLoading = ref(false)
+const schemaUnavailable = ref(false)
+const schemaAttempt = ref(0)
 
 /** select options_from 键 → 系统设置选项（与生成页 SelectSettings 同源，settingsApi.getSelectOptions） */
 const selectSettings = ref<Record<string, { options?: Array<{ label: string; value: any }>; default_value?: any }>>({})
@@ -81,18 +97,22 @@ function sizeOptions(spec: ParamSpec): Array<{ label: string; value: any }> {
 }
 
 watch(
-  [wfId, wfVersionId],
-  async () => {
+  [wfId, wfVersionId, schemaAttempt],
+  async (_, __, onCleanup) => {
+    let current = true
+    onCleanup(() => { current = false })
     paramSpecs.value = []
+    schemaUnavailable.value = false
+    schemaLoading.value = false
     if (!wfId.value || !wfVersionId.value) return
     schemaLoading.value = true
     try {
       const detail = await workflowApi.getVersionDetail(wfId.value, wfVersionId.value)
-      paramSpecs.value = (detail?.param_schema || []) as ParamSpec[]
+      if (current) paramSpecs.value = (detail?.param_schema || []) as ParamSpec[]
     } catch {
-      paramSpecs.value = []
+      if (current) schemaUnavailable.value = true
     } finally {
-      schemaLoading.value = false
+      if (current) schemaLoading.value = false
     }
   },
   { immediate: true },
@@ -108,12 +128,6 @@ const editableSpecs = computed(() =>
     (s) => s && s.key && s.key !== 'prompt' && !['image', 'video', 'audio'].includes(String(s.type)),
   ),
 )
-const mediaSpecs = computed(() =>
-  paramSpecs.value.filter((s) => s && ['image', 'video', 'audio'].includes(String(s.type))),
-)
-
-const MEDIA_ICON: Record<string, string> = { image: '🖼', video: '🎬', audio: '♪' }
-
 function specValue(spec: ParamSpec): string {
   const v = params.value[spec.key]
   if (v === undefined || v === null || v === '') return '—'
@@ -145,139 +159,97 @@ const rows = computed(() => Math.min(6, Math.max(3, Math.ceil(prompt.value.lengt
 function onInput(ev: Event) {
   api.updatePayload(props.id, { prompt: (ev.target as HTMLTextAreaElement).value }, { silent: true })
 }
-
-/* ── 手动调整大小（m04312-2）：NodeResizer 拖拽 → payload.width/height 持久化 ── */
-
-function onResizing(ev: { params?: { width?: number; height?: number } }) {
-  const w = Math.round(Number(ev?.params?.width) || 0)
-  const h = Math.round(Number(ev?.params?.height) || 0)
-  const n: any = findNode(props.id)
-  if (!n || !w || !h) return
-  n.dimensions = { ...(n.dimensions || {}), width: w, height: h }
-  n.style = { ...(n.style || {}), width: `${w}px`, height: `${h}px` }
-}
-
-function onResizeEnd(ev: { params?: { width?: number; height?: number } }) {
-  const w = Math.round(Number(ev?.params?.width) || 0)
-  const h = Math.round(Number(ev?.params?.height) || 0)
-  if (w >= 180 || h >= 120) {
-    const n: any = findNode(props.id)
-    if (n) {
-      n.width = w || n.width
-      n.height = h || n.height
-    }
-    api.updatePayload(props.id, { width: w || undefined, height: h || undefined }, { silent: false })
-  }
-}
-
-/* 手柄错位根治（m06814-2）：生成节点内容高度随 prompt 行数/参数行数变化，
- * 把实测 DOM 尺寸同步回 vue-flow wrapper（style+dimensions），手柄基准不再漂移。 */
-const manualSize = computed(() => {
-  const w = Number(payload.value.width) || 0
-  const h = Number(payload.value.height) || 0
-  return w > 0 || h > 0 ? true : false
-})
-const el = ref<HTMLElement | null>(null)
-function syncWrapperSize() {
-  if (!el.value) return
-  const rect = el.value.getBoundingClientRect()
-  const w = Math.round(rect.width)
-  const h = Math.round(rect.height)
-  if (w < 40 || h < 40) return
-  const n: any = findNode(props.id)
-  if (!n || ((n.dimensions?.width || 0) === w && (n.dimensions?.height || 0) === h)) return
-  n.dimensions = { ...(n.dimensions || {}), width: w, height: h }
-  n.style = { ...(n.style || {}), width: `${w}px`, height: `${h}px` }
-}
-watch([params, prompt, paramSpecs, manualSize], () => { requestAnimationFrame(syncWrapperSize) }, { flush: 'post' })
-onUpdated(() => { requestAnimationFrame(syncWrapperSize) })
 </script>
 
 <template>
-  <div ref="el" class="gen-node" :data-status="run?.status || ''">
-    <NodeResizer :node-id="id" :min-width="180" :min-height="120" :is-visible="selected" :auto-scale="false" handle-class-name="fc-resize-handle" line-class-name="fc-resize-line" @resize="onResizing" @resize-end="onResizeEnd" />
-    <div class="head">
-      <span class="chip">生成</span>
-      <span v-if="runMeta" class="status" :class="runMeta.className">{{ runMeta.label }}</span>
-      <button class="del" title="删除节点" @click.stop="api.removeNode(id)">✕</button>
-    </div>
-    <button class="wf" type="button" @click.stop="api.openWorkflowPicker(id)">
-      <span v-if="wfVersionId" class="wf-on">
-        <em>🟢</em>
-        <b :title="wfName">{{ wfName || '本地工作流' }}<template v-if="wfVersionNo"> · v{{ wfVersionNo }}</template></b>
-        <i>本机</i>
-      </span>
-      <span v-else class="wf-off">未选工作流 · 点击从系统工作流库选择</span>
-      <span class="sw">切换</span>
-    </button>
-    <textarea
-      class="prompt"
-      :rows="rows"
-      :value="prompt"
-      placeholder="提示词…"
-      spellcheck="false"
-      @input="onInput"
-      @mousedown.stop
-      @keydown.stop
-    />
-    <div v-if="mediaSpecs.length" class="media-rows">
-      <div v-for="spec in mediaSpecs" :key="spec.key" class="media-row">
-        <span>{{ MEDIA_ICON[String(spec.type)] || '🖼' }} {{ spec.label || spec.key }}</span>
-        <b :class="{ filled: specValue(spec) !== '—' }">{{ specValue(spec) }}</b>
+  <div class="gen-node" :style="sizeStyle" :data-status="run?.status || ''">
+    <NodeResizer v-if="!api.readOnly" :node-id="id" :min-width="180" :min-height="120" :is-visible="selected" :auto-scale="false" handle-class-name="fc-resize-handle" line-class-name="fc-resize-line" @resize="onResizing" @resize-end="onResizeEnd" />
+    <div class="gen-fields nowheel" @scroll.passive="syncPortPositions">
+      <div class="head">
+        <span class="chip">生成</span>
+        <AutoSizeButton v-if="!api.readOnly && selected && (sizeStyle.width || sizeStyle.height)" @reset="restoreAutoSize" />
+        <span v-if="runMeta" class="status" :class="runMeta.className">{{ runMeta.label }}</span>
+        <button v-if="!api.readOnly" class="del" title="删除节点" @click.stop="api.removeNode(id)">✕</button>
       </div>
-      <small class="media-hint">媒体参数由连线自动填充（左侧接入图片/视频/音频）</small>
-    </div>
-    <div v-if="editableSpecs.length" class="params">
-      <label v-for="spec in editableSpecs" :key="spec.key" class="param-row"
-        :title="spec.help || `${spec.label || spec.key}（${spec.type}）`">
-        <span class="k">{{ spec.label || spec.key }}</span>
-        <!-- select：自带 options 或 options_from（系统设置 select-options）都给下拉 -->
-        <select
-          v-if="String(spec.type) === 'size' || (String(spec.type) === 'select' && resolveSelectOptions(spec).length)"
-          class="v" :value="specValue(spec)" @change.stop="onParamInput(spec, ($event.target as HTMLSelectElement).value)"
-          @mousedown.stop @keydown.stop>
-          <option value="">未设置</option>
-          <option v-for="opt in String(spec.type) === 'size'
-            ? sizeOptions(spec)
-            : resolveSelectOptions(spec)" :key="opt.value ?? opt" :value="opt.value ?? opt">{{ (opt.label ?? opt) }}</option>
-        </select>
-        <input v-else-if="['int', 'seed', 'float', 'slider'].includes(String(spec.type))" class="v num" type="number"
-          :min="spec.min ?? undefined" :max="spec.max ?? undefined" :step="String(spec.type) === 'int' ? '1' : '0.1'"
-          :value="params[spec.key] ?? spec.default ?? ''" placeholder="未设置"
-          @change.stop="onParamInput(spec, ($event.target as HTMLInputElement).value)" @mousedown.stop @keydown.stop />
-        <button v-else-if="String(spec.type) === 'bool'" class="v bool" type="button"
-          :class="{ on: !!params[spec.key] }"
-          @click.stop="onParamInput(spec, !params[spec.key])">{{ params[spec.key] ? '开' : '关' }}</button>
-        <input v-else class="v" type="text" :value="params[spec.key] ?? spec.default ?? ''" placeholder="未设置"
-          @change.stop="onParamInput(spec, ($event.target as HTMLInputElement).value)" @mousedown.stop @keydown.stop />
-      </label>
-    </div>
-    <div class="foot">
-      <button v-if="wfVersionId" class="run" :disabled="run?.status === 'RUNNING' || run?.status === 'PENDING' || run?.status === 'QUEUED' || run?.status === 'DISPATCHING' || run?.status === 'FINALIZING'" @click.stop="api.runNode(id)">
-        ▶ Run
+      <button class="wf" type="button" :disabled="api.readOnly" @click.stop="api.openWorkflowPicker(id)">
+        <span v-if="wfVersionId" class="wf-on">
+          <em>🟢</em>
+          <b :title="wfName">{{ wfName || '本地工作流' }}<template v-if="wfVersionNo"> · v{{ wfVersionNo }}</template></b>
+          <i>本机</i>
+        </span>
+        <span v-else class="wf-off">{{ api.readOnly ? '未选工作流' : '未选工作流 · 点击从系统工作流库选择' }}</span>
+        <span v-if="!api.readOnly" class="sw">切换</span>
       </button>
-      <span v-else class="hint">选择工作流后可 Run</span>
-      <button v-if="cancellable" type="button" class="cancel" :disabled="cancelling" title="取消排队中的任务（任务管理同一取消通道）" @click.stop="cancelRun">
-        {{ cancelling ? '取消中…' : '取消' }}
-      </button>
-      <span v-if="run?.error" class="err" :title="run.error">{{ String(run.error).slice(0, 60) }}</span>
+      <textarea
+        class="prompt"
+        :readonly="api.readOnly"
+        :rows="rows"
+        :value="prompt"
+        placeholder="提示词…"
+        spellcheck="false"
+        @input="onInput"
+        @mousedown.stop
+        @keydown.stop
+      />
+      <button v-if="schemaUnavailable" class="schema-retry nodrag" type="button" @click.stop="schemaAttempt++">无法读取工作流输入 · 重试</button>
+      <MediaInputSlots :unavailable="schemaUnavailable" :node-id="id" :schema="paramSpecs" :version="wfVersionId" :params="params" :loading="schemaLoading" />
+      <fieldset v-if="editableSpecs.length" class="params" :disabled="api.readOnly">
+        <label v-for="spec in editableSpecs" :key="spec.key" class="param-row"
+          :title="spec.help || `${spec.label || spec.key}（${spec.type}）`">
+          <span class="k">{{ spec.label || spec.key }}</span>
+          <!-- select：自带 options 或 options_from（系统设置 select-options）都给下拉 -->
+          <select
+            v-if="String(spec.type) === 'size' || (String(spec.type) === 'select' && resolveSelectOptions(spec).length)"
+            class="v" :value="specValue(spec)" @change.stop="onParamInput(spec, ($event.target as HTMLSelectElement).value)"
+            @mousedown.stop @keydown.stop>
+            <option value="">未设置</option>
+            <option v-for="opt in String(spec.type) === 'size'
+              ? sizeOptions(spec)
+              : resolveSelectOptions(spec)" :key="opt.value ?? opt" :value="opt.value ?? opt">{{ (opt.label ?? opt) }}</option>
+          </select>
+          <input v-else-if="['int', 'seed', 'float', 'slider'].includes(String(spec.type))" class="v num" type="number"
+            :min="spec.min ?? undefined" :max="spec.max ?? undefined" :step="String(spec.type) === 'int' ? '1' : '0.1'"
+            :value="params[spec.key] ?? spec.default ?? ''" placeholder="未设置"
+            @change.stop="onParamInput(spec, ($event.target as HTMLInputElement).value)" @mousedown.stop @keydown.stop />
+          <button v-else-if="String(spec.type) === 'bool'" class="v bool" type="button"
+            :class="{ on: !!params[spec.key] }"
+            @click.stop="onParamInput(spec, !params[spec.key])">{{ params[spec.key] ? '开' : '关' }}</button>
+          <input v-else class="v" type="text" :value="params[spec.key] ?? spec.default ?? ''" placeholder="未设置"
+            @change.stop="onParamInput(spec, ($event.target as HTMLInputElement).value)" @mousedown.stop @keydown.stop />
+        </label>
+      </fieldset>
+      <div class="foot">
+        <button v-if="wfVersionId && !api.readOnly" class="run" :disabled="run?.status === 'RUNNING' || run?.status === 'PENDING' || run?.status === 'QUEUED' || run?.status === 'DISPATCHING' || run?.status === 'FINALIZING'" @click.stop="api.runNode(id)">
+          ▶ Run
+        </button>
+        <span v-else-if="!api.readOnly" class="hint">选择工作流后可 Run</span>
+        <button v-if="!api.readOnly && cancellable" type="button" class="cancel" :disabled="cancelling" title="取消排队中的任务（任务管理同一取消通道）" @click.stop="cancelRun">
+          {{ cancelling ? '取消中…' : '取消' }}
+        </button>
+        <span v-if="run?.error" class="err" :title="run.error">{{ String(run.error).slice(0, 60) }}</span>
+      </div>
     </div>
-    <Handle id="in" type="target" :position="Position.Left" />
+    <Handle id="in" type="target" title="自动匹配输入" aria-label="自动匹配输入" :position="Position.Left" />
     <Handle id="out" type="source" :position="Position.Right" />
   </div>
 </template>
 
 <style scoped>
 .gen-node {
+  box-sizing: border-box;
   width: 236px;
   min-width: 180px;
   min-height: 120px;
-  overflow: hidden;
   background: var(--ws-surface);
   border: 1px solid color-mix(in srgb, var(--ws-primary) 30%, var(--ws-border));
   border-radius: 12px;
   font-size: 12px;
   transition: border-color 0.12s ease;
+}
+.gen-fields {
+  height: 100%;
+  overflow: auto;
+  border-radius: inherit;
 }
 .gen-node:hover {
   border-color: color-mix(in srgb, var(--ws-primary) 55%, var(--ws-border));
@@ -315,6 +287,9 @@ onUpdated(() => { requestAnimationFrame(syncWrapperSize) })
   align-items: center;
   gap: 6px;
   padding: 7px 9px 0;
+}
+.head .auto-size {
+  margin-left: 0;
 }
 .chip {
   padding: 2px 8px;
@@ -385,7 +360,16 @@ onUpdated(() => { requestAnimationFrame(syncWrapperSize) })
   resize: none;
 }
 
-.params { display: grid; gap: 5px; margin: 8px 9px 0; }
+@supports (field-sizing: content) {
+  .prompt {
+    field-sizing: content;
+    min-height: calc(3lh + 18px);
+    max-height: calc(6lh + 18px);
+  }
+}
+
+.schema-retry { margin: 6px 9px 0; padding: 3px 6px; font-size: 10px; color: var(--ws-text); background: var(--ws-surface-soft); border: 1px solid var(--ws-border); border-radius: 4px; cursor: pointer; }
+.params { min-width: 0; padding: 0; border: 0; display: grid; gap: 5px; margin: 8px 9px 0; }
 .param-row {
   display: grid;
   grid-template-columns: auto 1fr;
@@ -408,12 +392,6 @@ onUpdated(() => { requestAnimationFrame(syncWrapperSize) })
 .param-row .v.num { min-width: 0; }
 .param-row .v.bool { cursor: pointer; text-align: center; color: var(--ws-text-muted); }
 .param-row .v.bool.on { color: var(--ws-primary); border-color: color-mix(in srgb, var(--ws-primary) 50%, var(--ws-border)); }
-
-.media-rows { display: grid; gap: 4px; margin: 8px 9px 0; padding: 6px 8px; background: var(--ws-bg-elevated); border: 1px dashed var(--ws-border); border-radius: 7px; }
-.media-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 10px; color: var(--ws-text-muted); }
-.media-row b { font-weight: 500; white-space: nowrap; max-width: 130px; overflow: hidden; text-overflow: ellipsis; }
-.media-row b.filled { color: var(--ws-success); }
-.media-hint { color: var(--ws-text-subtle); font-size: 9px; line-height: 1.4; }
 
 .foot {
   display: flex;

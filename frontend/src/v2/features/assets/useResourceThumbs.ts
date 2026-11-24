@@ -10,7 +10,7 @@ export function useResourceThumbs(){
     if(!r.ok)throw new Error()
     return URL.createObjectURL(await r.blob())
   }
-  async function load(items:ResourceItem[]){
+  async function load(items:Pick<ResourceItem, 'id' | 'media_type'>[]){
     const gen = ++generation
     let cursor=0
     async function worker(){

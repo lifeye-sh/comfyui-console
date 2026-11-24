@@ -1,3 +1,4 @@
+import { isAxiosError } from 'axios'
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { authApi } from '@/api/modules'
@@ -17,8 +18,8 @@ export const useAuthStore = defineStore('auth', () => {
   async function fetchMe() {
     try {
       user.value = await authApi.me()
-    } catch {
-      logout()
+    } catch (error) {
+      if (isAxiosError(error) && [401, 403].includes(error.response?.status ?? 0)) logout()
     }
   }
 

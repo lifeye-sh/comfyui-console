@@ -8,6 +8,13 @@ V2 媒体工作台使用石墨灰界面、统一线性 SVG 图标，以及摄影
 
 **本机入口**　[媒体工作台](http://localhost/v2) · [角色合成台](http://localhost/gallery/studio) · [图库任务中心](http://localhost/v2/tasks?source=gallery) · [Docker 部署](#快速部署docker-compose)
 
+## v0.3.0 · 自由画布（2026-11-24）
+
+- 在[自由画布](http://localhost/v2/canvas)中可按内容调整节点大小、手动拖动尺寸，并在断网时保留草稿。多标签页编辑同一字段时可选择保留的版本。
+- 框选后可对齐、等距分布或创建副本。同一浏览器标签页支持跨画布复制和粘贴，保留选区内部的连线。
+- 删除节点后可撤销，恢复原节点、端口与连线。生成任务在节点删除期间完成时，撤销后会补回产物。
+- 部署前备份数据库，使用新后端镜像运行 `docker compose run --rm --no-deps backend alembic upgrade head`，然后更新前后端容器。
+
 ## v0.2.0 · 本机正式版（2026-11-03）
 
 - Console 与角色图库共用媒体工作台主题，可从「创作生成」打开图库合成台。
@@ -25,7 +32,7 @@ V2 媒体工作台使用石墨灰界面、统一线性 SVG 图标，以及摄影
 - 后端调度器在独立线程运行，登录和普通 API 请求不会被排队任务阻塞；管理员可在 V2“运行监控”查看心跳、节点与在途任务。
 - V2 默认仍由构建变量控制，部署时可选择只发布 V1、开放 V2，或按比例灰度开放。
 
-当前数据库迁移版本为 `0038_gallery_task_request`，用于按用户和请求标识避免重复创建图库任务。
+当前数据库迁移版本为 `0042_canvas_node_undo`。画布在撤销删除时复用原节点及连线的数据库 ID。
 
 ## 使用 AI 角色图库
 
@@ -321,7 +328,7 @@ docker compose logs -f frontend pose-gallery
 健康检查预期返回：
 
 ```json
-{"status":"ok","app":"comfyui-console","version":"0.2.0"}
+{"status":"ok","app":"comfyui-console","version":"0.3.0"}
 ```
 
 ### 6. 停止或重启
@@ -521,7 +528,7 @@ Windows PowerShell 使用 `Copy-Item .env.example .env.local`。生产回退时�
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `COMFY_CONSOLE_APP_NAME` | `comfyui-console` | 应用名称 |
-| `COMFY_CONSOLE_VERSION` | `0.2.0` | API 显示版本 |
+| `COMFY_CONSOLE_VERSION` | `0.3.0` | API 显示版本 |
 | `COMFY_CONSOLE_DEBUG` | `true` | 调试模式，生产应设为 `false` |
 | `COMFY_CONSOLE_SHORT_DRAMA_ENABLED` | `true` | V2.1 短剧模块运行开关；关闭后状态接口会通知前端回退 |
 | `COMFY_CONSOLE_STORY_WORKER_POLL_SECONDS` | `1` | 独立 Story Worker 的队列轮询间隔（秒） |

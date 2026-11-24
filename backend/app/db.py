@@ -69,6 +69,17 @@ def init_db() -> None:
             with engine.begin() as connection:
                 connection.execute(text("ALTER TABLE resources ADD COLUMN folder_id INTEGER"))
                 connection.execute(text("CREATE INDEX IF NOT EXISTS ix_resources_folder_id ON resources (folder_id)"))
+        # Old unversioned SQLite workspaces use this startup path instead of Alembic.
+        for table, additions in (
+            ("free_canvas_nodes", (("deleted_at", "DATETIME"), ("deferred_output_task_ids", "JSON"))),
+            ("free_canvas_edges", (("deleted_at", "DATETIME"),)),
+        ):
+            if inspect(engine).has_table(table):
+                columns = {column["name"] for column in inspect(engine).get_columns(table)}
+                with engine.begin() as connection:
+                    for name, data_type in additions:
+                        if name not in columns:
+                            connection.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {data_type}"))
         generation_type_columns = {column["name"] for column in inspect(engine).get_columns("generation_types")}
         if "published_config_version_id" not in generation_type_columns:
             with engine.begin() as connection:

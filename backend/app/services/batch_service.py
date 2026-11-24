@@ -38,7 +38,7 @@ def _resolve_workflow_version(db: Session, batch: Batch, task: Task) -> Optional
     return None
 
 
-def create_batch(db: Session, body: BatchCreateIn, user_id: Optional[int]) -> Batch:
+def create_batch(db: Session, body: BatchCreateIn, user_id: Optional[int], *, commit: bool = True) -> Batch:
     type_ids = {value for value in [body.generation_type_id, *(row.generation_type_id for row in body.rows)] if value is not None}
     for type_id in type_ids:
         generation_type = db.get(GenerationType, type_id)
@@ -56,7 +56,10 @@ def create_batch(db: Session, body: BatchCreateIn, user_id: Optional[int]) -> Ba
     db.flush()
     for i, row in enumerate(body.rows):
         db.add(_make_task(batch.id, i, row, user_id))
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     db.refresh(batch)
     return batch
 

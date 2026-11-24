@@ -1,33 +1,75 @@
 <script setup lang="ts">
-// 框选 Run 浮条：显示选中生成节点数 + Run 提交（100% 先入平台队列）。
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { layoutActions, type LayoutAction } from './nodeLayout'
+
 const props = defineProps<{
-  x: number
-  y: number
+  selectedCount: number
   generatorCount: number
   running: boolean
+  copyNotice: string
+  layoutReason: (action: LayoutAction) => string | undefined
 }>()
-const emit = defineEmits<{ run: []; clear: [] }>()
+const emit = defineEmits<{ run: []; clear: []; copy: []; duplicate: []; remove: []; labels: [event: MouseEvent]; align: [action: LayoutAction] }>()
+const layoutRoot = ref<HTMLElement>()
+const trigger = ref<HTMLButtonElement>()
+const layoutOpen = ref(false)
+const options = computed(() => (Object.keys(layoutActions) as LayoutAction[]).map(action => ({
+  action, label: layoutActions[action].label, reason: props.layoutReason(action),
+})))
+const hints = computed(() => [...new Set(options.value.flatMap(option => option.reason ? [option.reason] : []))])
+
+function closeLayout(returnFocus = false) {
+  layoutOpen.value = false
+  if (returnFocus) trigger.value?.focus()
+}
+function choose(action: LayoutAction) {
+  emit('align', action)
+  closeLayout(true)
+}
+function onPointerDown(event: PointerEvent) {
+  if (layoutOpen.value && event.target instanceof Node && !layoutRoot.value?.contains(event.target)) closeLayout()
+}
+function onFocusOut(event: FocusEvent) {
+  if (event.relatedTarget instanceof Node && !layoutRoot.value?.contains(event.relatedTarget)) closeLayout()
+}
+watch(() => props.selectedCount, count => { if (count < 2) closeLayout() })
+onMounted(() => document.addEventListener('pointerdown', onPointerDown))
+onBeforeUnmount(() => document.removeEventListener('pointerdown', onPointerDown))
 </script>
 
 <template>
-  <Teleport to="body">
-    <div v-if="generatorCount > 0" class="run-bar v2-theme" :style="{ left: `${x}px`, top: `${y}px` }" @mousedown.stop>
-      <span class="tip">
-        已选 <b>{{ generatorCount }}</b> 个生成节点
-        <em>无门禁 · 无审批 · 任务先入平台队列</em>
-      </span>
-      <button class="go" :disabled="running" @click="emit('run')">
-        {{ running ? '提交中…' : `▶ Run (${generatorCount})` }}
-      </button>
-      <button class="clear" title="取消选择" @click="emit('clear')">✕</button>
+  <div v-if="selectedCount > 0" class="run-bar" role="group" aria-label="已选节点操作">
+    <span role="status"><template v-if="copyNotice">{{ copyNotice }}</template><template v-else>已选 <b>{{ selectedCount }}</b> 个节点</template></span>
+    <div v-if="selectedCount > 1" ref="layoutRoot" class="layout-root" @focusout="onFocusOut" @keydown.esc.stop.prevent="closeLayout(true)">
+      <button ref="trigger" class="tag" type="button" :aria-expanded="layoutOpen" @click="layoutOpen = !layoutOpen">整理</button>
+      <div v-if="layoutOpen" class="layout-panel" role="group" aria-label="对齐与分布">
+        <button v-for="option in options" :key="option.action" type="button"
+          :disabled="!!option.reason" :title="option.reason" @click="choose(option.action)">{{ option.label }}</button>
+        <small v-for="hint in hints" :key="hint">{{ hint }}</small>
+      </div>
     </div>
-  </Teleport>
+    <button class="tag" type="button" @click="emit('labels', $event)">设置标签</button>
+    <button class="tag" type="button" title="复制节点，可在本标签页的其他画布粘贴（Ctrl / ⌘ + C）" @click="emit('copy')">复制</button>
+    <button class="tag" type="button" title="创建副本（Ctrl / ⌘ + D）" @click="emit('duplicate')">创建副本</button>
+    <button class="tag remove" type="button" title="删除所选节点（Delete）" @click="emit('remove')">删除</button>
+    <button v-if="generatorCount" class="go" type="button" :disabled="running" @click="emit('run')">
+      {{ running ? '提交中…' : `运行生成节点 (${generatorCount})` }}
+    </button>
+    <button class="clear" type="button" title="取消选择" aria-label="取消选择" @click="emit('clear')">✕</button>
+  </div>
 </template>
 
 <style scoped>
 .run-bar {
-  position: fixed;
-  z-index: 1280;
+  position: absolute;
+  z-index: 41;
+  left: 50%;
+  bottom: 78px;
+  transform: translateX(-50%);
+  max-width: calc(100% - 20px);
+  width: max-content;
+  flex-wrap: wrap;
+  justify-content: center;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -39,18 +81,44 @@ const emit = defineEmits<{ run: []; clear: [] }>()
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.5);
   font-size: 12px;
 }
-.tip {
-  display: grid;
-  gap: 1px;
-}
-.tip b {
+.run-bar b {
   color: var(--ws-primary);
 }
-.tip em {
-  color: var(--ws-text-subtle);
-  font-size: 10px;
-  font-style: normal;
+.tag {
+  padding: 5px 9px;
+  color: var(--ws-text);
+  background: var(--ws-surface-soft);
+  border: 1px solid var(--ws-border);
+  border-radius: 7px;
+  cursor: pointer;
 }
+.tag.remove { color: var(--ws-danger); }
+.layout-root { position: relative; }
+.layout-panel {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: 0;
+  display: grid;
+  grid-template-columns: repeat(2, max-content);
+  gap: 2px;
+  padding: 6px;
+  background: var(--ws-surface-strong);
+  border: 1px solid var(--ws-border);
+  border-radius: 9px;
+  box-shadow: 0 6px 22px #0005;
+}
+.layout-panel button {
+  padding: 6px 10px;
+  color: var(--ws-text);
+  font: inherit;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+}
+.layout-panel button:enabled:hover { background: var(--ws-selected); }
+.layout-panel button:disabled { color: var(--ws-text-subtle); cursor: default; }
+.layout-panel small { grid-column: 1 / -1; color: var(--ws-text-muted); text-align: center; }
 .go {
   padding: 6px 16px;
   color: var(--ws-on-primary);

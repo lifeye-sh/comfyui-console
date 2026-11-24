@@ -1,5 +1,6 @@
 let ws: WebSocket | null = null
 let reconnectTimer: number | null = null
+let previousOpenedToken: string | null = null
 let currentToken: string | null = null
 const subscribedProjects = new Set<number>()
 
@@ -56,6 +57,8 @@ export function connectWs() {
   ws = new WebSocket(`${protocol}://${location.host}/ws/events?token=${encodeURIComponent(token)}`)
 
   ws.onopen = () => {
+    if (previousOpenedToken === token) handlers.forEach(h => h({ type: 'connection.restored' }))
+    previousOpenedToken = token
     // 重连后恢复项目订阅
     for (const projectId of subscribedProjects) {
       sendRaw({ type: 'subscribe', project_id: projectId })
@@ -90,6 +93,7 @@ export function disconnectWs() {
     clearTimeout(reconnectTimer)
     reconnectTimer = null
   }
+  previousOpenedToken = null
   subscribedProjects.clear()
   ws?.close()
   ws = null

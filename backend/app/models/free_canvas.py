@@ -1,9 +1,10 @@
 # V5 自由画布模型：看板 / 节点 / 连线 / 自由标签（RFC §13.2，迁移 0040）。
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import CheckConstraint, ForeignKey, Index, Integer, JSON, String, Text
+from sqlalchemy import CheckConstraint, ForeignKey, Index, Integer, JSON, String, and_
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, TimestampMixin
@@ -30,10 +31,12 @@ class FreeCanvasBoard(Base, TimestampMixin):
     lock_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
     nodes: Mapped[List["FreeCanvasNode"]] = relationship(
-        back_populates="board", cascade="all, delete-orphan", passive_deletes=True
+        back_populates="board", cascade="all, delete-orphan", passive_deletes=True,
+        primaryjoin=lambda: and_(FreeCanvasBoard.id == FreeCanvasNode.board_id, FreeCanvasNode.deleted_at.is_(None)),
     )
     edges: Mapped[List["FreeCanvasEdge"]] = relationship(
-        back_populates="board", cascade="all, delete-orphan", passive_deletes=True
+        back_populates="board", cascade="all, delete-orphan", passive_deletes=True,
+        primaryjoin=lambda: and_(FreeCanvasBoard.id == FreeCanvasEdge.board_id, FreeCanvasEdge.deleted_at.is_(None)),
     )
 
 
@@ -61,6 +64,8 @@ class FreeCanvasNode(Base, TimestampMixin):
     # note: {text}
     payload: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     position_z: Mapped[float] = mapped_column(nullable=False, default=0.0)
+    deleted_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
+    deferred_output_task_ids: Mapped[Optional[List[int]]] = mapped_column(JSON, nullable=True)
 
     board: Mapped["FreeCanvasBoard"] = relationship(back_populates="nodes")
     labels: Mapped[List["FreeCanvasLabel"]] = relationship(
@@ -89,6 +94,7 @@ class FreeCanvasEdge(Base, TimestampMixin):
         Integer, ForeignKey("free_canvas_nodes.id", ondelete="CASCADE"), nullable=False
     )
     to_port: Mapped[str] = mapped_column(String(64), nullable=False, default="in")
+    deleted_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
 
     board: Mapped["FreeCanvasBoard"] = relationship(back_populates="edges")
 

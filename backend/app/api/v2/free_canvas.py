@@ -50,6 +50,7 @@ class LabelCreateIn(BaseModel):
 
 class NodeUpsertIn(BaseModel):
     id: int | None = None
+    restore: bool = False
     kind: str
     pos_x: float = 0.0
     pos_y: float = 0.0
@@ -142,6 +143,7 @@ def _board_payload(db: DBSession, owner_id: int, board_id: int) -> dict[str, Any
 
 
 class RunIn(BaseModel):
+    lock_version: int | None = None
     node_ids: list[int] = Field(default_factory=list)
 
 
@@ -152,8 +154,8 @@ def run_board(board_id: int, body: RunIn, user: CurrentUser, db: DBSession) -> d
     from app.short_drama import free_canvas_run
 
     try:
-        summary = free_canvas_run.run_nodes(db, user.id, board_id, body.node_ids)
-    except (svc.BoardNotFoundError, svc.ValidationError) as exc:
+        summary = free_canvas_run.run_nodes(db, user.id, board_id, body.node_ids, lock_version=body.lock_version)
+    except (svc.BoardNotFoundError, svc.BoardConflictError, svc.ValidationError) as exc:
         raise _translate(exc) from exc
     except ProjectNotFoundError as exc:
         raise _translate(exc) from exc

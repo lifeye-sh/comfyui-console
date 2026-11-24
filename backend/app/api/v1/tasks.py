@@ -1,6 +1,8 @@
 """任务路由 /api/v1/tasks。"""
 from __future__ import annotations
 
+import logging
+
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -9,6 +11,8 @@ from app.core.deps import CurrentUser, DBSession
 from app.models import Task, WorkflowVersion, Workflow
 from app.services import task_service
 from app.schemas.schemas import TaskBulkIn, TaskBulkOut, TaskEventOut, TaskExecuteIn, TaskOut
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
 
@@ -320,7 +324,19 @@ async def recheck_task(tid: int, user: CurrentUser, db: DBSession) -> dict:
 
     try:
         # 客户端及其所有请求必须始终运行在当前 ASGI 事件循环。
-        from app.short_drama.free_canvas_run import reconcile_canvas_outputs
+        from app.short_drama.free_canvas_run import apply_completed_outputs, publish_output_receipt
+
+        async def commit_recovered_outputs() -> bool:
+            receipt = None
+            try:
+                with db.begin_nested():
+                    receipt = apply_completed_outputs(db, t)
+            except Exception:
+                logger.exception("Failed to reconcile recovered canvas task %s", t.id)
+            owner_id = t.user_id
+            db.commit()
+            await publish_output_receipt(owner_id, receipt)
+            return receipt is not None
 
         hist = await client.get_history(t.prompt_id)
         entry = hist.get(t.prompt_id)
@@ -338,13 +354,7 @@ async def recheck_task(tid: int, user: CurrentUser, db: DBSession) -> dict:
                 t.finished_at = dt.now()
                 sync_pending = reconcile_shot_outputs()
                 # 画布任务（__canvas_ref）找回后回写生成节点状态与产物
-                canvas_synced = False
-                try:
-                    canvas_synced = reconcile_canvas_outputs(db, t)
-                except Exception:  # noqa: BLE001
-                    db.rollback()
-                    db.commit()
-                db.commit()
+                canvas_synced = await commit_recovered_outputs()
                 return {
                     "ok": True,
                     "message": "已找到任务记录并回收输出" + ("，镜头关联将在后台重试" if sync_pending else "") + ("，画布节点已同步" if canvas_synced else ""),
@@ -394,13 +404,7 @@ async def recheck_task(tid: int, user: CurrentUser, db: DBSession) -> dict:
                         t.finished_at = dt.now()
                         sync_pending = reconcile_shot_outputs()
                         # 画布任务（__canvas_ref）找回后回写生成节点状态与产物
-                        canvas_synced = False
-                        try:
-                            canvas_synced = reconcile_canvas_outputs(db, t)
-                        except Exception:  # noqa: BLE001
-                            db.rollback()
-                            db.commit()
-                        db.commit()
+                        canvas_synced = await commit_recovered_outputs()
                         return {
                             "ok": True,
                             "message": f"通过文件搜索找到输出：{fname}" + ("，镜头关联将在后台重试" if sync_pending else "") + ("，画布节点已同步" if canvas_synced else ""),

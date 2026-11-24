@@ -1,10 +1,12 @@
 .env
 .pytest_cache/
+.test-tmp/
 __pycache__/
 *.py[cod]
 data/
 tests/
 .venv/
+.venv-*/
 venv/
 dist/
 build/

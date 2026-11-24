@@ -1,13 +1,14 @@
 <script setup lang="ts">
 // 自由标签弹层：给当前选中节点打标 / 批量打标；标签随建随删、仅组织用途（不校验领域）。
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 
 const props = defineProps<{
   open: boolean
   x: number
   y: number
   labels: { id: number; name: string; color: string }[]
-  activeLabelIds: number[]
+  targetCount: number
+  labelCounts: Map<number, number>
 }>()
 const emit = defineEmits<{
   close: []
@@ -17,6 +18,16 @@ const emit = defineEmits<{
 }>()
 
 const newName = ref('')
+const dialog = ref<HTMLElement | null>(null)
+let opener: HTMLElement | null = null
+watch(() => props.open, async open => {
+  newName.value = ''
+  if (open) {
+    opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    await nextTick()
+    dialog.value?.focus()
+  } else if (opener?.isConnected) opener.focus({ preventScroll: true })
+})
 
 const layerStyle = computed(() => ({
   left: `${Math.max(8, props.x)}px`,
@@ -33,34 +44,30 @@ function submitCreate() {
 function hex(color: string | undefined) {
   return /^#[0-9a-fA-F]{3,8}$/.test(color || '') ? color : '#a7d8d1'
 }
-function rgba(color: string | undefined, alpha: number) {
-  const raw = (hex(color) || '#a7d8d1').slice(1)
-  const r = parseInt(raw.slice(0, 2), 16)
-  const g = parseInt(raw.slice(2, 4), 16)
-  const b = parseInt(raw.slice(4, 6), 16)
-  return `rgba(${r}, ${g}, ${b}, ${alpha})`
-}
 </script>
 
 <template>
   <Teleport to="body">
     <div v-if="open" class="label-scrim" @click="emit('close')" />
-    <div v-if="open" class="label-pop v2-theme" :style="layerStyle" @click.stop>
+    <div v-if="open" ref="dialog" class="label-pop v2-theme" tabindex="-1" role="dialog" aria-label="设置节点标签" :style="layerStyle" @click.stop @keydown.esc.stop="emit('close')">
       <div class="cap">
-        <b>自由标签</b>
-        <span>仅组织用途 · 不校验领域</span>
+        <b>设置标签</b>
+        <span v-if="targetCount > 1">应用到 {{ targetCount }} 个节点</span>
       </div>
       <div v-if="labels.length" class="list">
-        <label v-for="lb in labels" :key="lb.id" class="row">
-          <input
-            type="checkbox"
-            :checked="activeLabelIds.includes(lb.id)"
-            @change="emit('toggle', lb.id)"
-          />
-          <span class="dot" :style="{ background: hex(lb.color) }" />
-          <span class="name">{{ lb.name }}</span>
-          <button class="del" title="删除标签" @click.stop="emit('deleteLabel', lb.id)">✕</button>
-        </label>
+        <div v-for="lb in labels" :key="lb.id" class="row">
+          <label>
+            <input
+              type="checkbox"
+              :checked="targetCount > 0 && labelCounts.get(lb.id) === targetCount"
+              :indeterminate="labelCounts.has(lb.id) && (labelCounts.get(lb.id) ?? 0) < targetCount"
+              @change="emit('toggle', lb.id)"
+            />
+            <span class="dot" :style="{ background: hex(lb.color) }" />
+            <span class="name">{{ lb.name }}</span>
+          </label>
+          <button class="del" type="button" :aria-label="'删除项目标签 ' + lb.name" title="删除项目标签" @click="emit('deleteLabel', lb.id)">✕</button>
+        </div>
       </div>
       <p v-else class="empty">还没有标签，新建一个开始组织画布。</p>
       <form class="new" @submit.prevent="submitCreate">
@@ -119,6 +126,14 @@ function rgba(color: string | undefined, alpha: number) {
 .row:hover {
   background: var(--ws-surface-soft);
 }
+.row label {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  cursor: pointer;
+}
 .row input {
   accent-color: var(--ws-primary);
 }
@@ -148,7 +163,7 @@ function rgba(color: string | undefined, alpha: number) {
   border-radius: 6px;
   opacity: 0;
 }
-.row:hover .del {
+.row:hover .del, .row:focus-within .del {
   opacity: 1;
 }
 .empty {

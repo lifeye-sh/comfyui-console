@@ -781,20 +781,22 @@ export const freeCanvasApi = {
     http.delete(`free-canvas/boards/${boardId}`, { baseURL: '/api/v2' }).then((r) => r.data),
   delta: (boardId: number, body: {
     lock_version: number
-    upsert_nodes?: Array<{ id?: number; kind: 'content' | 'generator' | 'note'; pos_x: number; pos_y: number; width?: number | null; height?: number | null; payload?: Record<string, any>; label_ids?: number[] }>
+    upsert_nodes?: Array<{ id?: number; restore?: boolean; kind: 'content' | 'generator' | 'note'; pos_x: number; pos_y: number; width?: number | null; height?: number | null; payload?: Record<string, any>; label_ids?: number[] }>
     remove_node_ids?: number[]
     upsert_edges?: Array<{ id?: number; from_node_id: number; from_port?: string; to_node_id: number; to_port?: string }>
     remove_edge_ids?: number[]
   }) =>
     http.post(`free-canvas/boards/${boardId}/delta`, body, { baseURL: '/api/v2' }).then((r) => r.data),
-  run: (boardId: number, nodeIds: number[]) =>
-    http.post(`free-canvas/boards/${boardId}/run`, { node_ids: nodeIds }, { baseURL: '/api/v2' }).then((r) => r.data),
+  run: (boardId: number, nodeIds: number[], lockVersion?: number) =>
+    http.post(`free-canvas/boards/${boardId}/run`, { node_ids: nodeIds, lock_version: lockVersion }, { baseURL: '/api/v2' }).then((r) => r.data),
   /** 视频尾帧图（m05771-1）：POST 截帧 → 新图片资源 + 新 content 节点。 */
   extractTailFrame: (boardId: number, nodeId: number | string) =>
     http.post(`free-canvas/boards/${boardId}/nodes/${nodeId}/tail-frame`, {}, { baseURL: '/api/v2' }).then((r) => r.data) as Promise<{
       node: FreeCanvasNode
       resource_id: number
       created: boolean
+      base_version?: number
+      lock_version?: number
     }>,
   listLabels: (projectId: number) =>
     http.get(`free-canvas/projects/${projectId}/labels`, { baseURL: '/api/v2' }).then((r) => r.data),
