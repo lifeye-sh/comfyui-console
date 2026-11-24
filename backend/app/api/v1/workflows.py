@@ -121,7 +121,6 @@ def export_workflows_zip(
                 suffix += 1
             used_dirs.add(directory)
             exported = _export_one(db, w)
-            current_version_id = exported.get("current_version_id")
             meta = {k: exported[k] for k in exported if k != "versions"}
             meta["version_count"] = len(exported.get("versions") or [])
             zf.writestr(f"{directory}/workflow.json", json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
@@ -133,7 +132,7 @@ def export_workflows_zip(
                 for tail, key in (("params", "param_schema"), ("output_mapping", "output_mapping"), ("text_output", "text_output_config")):
                     if v.get(key):
                         zf.writestr(f"{vdir}/v{v['version']}.{tail}.json", json.dumps(v.get(key), ensure_ascii=False, indent=2) + "\n")
-                if v.get("version") == current_version_id:
+                if v.get("current"):
                     zf.writestr(f"{vdir}/v{v['version']}.CURRENT.txt", "当前生效版本\n")
         manifest = {
             "format": "comfyui-console-workflows-export-zip",
