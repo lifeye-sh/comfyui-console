@@ -8,7 +8,7 @@ import { computed, inject, onUnmounted, ref, watch } from 'vue'
 import { Handle, Position } from '@vue-flow/core'
 import { NodeResizer } from '@vue-flow/node-resizer'
 import { resourceApi } from '@/api/modules'
-import { getAccessToken } from '@/api/client'
+import { useCanvasMedia } from './useCanvasMedia'
 import ImageEditor from '@/v2/components/ImageEditor.vue'
 import MediaViewer from '@/v2/components/MediaViewer.vue'
 import type { ResourceItem } from '@/v2/features/assets/model'
@@ -16,9 +16,13 @@ import type { TaskOutput } from '@/v2/features/tasks/model'
 import AutoSizeButton from './AutoSizeButton.vue'
 import { useNodeSize } from './useNodeSize'
 import { CANVAS_API_KEY, type CanvasNodeData } from './context'
+import { assetKindIcon } from './global-assets/useGlobalAssetStore'
+import { useAssistantContextStore } from '@/v2/stores/assistantContext'
+import { confirmDialog } from '@/v2/composables/useFeedback'
 
 const props = defineProps<{ id: string; data: CanvasNodeData; selected?: boolean }>()
 const api = inject(CANVAS_API_KEY)!
+const assistantCtx = useAssistantContextStore()
 const { sizeStyle, onResizing, onResizeEnd, restoreAutoSize } = useNodeSize(props, api)
 
 const payload = computed(() => (props.data.canvas?.payload ?? {}) as Record<string, any>)
@@ -27,10 +31,8 @@ const source = computed(() => String(payload.value.source || 'uploads'))
 const isOutput = computed(() => source.value === 'run_output')
 const SOURCE_LABEL: Record<string, string> = { uploads: '上传', library: '素材库', run_output: '产物' }
 
-const broken = ref(false)
-const thumb = computed(() => (resourceId.value ? resourceApi.thumbUrl(resourceId.value) : ''))
-/** media_type 优先 payload，缺省按产物/缩略图可加载推断为图片 */
-const mediaType = computed<string>(() => String(payload.value.media_type || (isOutput.value ? 'video' : 'image')))
+const { mediaType, mediaUrl, thumb, mediaLoading, videoLoading, videoActive, mediaError, broken,
+  retryMedia: reloadMedia, ensureFullImage, activateVideo, deactivateVideo, onMediaError } = useCanvasMedia(resourceId)
 const isImage = computed(() => mediaType.value === 'image')
 const isVideo = computed(() => mediaType.value === 'video')
 const isAudio = computed(() => mediaType.value === 'audio')
@@ -57,78 +59,21 @@ function onMediaLoad(ev: Event) {
   if (w > 0 && h > 0) natural.value = { w, h }
 }
 
-/* ── 视频/音频：认证 blob URL（file 端点需 Authorization） ── */
-const mediaUrl = ref('')
-const mediaLoading = ref(false)
-let mediaAbort: AbortController | null = null
-
-async function loadMediaUrl() {
-  if (!isVideo.value && !isAudio.value) { mediaUrl.value = ''; return }
-  if (!resourceId.value || broken.value) { mediaUrl.value = ''; return }
-  if (mediaUrl.value) return // 已加载
-  mediaLoading.value = true
-  mediaAbort?.abort()
-  mediaAbort = new AbortController()
-  try {
-    const res = await fetch(resourceApi.fileUrl(resourceId.value), {
-      headers: { Authorization: `Bearer ${getAccessToken() || ''}` },
-      signal: mediaAbort.signal,
-    })
-    if (!res.ok) throw new Error(String(res.status))
-    mediaUrl.value = URL.createObjectURL(await res.blob())
-  } catch (e: any) {
-    if (e?.name !== 'AbortError') { broken.value = true; mediaUrl.value = '' }
-  } finally {
-    mediaLoading.value = false
-  }
-}
-
-/** 缩略图 404（视频首帧缩略缺失败）时也直接走 file 加载视频帧 */
-function onThumbError() {
-  if (isVideo.value || isAudio.value) { broken.value = true; void loadMediaUrl(); return }
-  if (isImage.value) { // 图片缩略失败直接用原图
-    // 保持未 broken：loadMediaUrl 对非视频/音频会清 URL，这里手动 fetch 原图
-    loadFullImage()
-    return
-  }
-  broken.value = true
-}
-
-async function loadFullImage() {
-  if (!resourceId.value) { broken.value = true; return }
-  try {
-    const res = await fetch(resourceApi.fileUrl(resourceId.value), { headers: { Authorization: `Bearer ${getAccessToken() || ''}` } })
-    if (!res.ok) throw new Error(String(res.status))
-    fullImageUrl.value = URL.createObjectURL(await res.blob())
-  } catch { broken.value = true }
-}
-const fullImageUrl = ref('')
-
-function unloadUrl() {
-  if (mediaUrl.value) { URL.revokeObjectURL(mediaUrl.value); mediaUrl.value = '' }
-  if (fullImageUrl.value) { URL.revokeObjectURL(fullImageUrl.value); fullImageUrl.value = '' }
-}
-watch([isVideo, isAudio, isImage, resourceId], () => { unloadUrl(); natural.value = null; broken.value = false; void loadMediaUrl() }, { immediate: true })
-onUnmounted(unloadUrl)
-
-/** 手动刷新（m05309-4）：产物显示过期/破图时重新拉取媒体（缩略/原图/视频 URL 全部重建）。 */
 async function retryMedia() {
-  broken.value = false
   natural.value = null
   zoom.value = 1
   pan.value = { x: 0, y: 0 }
-  unloadUrl()
-  fullImageUrl.value = ''
-  if (isImage.value) { void loadFullImage(); return }
-  await loadMediaUrl()
+  await reloadMedia()
 }
 
-/* ── 预览（图片放大 / 视频全屏） ── */
+watch(resourceId, () => { natural.value = null })
+onUnmounted(onPanEnd)
+
 const previewOpen = ref(false)
 function openPreview() {
   if (resourceId.value == null || previewOpen.value) return
-  if (isVideo.value || isAudio.value) void loadMediaUrl()
-  if (isImage.value && !fullImageUrl.value && !mediaUrl.value) void loadFullImage()
+  if (isVideo.value) void activateVideo()
+  else void ensureFullImage()
   previewOpen.value = true
 }
 
@@ -210,25 +155,25 @@ function onEditedSaved(saved: ResourceItem) {
   api.updatePayload(props.id, { resource_id: saved.id, media_type: saved.media_type || 'image' }, { silent: false })
 }
 
-/** 尾帧图（m05771-1）：点击 → api.extractTailFrame（主视图实现 POST + 乐观插入）。
- *  主视图同时置 runRunning 侧 flag 不可行（跨组件），这里本地 loading 由注入回调的返回 Promise 控制。 */
+/** 首帧/尾帧图：点击 → api.extractFirstFrame / api.extractTailFrame（主视图实现 POST + 乐观插入）。 */
+const firstRunning = ref(false)
 const tailRunning = ref(false)
 
-function onTailFrame() {
-  if (tailRunning.value) return
-  tailRunning.value = true
+function onEdgeFrame(kind: 'first' | 'tail') {
+  const flag = kind === 'first' ? firstRunning : tailRunning
+  if (flag.value) return
+  flag.value = true
   try {
-    const r = api.extractTailFrame(props.id) as unknown as Promise<unknown> | void
-    if (r && typeof (r as Promise<unknown>).finally === 'function') (r as Promise<unknown>).finally(() => { tailRunning.value = false })
-    else tailRunning.value = false
+    const r = (kind === 'first' ? api.extractFirstFrame(props.id) : api.extractTailFrame(props.id)) as unknown as Promise<unknown> | void
+    if (r && typeof (r as Promise<unknown>).finally === 'function') (r as Promise<unknown>).finally(() => { flag.value = false })
+    else flag.value = false
   } catch {
-    tailRunning.value = false
+    flag.value = false
   }
 }
 
 function openVideoViewer() {
   if (resourceId.value == null) return
-  void loadMediaUrl()
   viewerOutput.value = {
     id: resourceId.value,
     filename: payload.value.title || `resource_${resourceId.value}`,
@@ -238,15 +183,81 @@ function openVideoViewer() {
   } as unknown as TaskOutput
   showMediaViewer.value = true
 }
+
+const selectionRank = computed(() => api.selectionRank(props.id))
+const timelineRanks = computed(() => api.timelineRanks(props.id))
+const globalAssetSync = computed(() => api.getGlobalAssetSync(payload.value))
+const timelineBadgeLabel = computed(() => {
+  const ranks = timelineRanks.value
+  if (!ranks.length) return ''
+  const videoRanks = ranks.filter((r) => r > 0)
+  return videoRanks.length ? `#${videoRanks.join(',')}` : '音轨'
+})
+const isConnectSource = computed(() => api.connectSourceId === props.id)
+const isConnectTarget = computed(() => !!api.connectSourceId && api.connectSourceId !== props.id)
+
+function attachToAssistant() {
+  if (resourceId.value == null || (!isImage.value && !isVideo.value)) return
+  const label = String(payload.value.title || payload.value.filename || (isVideo.value ? `视频 #${resourceId.value}` : `图片 #${resourceId.value}`))
+  assistantCtx.addAttachment({
+    id: Number(resourceId.value),
+    filename: label,
+    mediaType: isVideo.value ? 'video' : 'image',
+  })
+}
+
+async function handleRemove() {
+  if (isOutput.value) {
+    const ok = await confirmDialog({
+      title: '删除产物节点',
+      message: '是否要删除该产物节点？',
+      confirmText: '删除',
+      tone: 'danger',
+    })
+    if (!ok) return
+  }
+  api.removeNode(props.id)
+}
 </script>
 
 <template>
-  <div class="content-node" :class="{ generated: isOutput, 'fixed-height': sizeStyle.height }" :style="contentStyle">
+  <div class="content-node" :class="{ generated: isOutput, selected, 'connect-src': isConnectSource, 'connect-dst': isConnectTarget, 'fixed-height': sizeStyle.height }" :style="contentStyle">
+    <span v-if="selectionRank != null" class="order-badge" :title="`合并顺序 #${selectionRank}`">{{ selectionRank }}</span>
     <NodeResizer v-if="!api.readOnly" :node-id="id" :min-width="140" :min-height="90" :is-visible="selected" :auto-scale="false" handle-class-name="fc-resize-handle" line-class-name="fc-resize-line" @resize="onResizing" @resize-end="onResizeEnd" />
     <div class="head">
-      <span class="chip" :class="source">{{ SOURCE_LABEL[source] || source }}<i v-if="mediaType !== 'video' && mediaType !== 'image'">·{{ mediaType }}</i></span>
+      <div class="head-chips">
+        <span class="chip" :class="source">{{ SOURCE_LABEL[source] || source }}<i v-if="mediaType !== 'video' && mediaType !== 'image'">·{{ mediaType }}</i></span>
+        <button
+          v-if="globalAssetSync"
+          type="button"
+          class="ga-badge"
+          :class="{ deleted: globalAssetSync.isDeleted }"
+          :title="globalAssetSync.isDeleted ? '全站资产已归档删除（当前画面保留不受影响）' : '全站共享资产，点击打开详情'"
+          @click.stop="api.openGlobalAssetDetail(globalAssetSync.assetId)"
+        >
+          {{ assetKindIcon(globalAssetSync.kind) }} {{ globalAssetSync.name }}<template v-if="globalAssetSync.variantName">·{{ globalAssetSync.variantName }}</template>
+        </button>
+        <button
+          v-if="globalAssetSync?.hasUpdate && !api.readOnly"
+          type="button"
+          class="ga-sync-badge"
+          title="全站资产主图已更新，点击无损同步为新版主图"
+          @click.stop="api.syncNodeGlobalAsset(id)"
+        >
+          ✨ 有新版主图
+        </button>
+        <button
+          v-if="timelineBadgeLabel"
+          type="button"
+          class="tl-badge"
+          title="已加入剪辑时间轴，点击跳转定位"
+          @click.stop="api.locateTimelineClipByNode(id)"
+        >
+          🎬 {{ timelineBadgeLabel }}
+        </button>
+      </div>
       <AutoSizeButton v-if="!api.readOnly && selected && (sizeStyle.width || sizeStyle.height)" @reset="restoreAutoSize" />
-      <button v-if="!api.readOnly" class="del" title="删除节点" @click.stop="api.removeNode(id)">✕</button>
+      <button v-if="!api.readOnly" class="del" title="删除节点" @click.stop="handleRemove">✕</button>
     </div>
     <div
       class="media"
@@ -257,8 +268,8 @@ function openVideoViewer() {
     >
       <!-- 图片：滚轮缩放 + 拖移（m04506-①），双击放大预览 -->
       <img
-        v-if="isImage && resourceId != null && !broken"
-        :src="fullImageUrl || thumb"
+        v-if="isImage && thumb && !broken"
+        :src="thumb"
         alt=""
         loading="lazy"
         draggable="false"
@@ -266,36 +277,62 @@ function openVideoViewer() {
         @mousedown.prevent.stop="onPanStart"
         @click.stop="zoom <= 1.001 && openPreview()"
         @load="onMediaLoad"
-        @error="onThumbError"
+        @error="onMediaError"
       />
-      <!-- 视频：可播放 + 海报帧 -->
+      <!-- 视频：默认封面缩略图，点击按需加载并单实例内联播放 -->
       <template v-else-if="isVideo && resourceId != null && !broken">
-        <video
-          v-if="mediaUrl"
-          :src="mediaUrl"
-          controls
-          preload="metadata"
-          playsinline
-          class="inline-video"
-          @loadeddata="onMediaLoad"
-          @click.stop
-          @dblclick.stop
-        />
-        <img v-else :src="thumb" alt="" loading="lazy" draggable="false" @load="onMediaLoad" @error="onThumbError" @click.stop="api.readOnly && openPreview()" @dblclick.stop="!api.readOnly && openPreview()" class="video-poster" />
+        <template v-if="videoActive && mediaUrl">
+          <video
+            :src="mediaUrl"
+            controls
+            autoplay
+            playsinline
+            class="inline-video"
+            @loadeddata="onMediaLoad"
+            @error="onMediaError"
+            @click.stop
+            @dblclick.stop
+          />
+          <button type="button" class="video-stop" title="收起播放器释放内存" @click.stop="deactivateVideo">✕ 收起</button>
+        </template>
+        <div v-else class="video-poster-wrap" @click.stop="activateVideo()">
+          <img
+            v-if="thumb"
+            :src="thumb"
+            alt=""
+            loading="lazy"
+            draggable="false"
+            class="video-poster"
+            @load="onMediaLoad"
+          />
+          <span v-else class="ph">🎬 视频</span>
+          <button
+            type="button"
+            class="play-overlay"
+            :disabled="videoLoading"
+            title="点击加载并播放视频"
+            @click.stop="activateVideo()"
+          >
+            {{ videoLoading ? '⏳ 加载中…' : '▶' }}
+          </button>
+        </div>
       </template>
       <!-- 音频：可播放 -->
       <template v-else-if="isAudio && resourceId != null && !broken">
-        <audio v-if="mediaUrl" :src="mediaUrl" controls class="inline-audio" @click.stop @dblclick.stop />
+        <audio v-if="mediaUrl" :src="mediaUrl" controls class="inline-audio" @error="onMediaError" @click.stop @dblclick.stop />
         <span v-else class="ph">♪ 音频</span>
       </template>
-      <span v-else class="ph">{{ broken ? '媒体加载失败' : '素材 #' + (resourceId ?? id) }}</span>
+      <span v-else class="ph">{{ mediaError || (mediaLoading ? '媒体加载中…' : resourceId == null ? '请选择素材' : '暂不支持预览该类型') }}</span>
       <button v-if="broken" type="button" class="retry" title="重新加载媒体" @click.stop="retryMedia">⟳ 重试</button>
       <span v-if="zoom > 1.001" class="zoom-badge">{{ Math.round(zoom * 100) }}% <button type="button" @mousedown.stop @click.stop="resetZoomPan">还原</button></span>
       <span v-if="previewOpen" class="lightbox" @click.stop="previewOpen = false"
         @touchend.self.stop.prevent="previewOpen = false">
-        <img v-if="isImage && (mediaUrl || fullImageUrl || thumb)" :src="mediaUrl || fullImageUrl || thumb" alt=""
+        <span v-if="mediaLoading" class="ph">媒体加载中…</span>
+        <span v-else-if="broken" class="ph">{{ mediaError }}</span>
+        <img v-else-if="isImage && thumb" :src="thumb" alt="" @error="onMediaError"
           @touchend.stop.prevent="previewOpen = false" />
-        <video v-else-if="isVideo && mediaUrl" :src="mediaUrl" controls autoplay playsinline />
+        <video v-else-if="isVideo && mediaUrl" :src="mediaUrl" controls autoplay playsinline @error="onMediaError" />
+        <audio v-else-if="isAudio && mediaUrl" :src="mediaUrl" controls autoplay @error="onMediaError" />
         <span v-else class="ph">暂不支持预览该类型</span>
       </span>
     </div>
@@ -309,10 +346,25 @@ function openVideoViewer() {
         @click.stop="isImage ? openImageEditor() : openVideoViewer()"
       >✎ 编辑</button>
       <button v-if="!api.readOnly && resourceId != null" class="edit relink" title="重选素材" @click.stop="api.openAssetPicker(id)">重选</button>
-      <button v-if="!api.readOnly && isVideo && resourceId != null" class="edit tail" :disabled="tailRunning" title="截取视频最后一帧为新图片节点" @click.stop="onTailFrame">
+      <button v-if="!api.readOnly && isVideo && resourceId != null" class="edit tail" :disabled="firstRunning" title="截取视频第一帧为新图片节点" @click.stop="onEdgeFrame('first')">
+        {{ firstRunning ? '⏳ 首帧' : '⇤ 首帧' }}
+      </button>
+      <button v-if="!api.readOnly && isVideo && resourceId != null" class="edit tail" :disabled="tailRunning" title="截取视频最后一帧为新图片节点" @click.stop="onEdgeFrame('tail')">
         {{ tailRunning ? '⏳ 尾帧' : '⇥ 尾帧' }}
       </button>
       <button v-if="resourceId != null" class="edit" title="刷新产物：重新拉取该素材（产物显示过期时用）" @click.stop="retryMedia">⟳ 刷新</button>
+      <button
+        v-if="!api.readOnly && isImage && resourceId != null"
+        class="edit ga-save"
+        title="存入全站角色库或场景道具库"
+        @click.stop="api.openCaptureGlobalAsset(Number(resourceId), String(payload.prompt || payload.title || ''))"
+      >🏛 存入库</button>
+      <button
+        v-if="resourceId != null && (isImage || isVideo)"
+        class="edit iris-add"
+        title="将此图片/视频添加到小映 AI 助手附件"
+        @click.stop="attachToAssistant"
+      >✦ 小映</button>
     </div>
     <Handle id="in" type="target" :position="Position.Left" />
     <Handle id="out" type="source" :position="Position.Right" />
@@ -325,6 +377,7 @@ function openVideoViewer() {
 .content-node {
   display: flex;
   flex-direction: column;
+  contain: layout style;
   box-sizing: border-box;
   width: 200px;
   min-width: 140px;
@@ -346,6 +399,60 @@ function openVideoViewer() {
   align-items: center;
   justify-content: space-between;
   padding: 7px 9px 0;
+  gap: 4px;
+}
+.head-chips {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.tl-badge {
+  padding: 1px 6px;
+  font-size: 10px;
+  font-weight: 700;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--ws-primary) 48%, transparent);
+  background: color-mix(in srgb, var(--ws-primary) 18%, transparent);
+  color: var(--ws-primary);
+  cursor: pointer;
+}
+.tl-badge:hover {
+  background: var(--ws-primary);
+  color: var(--ws-on-primary);
+}
+.ga-badge {
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px;
+  font-size: 10px;
+  font-weight: 600;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, #a78bfa 45%, transparent);
+  background: color-mix(in srgb, #a78bfa 16%, transparent);
+  color: #dcd0ff;
+  cursor: pointer;
+}
+.ga-badge.deleted {
+  opacity: 0.7;
+  border-style: dashed;
+}
+.ga-sync-badge {
+  padding: 1px 6px;
+  font-size: 10px;
+  font-weight: 700;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, #fbbf24 55%, transparent);
+  background: color-mix(in srgb, #fbbf24 22%, transparent);
+  color: #fde68a;
+  cursor: pointer;
+}
+.ga-sync-badge:hover {
+  background: #f59e0b;
+  color: #111827;
 }
 .chip {
   padding: 2px 8px;
@@ -381,8 +488,41 @@ function openVideoViewer() {
   opacity: 0;
   transition: opacity 0.12s ease;
 }
-.content-node:hover .del {
+.content-node:hover .del,
+.content-node.selected .del {
   opacity: 1;
+}
+@media (hover: none) and (pointer: coarse) {
+  .del {
+    opacity: 1;
+    width: 28px;
+    height: 28px;
+  }
+}
+.order-badge {
+  position: absolute;
+  top: -8px;
+  left: -8px;
+  z-index: 5;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 6px;
+  display: grid;
+  place-items: center;
+  border-radius: 999px;
+  background: var(--ws-primary);
+  color: var(--ws-on-primary);
+  font-size: 11px;
+  font-weight: 800;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
+}
+.content-node.connect-src {
+  outline: 2px solid var(--ws-primary);
+  outline-offset: 2px;
+}
+.content-node.connect-dst {
+  outline: 1.5px dashed color-mix(in srgb, var(--ws-primary) 70%, transparent);
+  outline-offset: 2px;
 }
 .del:hover {
   color: var(--ws-text);
@@ -462,6 +602,49 @@ function openVideoViewer() {
   cursor: zoom-in;
 }
 .media .video-poster {
+  cursor: pointer;
+}
+.video-poster-wrap {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.play-overlay {
+  position: absolute;
+  z-index: 3;
+  min-width: 42px;
+  height: 42px;
+  padding: 0 12px;
+  display: grid;
+  place-items: center;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  background: rgba(15, 18, 22, 0.78);
+  color: #fff;
+  font-size: 14px;
+  cursor: pointer;
+  transition: transform 0.12s ease, background 0.12s ease;
+}
+.video-poster-wrap:hover .play-overlay {
+  transform: scale(1.08);
+  background: var(--ws-primary);
+  color: var(--ws-on-primary);
+  border-color: transparent;
+}
+.video-stop {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 6;
+  padding: 2px 7px;
+  font-size: 10px;
+  color: #fff;
+  background: rgba(15, 18, 22, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 6px;
   cursor: pointer;
 }
 .media .inline-video {

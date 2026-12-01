@@ -37,11 +37,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         resource_folder_service.archive_existing(db)
         seed_prompts(db)
         from app.models import User
+        from app.assistant import plan_runner
         admin = db.query(User).filter(User.username == settings.admin_username).first()
         image_provider_service.seed_from_environment(db, admin.id if admin else None)
+        recovered = plan_runner.recover_orphaned_plans(db)
+        if recovered:
+            logger.info("Recovered %s orphaned assistant plan(s) to paused", recovered)
     finally:
         db.close()
     # 3. 启动调度器
+    import asyncio
+    from app.core import events as core_events
+
+    core_events.set_main_loop(asyncio.get_running_loop())
     await dispatcher.start()
     logger.info("Dispatcher started")
     if settings.v5_canvas_enabled:
@@ -49,6 +57,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
         free_canvas_run.listen_task_outputs()
         logger.info("Free-canvas output listener attached")
+        from app.short_drama import free_canvas_timeline
+
+        _db = SessionLocal()
+        try:
+            stale = free_canvas_timeline.recover_interrupted_renders(_db)
+            if stale:
+                logger.info("Marked %s interrupted timeline render(s) as failed", stale)
+        except Exception:  # noqa: BLE001
+            logger.exception("Timeline render recovery failed")
+        finally:
+            _db.close()
     if settings.short_drama_enabled:
         await story_worker.start()
         logger.info("Story Worker started")
@@ -101,6 +120,8 @@ from app.api.v1 import (  # noqa: E402
 from app.api.v2 import (  # noqa: E402
     generation_type_configs as _v2_generation_type_configs,
     free_canvas as _v2_free_canvas,
+    free_canvas_timeline as _v2_free_canvas_timeline,
+    global_assets as _v2_global_assets,
     short_drama as _v2_short_drama,
     short_drama_director as _v2_short_drama_director,
     image_providers as _v2_image_providers,
@@ -133,6 +154,8 @@ app.include_router(_v2_generation_type_configs.router, prefix="/api/v2")
 app.include_router(_v2_short_drama.router, prefix="/api/v2")
 app.include_router(_v2_short_drama_director.router, prefix="/api/v2")
 app.include_router(_v2_free_canvas.router, prefix="/api/v2")
+app.include_router(_v2_free_canvas_timeline.router, prefix="/api/v2")
+app.include_router(_v2_global_assets.router, prefix="/api/v2")
 app.include_router(_v2_image_providers.router, prefix="/api/v2")
 app.include_router(_v2_structured_imports.router, prefix="/api/v2")
 app.include_router(_v2_assistant.router, prefix="/api/v2")

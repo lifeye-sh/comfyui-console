@@ -5,6 +5,7 @@ import { shortDramaApi, type DramaEpisode, type PhaseOneCasting, type Screenplay
 import { isV3DirectorEnabled } from '@/v2/app/featureFlags'
 import StatusBadge from '@/v2/components/StatusBadge.vue'
 import V2Button from '@/v2/components/V2Button.vue'
+import { confirmDialog } from '@/v2/composables/useFeedback'
 
 const route = useRoute(); const router = useRouter()
 const projectId = computed(() => Number(route.params.id))
@@ -77,7 +78,7 @@ async function createEpisode() {
 }
 async function deleteEpisode(episode: DramaEpisode) {
   if (episodes.value.length <= 1 || deletingEpisodeId.value) return
-  if (!window.confirm(`确定删除「第 ${episode.number} 集 ${episode.title}」吗？其场景和剧本内容也会被删除。`)) return
+  if (!(await confirmDialog({ title: '删除剧集', message: `确定删除「第 ${episode.number} 集 ${episode.title}」吗？其场景和剧本内容也会被删除。`, confirmText: '删除', tone: 'danger' }))) return
   deletingEpisodeId.value = episode.id
   try { await shortDramaApi.deleteEpisode(projectId.value, episode.id); await load() }
   catch (event: any) { error.value = event.response?.data?.message || '删除剧集失败' }
@@ -98,7 +99,7 @@ function exportProject() {
 }
 function beforeUnload(event: BeforeUnloadEvent) { if (!dirty.value) return; event.preventDefault(); event.returnValue = '' }
 watch(brief, () => { if (suppressWatch || !brief.value) return; editRevision++; dirty.value = true; saved.value = '有未保存修改'; scheduleSave() }, { deep: true })
-onBeforeRouteLeave(() => dirty.value ? window.confirm('创作简报仍在保存或保存失败，确定离开吗？') : true)
+onBeforeRouteLeave(async () => dirty.value ? (await confirmDialog({ title: '离开确认', message: '创作简报仍在保存或保存失败，确定离开吗？', confirmText: '离开' })) : true)
 onMounted(() => { window.addEventListener('beforeunload', beforeUnload); void load() })
 onBeforeUnmount(() => { window.removeEventListener('beforeunload', beforeUnload); if (saveTimer) clearTimeout(saveTimer) })
 </script>

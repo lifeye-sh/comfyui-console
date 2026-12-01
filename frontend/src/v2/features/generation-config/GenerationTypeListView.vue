@@ -6,6 +6,7 @@ import GlassCard from '@/v2/components/GlassCard.vue'
 import StatusBadge from '@/v2/components/StatusBadge.vue'
 import V2Button from '@/v2/components/V2Button.vue'
 import V2Field from '@/v2/components/V2Field.vue'
+import { confirmDialog } from '@/v2/composables/useFeedback'
 
 const router = useRouter()
 const items = ref<any[]>([])
@@ -25,7 +26,7 @@ async function load() {
   try { items.value = await genTypeApi.list() } finally { loading.value = false }
 }
 async function toggle(item: any) {
-  if (item.enabled && !confirm(`停用“${item.name}”后将不能创建新任务，是否继续？`)) return
+  if (item.enabled && !(await confirmDialog({ title: '停用生成类型', message: `停用“${item.name}”后将不能创建新任务，是否继续？`, confirmText: '停用', tone: 'danger' }))) return
   if (item.enabled) await generationTypeConfigApi.deactivate(item.id)
   else await genTypeApi.patch(item.id, { enabled: true })
   message.value = item.enabled ? '生成类型已停用' : '生成类型已启用'
@@ -33,7 +34,7 @@ async function toggle(item: any) {
 }
 async function remove(item: any) {
   if (!item.can_delete || item.enabled) return
-  if (!confirm(`确定删除“${item.name}”？删除后不会再显示，也不能重新启用。`)) return
+  if (!(await confirmDialog({ title: '删除生成类型', message: `确定删除“${item.name}”？删除后不会再显示，也不能重新启用。`, confirmText: '删除', tone: 'danger' }))) return
   try {
     await generationTypeConfigApi.remove(item.id)
     message.value = `生成类型“${item.name}”已删除`

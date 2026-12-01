@@ -224,7 +224,7 @@ class Dispatcher:
                 await self._get_client(node).probe()
                 node_service.mark_seen(db, node, "online")
             except Exception as exc:  # noqa: BLE001
-                node_service.mark_probe_failed(db, node, str(exc))
+                node_service.mark_probe_failed(db, node, node_service.probe_error_message(exc))
             await asyncio.sleep(0)
 
     # ---------- 提交 ----------

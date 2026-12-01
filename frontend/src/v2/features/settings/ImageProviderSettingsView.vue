@@ -4,6 +4,7 @@ import { imageProviderApi, type ImageProvider } from '@/api/modules'
 import GlassCard from '@/v2/components/GlassCard.vue'
 import StatusBadge from '@/v2/components/StatusBadge.vue'
 import V2Button from '@/v2/components/V2Button.vue'
+import { confirmDialog, toast } from '@/v2/composables/useFeedback'
 
 const items=ref<ImageProvider[]>([]),editing=ref<number|null>(null),saving=ref(false),testing=ref<number|null>(null),notice=ref(''),error=ref('')
 const defaults={gemini_web2api:{base_url:'http://localhost:8083/v1',model:'gemini-image'},gemini_proxy:{base_url:'http://localhost:4982/openai/v1',model:'gemini-2.5-flash-image'}}
@@ -14,7 +15,7 @@ async function load(){error.value='';try{items.value=await imageProviderApi.list
 function edit(item?:ImageProvider){editing.value=item?.id||null;form.value=item?{name:item.name,provider:item.provider,base_url:item.base_url,model:item.model,api_key:'',enabled:item.enabled,is_default:item.is_default,timeout_seconds:item.timeout_seconds,max_concurrency:item.max_concurrency}:blank();notice.value='';error.value=''}
 async function save(){saving.value=true;error.value='';try{const body={...form.value,...(editing.value&&!form.value.api_key?{api_key:null}:{})};if(editing.value)await imageProviderApi.update(editing.value,body);else await imageProviderApi.create(body);notice.value='Gemini Image 配置已保存，密钥已加密存储。';edit();await load()}catch(e:any){error.value=e.response?.data?.detail||'保存失败'}finally{saving.value=false}}
 async function test(item:ImageProvider){testing.value=item.id;error.value='';try{const result=await imageProviderApi.test(item.id);notice.value=`${item.name} 连接成功：${result.latency_ms}ms${result.model_available?'，模型可用':'，网关可达但模型列表未找到该模型'}`}catch(e:any){error.value=e.response?.data?.detail||'连接失败'}finally{testing.value=null}}
-async function remove(item:ImageProvider){if(!confirm(`删除“${item.name}”？`))return;await imageProviderApi.remove(item.id);await load()}
+async function remove(item:ImageProvider){if(!(await confirmDialog({title:'删除图片提供方',message:`删除“${item.name}”？`,confirmText:'删除',tone:'danger'})))return;await imageProviderApi.remove(item.id);toast.success('已删除提供方');await load()}
 onMounted(load)
 </script>
 

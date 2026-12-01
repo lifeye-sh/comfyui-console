@@ -38,9 +38,11 @@ async function restore(item: ResourceItem) {
   items.value = items.value.filter(v => v.id !== item.id)
 }
 
+import { confirmDialog, toast } from '@/v2/composables/useFeedback'
+
 async function purgeAll() {
   if (!items.value.length) return
-  if (!confirm(`确认永久删除回收站中的 ${items.value.length} 个素材？\n引用这些素材的记录（镜头版本等）也会一并清除，物理文件将被删除，无法恢复。`)) return
+  if (!(await confirmDialog({ title: '永久删除回收站', message: `确认永久删除回收站中的 ${items.value.length} 个素材？\n引用这些素材的记录（镜头版本等）也会一并清除，物理文件将被删除，无法恢复。`, confirmText: '永久删除', tone: 'danger' }))) return
   purging.value = true
   try {
     const ids = items.value.map(v => v.id)
@@ -56,22 +58,23 @@ async function purgeAll() {
     if (result.restored.length) summary.push(`${result.restored.length} 项仍在使用，已自动恢复`)
     if (result.failed.length) summary.push(`${result.failed.length} 项失败`)
     const details = [...result.restored, ...result.failed].map(item => `#${item.resource_id}：${item.reason}`).join('\n')
-    alert(`${summary.join('，')}${details ? `\n\n${details}` : ''}`)
+    toast.info(`${summary.join('，')}${details ? `\n${details}` : ''}`)
   } catch (e: any) {
-    alert(e?.response?.data?.detail || e?.message || '清理失败')
+    toast.error(e?.response?.data?.detail || e?.message || '清理失败')
   } finally { purging.value = false }
 }
 
 async function purgeOne(item: ResourceItem) {
-  if (!confirm(`确认永久删除「${item.filename}」？\n引用该素材的记录（镜头版本等）也会一并清除，物理文件将被删除，无法恢复。`)) return
+  if (!(await confirmDialog({ title: '永久删除素材', message: `确认永久删除「${item.filename}」？\n引用该素材的记录（镜头版本等）也会一并清除，物理文件将被删除，无法恢复。`, confirmText: '永久删除', tone: 'danger' }))) return
   try {
     const result = await resourceApi.batchPurge([item.id], true)
-    if (result.failed.length) { alert(result.failed[0].reason); return }
+    if (result.failed.length) { toast.error(result.failed[0].reason); return }
     items.value = items.value.filter(v => v.id !== item.id)
     if (thumbs.value[item.id]) { URL.revokeObjectURL(thumbs.value[item.id]); delete thumbs.value[item.id] }
-    if (result.restored.length) alert(result.restored[0].reason)
+    if (result.restored.length) toast.info(result.restored[0].reason)
+    else toast.success('已永久删除')
   } catch (e: any) {
-    alert(e?.response?.data?.detail || e?.message || '删除失败')
+    toast.error(e?.response?.data?.detail || e?.message || '删除失败')
   }
 }
 

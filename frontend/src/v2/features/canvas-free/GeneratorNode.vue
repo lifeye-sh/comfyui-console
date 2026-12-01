@@ -2,21 +2,32 @@
 // 生成节点：绑定系统工作流库的本地工作流版本 + 提示词 + 参数面板 → Run 提交平台队列。
 // 参数面板（RFC §13 / m02562 反馈）：选定工作流后拉取 param_schema，
 // 渲染可编辑参数（size/int/float/bool/select/text）；媒体参数由画布连线自动填充（只读显示）。
-import { computed, inject, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { Handle, Position, useVueFlow } from '@vue-flow/core'
 import { NodeResizer } from '@vue-flow/node-resizer'
-import { taskApi, workflowApi } from '@/api/modules'
+import { taskApi } from '@/api/modules'
+import { getSelectOptionsCached, getWorkflowVersionCached } from './canvasResourceCache'
+import { activeStatuses, statusMeta } from '../tasks/model'
 import MediaInputSlots from './MediaInputSlots.vue'
+import { canvasPromptParameter } from './workflowSwitch'
+import type { ParameterConfig } from '../generation-config/model'
 import AutoSizeButton from './AutoSizeButton.vue'
 import { useNodeSize } from './useNodeSize'
 import { CANVAS_API_KEY, type CanvasNodeData } from './context'
+import GlobalAssetMentionPicker from './global-assets/GlobalAssetMentionPicker.vue'
+import {
+  collectCanvasMediaItems,
+  insertMentionIntoPrompt,
+  resolveAndFormatMentions,
+  type MentionSelection,
+} from './global-assets/mentionPrompt'
 
 const props = defineProps<{ id: string; data: CanvasNodeData; selected?: boolean }>()
 const api = inject(CANVAS_API_KEY)!
 const { sizeStyle, onResizing, onResizeEnd, restoreAutoSize } = useNodeSize(props, api)
 
 // Handles inside a manually sized, scrollable card move even when its wrapper size stays fixed.
-const { updateNodeInternals } = useVueFlow()
+const { updateNodeInternals, nodes, edges } = useVueFlow()
 let scrollFrame = 0
 function syncPortPositions() {
   if (!scrollFrame) scrollFrame = requestAnimationFrame(() => {
@@ -54,7 +65,7 @@ const params = computed(() => (payload.value.params || {}) as Record<string, any
 
 const STATUS_META: Record<string, { label: string; className: string }> = {
   PENDING: { label: '排队中', className: 'pending' },
-  QUEUED: { label: '排队中', className: 'pending' },
+  QUEUED: { label: statusMeta.QUEUED.label, className: 'pending' },
   DISPATCHING: { label: '调度中', className: 'pending' },
   RUNNING: { label: '生成中', className: 'running' },
   FINALIZING: { label: '生成中', className: 'running' },
@@ -69,6 +80,31 @@ const runMeta = computed(() => (run.value?.status ? STATUS_META[run.value.status
  *  取消走任务管理同源端点 taskApi.cancel，无 bus 事件 → 主视图同步本地置 CANCELLED。 */
 const cancellable = computed(() =>
   ['PENDING', 'QUEUED', 'DISPATCHING', 'RUNNING', 'FINALIZING'].includes(String(run.value?.status || '')),
+)
+
+// Board payloads can lag behind the task table after reload or a missed WS event.
+watch(
+  [() => Number(payload.value.run?.task_id || 0), () => activeStatuses.includes(String(run.value?.status || ''))],
+  ([taskId, active], _, onCleanup) => {
+    if (!taskId || !active) return
+    let current = true
+    let timer: ReturnType<typeof setTimeout> | undefined
+    onCleanup(() => { current = false; clearTimeout(timer) })
+    async function refreshStatus() {
+      const observed = payload.value.run
+      const status = observed?.status
+      try {
+        const task = await taskApi.get(taskId as number)
+        const latest = payload.value.run
+        if (current && latest === observed && latest?.status === status && task.id === taskId) {
+          Object.assign(latest, { status: task.status, error: task.error || null })
+        }
+      } catch { /* Keep the last known state and retry while this task is active. */ }
+      if (current) timer = setTimeout(refreshStatus, 5000)
+    }
+    void refreshStatus()
+  },
+  { immediate: true },
 )
 
 /* ── 参数 schema 拉取（选定工作流后） ─────────────────── */
@@ -107,7 +143,7 @@ watch(
     if (!wfId.value || !wfVersionId.value) return
     schemaLoading.value = true
     try {
-      const detail = await workflowApi.getVersionDetail(wfId.value, wfVersionId.value)
+      const detail = await getWorkflowVersionCached(wfId.value, wfVersionId.value, schemaAttempt.value > 0)
       if (current) paramSpecs.value = (detail?.param_schema || []) as ParamSpec[]
     } catch {
       if (current) schemaUnavailable.value = true
@@ -118,14 +154,13 @@ watch(
   { immediate: true },
 )
 
-// 系统设置选项字典（options_from 解析）：与 select-options 端点一次性拉取
-void import('@/api/modules').then(({ settingsApi }) =>
-  settingsApi.getSelectOptions().then((r: any) => { selectSettings.value = r || {} }).catch(() => {}),
-)
+// 系统设置选项字典（options_from 解析）：全画布共享缓存一次拉取
+void getSelectOptionsCached().then((r) => { selectSettings.value = r || {} })
 
+const primaryPrompt = computed(() => canvasPromptParameter(paramSpecs.value as ParameterConfig[]))
 const editableSpecs = computed(() =>
   paramSpecs.value.filter(
-    (s) => s && s.key && s.key !== 'prompt' && !['image', 'video', 'audio'].includes(String(s.type)),
+    (s) => s && s.key && s.key !== (primaryPrompt.value?.key || 'prompt') && !['image', 'video', 'audio'].includes(String(s.type)),
   ),
 )
 function specValue(spec: ParamSpec): string {
@@ -156,8 +191,86 @@ function onParamInput(spec: ParamSpec, raw: string | boolean) {
 
 const rows = computed(() => Math.min(6, Math.max(3, Math.ceil(prompt.value.length / 28))))
 
+/* ── @引用全局角色 / 场景 / 道具 ───────────────────────── */
+const promptEl = ref<HTMLTextAreaElement | null>(null)
+const mentionOpen = ref(false)
+const mentionQuery = ref('')
+const mentionRange = ref<{ start: number; end: number } | null>(null)
+const autoWireMentionRef = ref(true)
+const imageRefPrompt = ref(true)
+const mentionCanvasMedia = computed(() =>
+  mentionOpen.value ? collectCanvasMediaItems(nodes.value, edges.value, props.id) : [],
+)
+
+function updatePromptValue(nextText: string) {
+  const key = primaryPrompt.value?.key
+  api.updatePayload(props.id, { prompt: nextText, ...(key ? { params: { ...params.value, [key]: nextText } } : {}) }, { silent: true })
+}
+
 function onInput(ev: Event) {
-  api.updatePayload(props.id, { prompt: (ev.target as HTMLTextAreaElement).value }, { silent: true })
+  const target = ev.target as HTMLTextAreaElement
+  const value = target.value
+  updatePromptValue(value)
+
+  const cursor = target.selectionStart ?? value.length
+  const before = value.slice(0, cursor)
+  const hit = before.match(/@([^\s@,，。；;：:\n]{0,24})$/)
+  if (hit) {
+    mentionQuery.value = hit[1] || ''
+    mentionRange.value = { start: cursor - hit[0].length, end: cursor }
+    mentionOpen.value = true
+  } else {
+    mentionOpen.value = false
+    mentionRange.value = null
+  }
+}
+
+function toggleMentionButton() {
+  if (api.readOnly) return
+  if (mentionOpen.value) {
+    mentionOpen.value = false
+    return
+  }
+  const el = promptEl.value
+  const pos = el?.selectionStart ?? prompt.value.length
+  mentionQuery.value = ''
+  mentionRange.value = { start: pos, end: pos }
+  mentionOpen.value = true
+}
+
+async function applyMentionSelections(selections: MentionSelection[]) {
+  if (!selections.length) return
+  const basePrompt = prompt.value
+  const range = mentionRange.value
+  const useWire = autoWireMentionRef.value
+  const useImageRef = imageRefPrompt.value
+  mentionOpen.value = false
+  mentionRange.value = null
+  mentionQuery.value = ''
+
+  const formatted = await resolveAndFormatMentions(
+    api.attachGlobalAssetsToGenerator,
+    props.id,
+    selections,
+    { wire: useWire, imageRefPrompt: useImageRef },
+  )
+  const latestPrompt = prompt.value
+  const effectiveRange = latestPrompt === basePrompt ? range : null
+  const { text: nextText, cursor } = insertMentionIntoPrompt(
+    latestPrompt,
+    formatted.text,
+    effectiveRange,
+    formatted.clauseMode,
+  )
+  updatePromptValue(nextText)
+
+  void nextTick(() => {
+    const el = promptEl.value
+    if (el) {
+      el.focus()
+      el.setSelectionRange(cursor, cursor)
+    }
+  })
 }
 </script>
 
@@ -180,19 +293,42 @@ function onInput(ev: Event) {
         <span v-else class="wf-off">{{ api.readOnly ? '未选工作流' : '未选工作流 · 点击从系统工作流库选择' }}</span>
         <span v-if="!api.readOnly" class="sw">切换</span>
       </button>
+      <div v-if="!api.readOnly" class="mention-bar" @mousedown.stop>
+        <button type="button" class="mention-btn" title="引用本画布图片/视频或全局角色场景道具（支持混选，输入 @ 也可快速唤起）" @click.stop="toggleMentionButton">
+          @ 引用图片/角色/场景
+        </button>
+        <label class="mention-wire" title="插入设定词的同时，自动创建并连入所有所选造型的参考图">
+          <input v-model="autoWireMentionRef" type="checkbox" />
+          <span>带图连线</span>
+        </label>
+      </div>
+      <GlobalAssetMentionPicker
+        :open="mentionOpen && !api.readOnly"
+        :assets="api.globalAssets"
+        :canvas-media="mentionCanvasMedia"
+        :thumbs="api.globalAssetThumbs"
+        :initial-query="mentionQuery"
+        :auto-wire="autoWireMentionRef"
+        :image-ref-prompt="imageRefPrompt"
+        @update:auto-wire="autoWireMentionRef = $event"
+        @update:image-ref-prompt="imageRefPrompt = $event"
+        @close="mentionOpen = false"
+        @confirm="applyMentionSelections"
+      />
       <textarea
+        ref="promptEl"
         class="prompt"
         :readonly="api.readOnly"
         :rows="rows"
         :value="prompt"
-        placeholder="提示词…"
+        placeholder="提示词…（输入 @ 可引用全局角色/场景/道具）"
         spellcheck="false"
         @input="onInput"
         @mousedown.stop
         @keydown.stop
       />
       <button v-if="schemaUnavailable" class="schema-retry nodrag" type="button" @click.stop="schemaAttempt++">无法读取工作流输入 · 重试</button>
-      <MediaInputSlots :unavailable="schemaUnavailable" :node-id="id" :schema="paramSpecs" :version="wfVersionId" :params="params" :loading="schemaLoading" />
+      <MediaInputSlots :unavailable="schemaUnavailable" :node-id="id" :schema="paramSpecs" :version="wfVersionId" :params="params" :frame-overrides="payload.video_frame_overrides" :loading="schemaLoading" />
       <fieldset v-if="editableSpecs.length" class="params" :disabled="api.readOnly">
         <label v-for="spec in editableSpecs" :key="spec.key" class="param-row"
           :title="spec.help || `${spec.label || spec.key}（${spec.type}）`">
@@ -219,11 +355,26 @@ function onInput(ev: Event) {
         </label>
       </fieldset>
       <div class="foot">
-        <button v-if="wfVersionId && !api.readOnly" class="run" :disabled="run?.status === 'RUNNING' || run?.status === 'PENDING' || run?.status === 'QUEUED' || run?.status === 'DISPATCHING' || run?.status === 'FINALIZING'" @click.stop="api.runNode(id)">
+        <button
+          v-if="wfVersionId && !api.readOnly"
+          type="button"
+          class="run nodrag"
+          :disabled="run?.status === 'RUNNING' || run?.status === 'PENDING' || run?.status === 'QUEUED' || run?.status === 'DISPATCHING' || run?.status === 'FINALIZING'"
+          @mousedown.stop
+          @click.stop="api.runNode(id)"
+        >
           ▶ Run
         </button>
         <span v-else-if="!api.readOnly" class="hint">选择工作流后可 Run</span>
-        <button v-if="!api.readOnly && cancellable" type="button" class="cancel" :disabled="cancelling" title="取消排队中的任务（任务管理同一取消通道）" @click.stop="cancelRun">
+        <button
+          v-if="!api.readOnly && cancellable"
+          type="button"
+          class="cancel nodrag"
+          :disabled="cancelling"
+          title="取消排队中的任务（任务管理同一取消通道）"
+          @mousedown.stop
+          @click.stop="cancelRun"
+        >
           {{ cancelling ? '取消中…' : '取消' }}
         </button>
         <span v-if="run?.error" class="err" :title="run.error">{{ String(run.error).slice(0, 60) }}</span>
@@ -237,6 +388,7 @@ function onInput(ev: Event) {
 <style scoped>
 .gen-node {
   box-sizing: border-box;
+  contain: layout style;
   width: 236px;
   min-width: 180px;
   min-height: 120px;
@@ -348,7 +500,7 @@ function onInput(ev: Event) {
 .prompt {
   display: block;
   width: calc(100% - 18px);
-  margin: 8px auto 0;
+  margin: 4px auto 0;
   box-sizing: border-box;
   padding: 8px 10px;
   color: var(--ws-text);
@@ -358,6 +510,143 @@ function onInput(ev: Event) {
   font-size: 11px;
   line-height: 1.6;
   resize: none;
+}
+.mention-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin: 7px 9px 0;
+}
+.mention-btn {
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, #a78bfa 45%, var(--ws-border));
+  background: color-mix(in srgb, #a78bfa 12%, transparent);
+  color: #dcd0ff;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.mention-wire {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  color: var(--ws-text-muted);
+  cursor: pointer;
+}
+.mention-pop {
+  margin: 4px 9px 0;
+  padding: 6px;
+  border-radius: 9px;
+  background: var(--ws-surface-strong);
+  border: 1px solid var(--ws-border-strong);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.48);
+  display: grid;
+  gap: 6px;
+}
+.mention-head {
+  display: flex;
+  gap: 4px;
+}
+.mention-head input {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--ws-border);
+  background: var(--ws-surface-soft);
+  color: var(--ws-text);
+  font-size: 11px;
+}
+.mention-head button {
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid var(--ws-border);
+  background: transparent;
+  color: var(--ws-text-muted);
+  cursor: pointer;
+}
+.mention-empty {
+  padding: 10px;
+  text-align: center;
+  font-size: 11px;
+  color: var(--ws-text-muted);
+}
+.mention-list {
+  max-height: 180px;
+  overflow: auto;
+  display: grid;
+  gap: 4px;
+}
+.mention-item {
+  border: 1px solid var(--ws-border);
+  border-radius: 7px;
+  background: var(--ws-surface-soft);
+  overflow: hidden;
+}
+.mention-main {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 7px;
+  border: 0;
+  background: transparent;
+  color: var(--ws-text);
+  text-align: left;
+  cursor: pointer;
+}
+.mention-main:hover {
+  background: var(--ws-selected);
+}
+.mention-main img, .m-ico {
+  width: 28px;
+  height: 28px;
+  border-radius: 5px;
+  object-fit: cover;
+  flex-shrink: 0;
+  background: rgba(0, 0, 0, 0.25);
+  display: grid;
+  place-items: center;
+}
+.m-copy {
+  min-width: 0;
+  display: grid;
+  gap: 1px;
+}
+.m-copy b {
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.m-copy small {
+  font-size: 10px;
+  color: var(--ws-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mention-vars {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 0 7px 6px;
+}
+.mention-vars button {
+  padding: 2px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--ws-border);
+  background: var(--ws-surface);
+  color: var(--ws-text-muted);
+  font-size: 10px;
+  cursor: pointer;
+}
+.mention-vars button:hover {
+  color: var(--ws-text);
+  border-color: var(--ws-primary);
 }
 
 @supports (field-sizing: content) {

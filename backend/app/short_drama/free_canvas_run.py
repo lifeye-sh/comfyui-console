@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, NamedTuple
+from typing import Any, Callable, NamedTuple
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
@@ -196,58 +196,120 @@ def run_nodes(
         unique_ids.append(node_id)
 
     upstream_by_node = _collect_upstreams(db, board)
+    frame_cache: dict[tuple[int, str, int | None], int] = {}
+    tail_saved_keys: list[str] = []
+
     rows: list[BatchRowIn] = []
     results: list[dict[str, Any]] = []
-    for node_id in unique_ids:
-        node = nodes_by_id.get(node_id)
-        if not node:
-            results.append({"node_id": node_id, "ok": False, "error": "节点不存在"})
-            continue
-        if node.kind != "generator":
-            results.append({"node_id": node_id, "ok": False, "error": "只有生成节点可以运行"})
-            continue
-        payload = node.payload or {}
-        version_id = int(payload.get("workflow_version_id") or 0)
-        version = _workflow_version_active(db, version_id) if version_id else None
-        if not version:
-            results.append({"node_id": node_id, "ok": False, "error": "未选择有效的工作流（仅系统工作流库）"})
-            continue
-        params: dict[str, Any] = dict(payload.get("params") or {})
-        schema = version.param_schema or []
-        # 主提示词映射：payload.prompt → schema 里的 text/textarea 键（如 `text`/`prompt`）
-        prompt_text = str(payload.get("prompt") or "").strip()
-        if prompt_text:
-            text_key = _prompt_text_key(schema) or "prompt"
-            existing_text = params.get(text_key)
-            if existing_text in (None, ""):
-                params[text_key] = prompt_text
-        # 非媒体参数默认值回填（连线注入之前，手填项不覆盖）
-        _fill_param_defaults(db, params, schema)
-        # 手填字符串值按 schema 转换（'0.9'→0.9、'1088x1920' 规范化），避免 validate 误报
-        _coerce_param_values(params, schema)
-        params.pop("source_refs", None)
-        try:
-            _apply_media_inputs(params, version.id, schema, upstream_by_node.get(node_id, []))
-        except ValidationError as exc:
-            results.append({"node_id": node_id, "ok": False, "error": str(exc)})
-            continue
-        params[CANVAS_REF_KEY] = {"board_id": board.id, "node_id": node.id, "node_key": str(node.id)}
-        if payload.get("canvas_client_id"):
-            params[CANVAS_REF_KEY]["client_id"] = payload["canvas_client_id"]
-        rows.append(
-            BatchRowIn(
-                row_no=len(rows),
-                generation_type_id=_workflow_type_id(db, version),
-                workflow_version_id=version.id,
-                params=params,
+    try:
+        for node_id in unique_ids:
+            node = nodes_by_id.get(node_id)
+            if not node:
+                results.append({"node_id": node_id, "ok": False, "error": "节点不存在"})
+                continue
+            if node.kind != "generator":
+                results.append({"node_id": node_id, "ok": False, "error": "只有生成节点可以运行"})
+                continue
+            payload = node.payload or {}
+            version_id = int(payload.get("workflow_version_id") or 0)
+            version = _workflow_version_active(db, version_id) if version_id else None
+            if not version:
+                results.append({"node_id": node_id, "ok": False, "error": "未选择有效的工作流（仅系统工作流库）"})
+                continue
+            params: dict[str, Any] = dict(payload.get("params") or {})
+            schema = version.param_schema or []
+            frame_overrides = (
+                payload.get("video_frame_overrides")
+                if isinstance(payload.get("video_frame_overrides"), dict)
+                else {}
             )
-        )
-        results.append({"node_id": node_id, "ok": True})
 
-    rows = [row for row in rows if row.params.get(CANVAS_REF_KEY)]
-    skipped = [item for item in results if not item.get("ok")]
-    if not rows:
-        raise ValidationError("没有可运行的生成节点：" + ("；".join(str(item.get("error")) for item in skipped) or "未知原因"))
+            def _resolve_video_frame(
+                slot_port: str,
+                wire_port: str,
+                video_rid: int,
+                _overrides: dict[str, Any] = frame_overrides,
+            ) -> int:
+                cfg = _overrides.get(f"{slot_port}:{video_rid}")
+                if not isinstance(cfg, dict):
+                    cfg = _overrides.get(f"{wire_port}:{video_rid}")
+                if not isinstance(cfg, dict):
+                    cfg = {}
+                mode = str(cfg.get("mode") or "tail").strip()
+                if mode not in ("tail", "first", "time"):
+                    mode = "tail"
+                raw_ms = cfg.get("time_ms")
+                t_ms = max(0, int(raw_ms)) if (mode == "time" and raw_ms is not None) else None
+                if mode == "time" and (t_ms is None or t_ms == 0):
+                    mode = "first"
+                    t_ms = None
+                cache_key = (int(video_rid), mode, t_ms)
+                if cache_key in frame_cache:
+                    return frame_cache[cache_key]
+                video = db.get(Resource, int(video_rid))
+                if not video or video.deleted_at is not None or video.media_type != "video":
+                    raise ValidationError("视频资源不存在")
+                res = _ensure_edge_frame_resource(
+                    db,
+                    video,
+                    mode,
+                    time_ms=t_ms,
+                    saved_keys=tail_saved_keys,
+                )
+                frame_cache[cache_key] = int(res.id)
+                return int(res.id)
+
+            # 主提示词映射：payload.prompt → schema 里的 text/textarea 键（如 `text`/`prompt`）
+            prompt_text = str(payload.get("prompt") or "").strip()
+            if prompt_text:
+                text_key = _prompt_text_key(schema) or "prompt"
+                existing_text = params.get(text_key)
+                if existing_text in (None, ""):
+                    params[text_key] = prompt_text
+            # 非媒体参数默认值回填（连线注入之前，手填项不覆盖）
+            _fill_param_defaults(db, params, schema)
+            # 手填字符串值按 schema 转换（'0.9'→0.9、'1088x1920' 规范化），避免 validate 误报
+            _coerce_param_values(params, schema)
+            params.pop("source_refs", None)
+            try:
+                _apply_media_inputs(
+                    params,
+                    version.id,
+                    schema,
+                    upstream_by_node.get(node_id, []),
+                    resolve_video_frame=_resolve_video_frame,
+                )
+            except ValidationError as exc:
+                results.append({"node_id": node_id, "ok": False, "error": str(exc)})
+                continue
+            params[CANVAS_REF_KEY] = {"board_id": board.id, "node_id": node.id, "node_key": str(node.id)}
+            if payload.get("canvas_client_id"):
+                params[CANVAS_REF_KEY]["client_id"] = payload["canvas_client_id"]
+            rows.append(
+                BatchRowIn(
+                    row_no=len(rows),
+                    generation_type_id=_workflow_type_id(db, version),
+                    workflow_version_id=version.id,
+                    params=params,
+                )
+            )
+            results.append({"node_id": node_id, "ok": True})
+
+        rows = [row for row in rows if row.params.get(CANVAS_REF_KEY)]
+        skipped = [item for item in results if not item.get("ok")]
+        if not rows:
+            raise ValidationError("没有可运行的生成节点：" + ("；".join(str(item.get("error")) for item in skipped) or "未知原因"))
+    except Exception:
+        if tail_saved_keys:
+            from app.storage.local_fs import get_storage
+
+            storage = get_storage()
+            for key in tail_saved_keys:
+                try:
+                    storage.delete(key)
+                except Exception:  # noqa: BLE001
+                    pass
+        raise
 
     batch = batch_service.create_batch(
         db,
@@ -331,12 +393,26 @@ def _collect_upstreams(db: Session, board: FreeCanvasBoard) -> dict[int, list[Me
     return upstream
 
 
-def _apply_media_inputs(params: dict[str, Any], version_id: int, schema: list[dict], wires: list[MediaInput]) -> None:
-    """Explicit bindings win. Legacy generic edges fill the remaining unset parameters in edge ID order."""
+def _apply_media_inputs(
+    params: dict[str, Any],
+    version_id: int,
+    schema: list[dict],
+    wires: list[MediaInput],
+    *,
+    resolve_video_frame: Callable[[str, str, int], int] | None = None,
+) -> None:
+    """Explicit bindings win. Legacy generic edges fill remaining unset slots; videos wired to image slots default to tail frames (configurable to first/timestamp)."""
     slots = {f"wf:{version_id}:{i}": spec for i, spec in enumerate(schema)
              if isinstance(spec, dict) and spec.get("key") and spec.get("type") in ("image", "video", "audio")}
     generic: list[MediaInput] = []
     named: dict[str, list[int]] = {}
+    used: set[int] = set()
+
+    def _bind_resource(slot_port: str, wire: MediaInput, target_type: str) -> int:
+        if target_type == "image" and wire.media_type == "video":
+            return resolve_video_frame(slot_port, wire.port, wire.resource_id) if resolve_video_frame else wire.resource_id
+        return wire.resource_id
+
     for wire in wires:
         if not wire.port.startswith("wf:"):
             generic.append(wire)
@@ -345,27 +421,35 @@ def _apply_media_inputs(params: dict[str, Any], version_id: int, schema: list[di
         if spec is None:
             raise ValidationError("连线指向旧工作流输入，请重新连接素材")
         label = spec.get("label") or spec["key"]
-        if wire.media_type != spec["type"]:
+        video_to_image = spec["type"] == "image" and wire.media_type == "video"
+        if wire.media_type != spec["type"] and not video_to_image:
             raise ValidationError(f"输入“{label}”的素材不存在或类型不符")
         values = named.setdefault(wire.port, [])
-        values.append(wire.resource_id)
+        used.add(wire.resource_id)
+        values.append(_bind_resource(wire.port, wire, spec["type"]))
         limit = int(spec.get("max_items") or 0) if spec.get("multiple") else 1
         if limit and len(values) > limit:
             raise ValidationError(f"输入“{label}”最多接入 {limit} 个素材")
-    used = {rid for values in named.values() for rid in values}
     for port, values in named.items():
         spec = slots[port]
         params[spec["key"]] = values if spec.get("multiple") else values[0]
-    for spec in sorted(slots.values(), key=lambda s: (int(s.get("media_order") or 0), str(s["key"]))):
+    for slot_port, spec in sorted(slots.items(), key=lambda kv: (int(kv[1].get("media_order") or 0), str(kv[1]["key"]))):
         key = spec["key"]
         if params.get(key) not in (None, "", []):
             continue
-        matched = [w.resource_id for w in generic if w.resource_id not in used and w.media_type == spec["type"]]
+        exact = [w for w in generic if w.resource_id not in used and w.media_type == spec["type"]]
+        fallback = (
+            [w for w in generic if w.resource_id not in used and w.media_type == "video"]
+            if spec["type"] == "image"
+            else []
+        )
+        matched = exact + fallback
         if matched:
             limit = int(spec.get("max_items") or 0) if spec.get("multiple") else 1
-            take = matched[:limit] if limit else matched
-            params[key] = take if spec.get("multiple") else take[0]
-            used.update(take)
+            chosen = matched[:limit] if limit else matched
+            used.update(w.resource_id for w in chosen)
+            bound = [_bind_resource(slot_port, w, spec["type"]) for w in chosen]
+            params[key] = bound if spec.get("multiple") else bound[0]
 
 
 def listen_task_outputs() -> None:
@@ -548,48 +632,174 @@ def apply_completed_outputs(db: Session, task: Task) -> dict[str, Any] | None:
     }
 
 
-# ---- 尾帧图（m05771-1）：视频 content 节点一键截取最后一帧为新图片资源 + 新 content 节点 ----
+# ---- 首帧/尾帧图（m05771-1）：视频 content 节点一键截取首帧或最后一帧为新图片资源 + 新 content 节点 ----
 
-def extract_tail_frame(db: Session, owner_id: int, board_id: int, node_id: int) -> dict[str, Any]:
-    """截取视频节点的尾帧（最后一帧）为图片资源并落一个新 content 节点。
-
-    资源与节点幂等：同一视频只生成一次尾帧（Resource.meta.extract=tail_frame + source_video）。
-    """
+def _ensure_edge_frame_resource(
+    db: Session,
+    video: Resource,
+    edge: str,
+    *,
+    time_ms: int | None = None,
+    saved_keys: list[str] | None = None,
+) -> Resource:
+    """抽取并持久化视频首帧/尾帧/指定时间帧图片 Resource（同视频同模式幂等复用）。"""
     import io
     import os
     import subprocess
     from datetime import datetime, timezone
 
-    from app.services.resource_service import _sha256, thumbnail_storage_key
+    from sqlalchemy import String as sa_String, cast as sa_cast
+
+    from app.services.resource_service import _sha256, build_image_thumbnail, thumbnail_storage_key
     from app.storage.local_fs import get_storage
+
+    if edge == "time" and time_ms is not None:
+        t_ms = max(0, int(time_ms))
+        label = f"{t_ms / 1000.0:.2f}s 帧"
+        extract_tag = f"time_{t_ms}"
+        suffix = f"_f{t_ms}.jpg"
+    elif edge == "first":
+        t_ms = None
+        label = "首帧"
+        extract_tag = "first_frame"
+        suffix = "_first.jpg"
+    else:
+        t_ms = None
+        label = "尾帧"
+        extract_tag = "tail_frame"
+        suffix = "_tail.jpg"
+
+    storage = get_storage()
+    existing_res = (
+        db.query(Resource)
+        .filter(
+            Resource.deleted_at.is_(None),
+            Resource.meta["extract"].as_string() == extract_tag,
+            sa_cast(Resource.meta["source_video"].as_string(), sa_String) == str(video.id),
+        )
+        .first()
+    )
+    if existing_res and storage.exists(existing_res.storage_key):
+        return existing_res
+
+    if not storage.exists(video.storage_key):
+        raise ValidationError("视频文件不存在")
+    src_path = storage.abs_path(video.storage_key)
+
+    if edge == "time" and t_ms is not None:
+        ffmpeg_cmd = [
+            "ffmpeg", "-v", "error", "-ss", f"{t_ms / 1000.0:.3f}", "-i", src_path,
+            "-frames:v", "1", "-q:v", "2", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+        ]
+    elif edge == "first":
+        ffmpeg_cmd = [
+            "ffmpeg", "-v", "error", "-i", src_path, "-frames:v", "1",
+            "-q:v", "2", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+        ]
+    else:
+        ffmpeg_cmd = [
+            "ffmpeg", "-v", "error", "-sseof", "-0.35", "-i", src_path, "-frames:v", "1",
+            "-q:v", "2", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+        ]
+    proc = subprocess.run(ffmpeg_cmd, capture_output=True, timeout=60)
+    if (proc.returncode != 0 or not proc.stdout) and edge == "time":
+        # 若指定时间戳越界接近结尾导致无帧，兜底回退到尾帧
+        fallback_cmd = [
+            "ffmpeg", "-v", "error", "-sseof", "-0.35", "-i", src_path, "-frames:v", "1",
+            "-q:v", "2", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+        ]
+        proc = subprocess.run(fallback_cmd, capture_output=True, timeout=60)
+    if proc.returncode != 0 or not proc.stdout:
+        raise ValidationError(f"{label}抽取失败（ffmpeg 无输出）")
+    data = proc.stdout
+
+    sha = _sha256(data)
+    stem = os.path.splitext(os.path.basename(video.filename or f"video_{video.id}"))[0][:180]
+    filename = f"{stem}{suffix}"
+    key = f"resources/{datetime.now(timezone.utc):%Y-%m}/{sha[:16]}/{filename}"
+    thumb_key = thumbnail_storage_key(key)
+
+    storage.save_bytes(data, key)
+    if saved_keys is not None:
+        saved_keys.append(key)
+    thumb_data, thumb_w, thumb_h = build_image_thumbnail(data)
+    storage.save_bytes(thumb_data, thumb_key)
+    if saved_keys is not None:
+        saved_keys.append(thumb_key)
+
+    width = height = None
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(data)) as im:
+            width, height = im.size
+    except Exception:  # noqa: BLE001
+        width, height = thumb_w, thumb_h
+
+    frame_meta: dict[str, Any] = {"source_video": video.id, "extract": extract_tag}
+    if t_ms is not None:
+        frame_meta["time_ms"] = t_ms
+    frame_res = Resource(
+        owner_id=video.owner_id,
+        folder_id=video.folder_id,
+        media_type="image",
+        direction="output",
+        filename=filename,
+        mime="image/jpeg",
+        size=len(data),
+        sha256=sha,
+        storage_key=key,
+        thumb_key=thumb_key,
+        width=width,
+        height=height,
+        visibility=video.visibility,
+        meta=frame_meta,
+    )
+    db.add(frame_res)
+    db.flush()
+    return frame_res
+
+
+def _extract_edge_frame(db: Session, owner_id: int, board_id: int, node_id: int, edge: str) -> dict[str, Any]:
+    """截取视频节点的首帧（first）或尾帧（tail）为图片资源并落一个新 content 节点。
+
+    资源与节点幂等：同一视频同方向只生成一次（Resource.meta.extract + source_video）。
+    """
+    import os
+
+    from app.storage.local_fs import get_storage
+
+    is_first = edge == "first"
+    label = "首帧" if is_first else "尾帧"
+    payload_ref_key = "first_of" if is_first else "tail_of"
+    pos_x_offset = -210.0 if is_first else 28.0
 
     board = _load_board(db, owner_id, board_id)
     node = next((n for n in board.nodes if n.id == int(node_id)), None)
     if not node:
         raise BoardNotFoundError("节点不存在")
     if node.kind != "content":
-        raise ValidationError("只有内容节点可以截取尾帧")
+        raise ValidationError(f"只有内容节点可以截取{label}")
     payload = node.payload or {}
     if str(payload.get("media_type") or "") != "video":
-        raise ValidationError("只有视频节点可以截取尾帧")
+        raise ValidationError(f"只有视频节点可以截取{label}")
     resource_id = int(payload.get("resource_id") or 0)
     video = db.get(Resource, resource_id)
     if not video or video.deleted_at is not None:
         raise ValidationError("视频资源不存在")
 
-    # 幂等：该视频已有尾帧资源 → 直接复用（节点已存在则返回它）
-    # meta.source_video 写入为 int，sqlite/MySQL 的 JSON 文本比较需 CAST 成 TEXT
-    from sqlalchemy import cast as sa_cast, String as sa_String
+    storage = get_storage()
+    saved_keys: list[str] = []
+    try:
+        lock_board_for_write(db, board_id)
+        db.refresh(board)
+        base_version = board.lock_version
+        for candidate in board.nodes:
+            if candidate.kind == "content" and (candidate.payload or {}).get(payload_ref_key) == video.id:
+                return {"node": node_out(db, candidate), "resource_id": candidate.payload["resource_id"],
+                        "created": False, "base_version": base_version, "lock_version": base_version}
 
-    existing_res = (
-        db.query(Resource)
-        .filter(
-            Resource.meta["extract"].as_string() == "tail_frame",
-            sa_cast(Resource.meta["source_video"].as_string(), sa_String) == str(video.id),
-        )
-        .first()
-    )
-    if existing_res:
+        frame_res = _ensure_edge_frame_resource(db, video, edge, saved_keys=saved_keys)
         existing_node = (
             db.query(FreeCanvasNode)
             .filter(
@@ -599,95 +809,32 @@ def extract_tail_frame(db: Session, owner_id: int, board_id: int, node_id: int) 
             .all()
         )
         for n in existing_node:
-            if n.payload and int((n.payload or {}).get("resource_id") or 0) == int(existing_res.id):
-                return {"node": node_out(db, n), "resource_id": int(existing_res.id), "created": False}
+            if n.payload and int((n.payload or {}).get("resource_id") or 0) == int(frame_res.id):
+                return {"node": node_out(db, n), "resource_id": int(frame_res.id), "created": False}
 
-    storage = get_storage()
-    if not storage.exists(video.storage_key):
-        raise ValidationError("视频文件不存在")
-    src_path = storage.abs_path(video.storage_key)
-
-    # 末帧抽取（实测：-ss 越界出 0 字节；-sseof 逆序 seek 安全，-0.35s 覆盖末 GOP 至最后 1 帧）
-    proc = subprocess.run(
-        ["ffmpeg", "-v", "error", "-sseof", "-0.35", "-i", src_path, "-frames:v", "1",
-         "-q:v", "2", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"],
-        capture_output=True, timeout=60,
-    )
-    if proc.returncode != 0 or not proc.stdout:
-        raise ValidationError("尾帧抽取失败（ffmpeg 无输出）")
-    data = proc.stdout
-
-    sha = _sha256(data)
-    stem = os.path.splitext(os.path.basename(video.filename or f"video_{video.id}"))[0][:180]
-    filename = f"{stem}_tail.jpg"
-    key = f"resources/{datetime.now(timezone.utc):%Y-%m}/{sha[:16]}/{filename}"
-    thumb_key = thumbnail_storage_key(key)
-    saved_keys: list[str] = []
-    try:
-        lock_board_for_write(db, board_id)
-        db.refresh(board)
-        base_version = board.lock_version
-        for candidate in board.nodes:
-            if candidate.kind == "content" and (candidate.payload or {}).get("tail_of") == video.id:
-                return {"node": node_out(db, candidate), "resource_id": candidate.payload["resource_id"],
-                        "created": False, "base_version": base_version, "lock_version": base_version}
-        storage.save_bytes(data, key)
-        saved_keys.append(key)
-        from app.services.resource_service import build_image_thumbnail
-
-        thumb_data, thumb_w, thumb_h = build_image_thumbnail(data)
-        storage.save_bytes(thumb_data, thumb_key)
-        saved_keys.append(thumb_key)
-        # 实际像素尺寸：用 PIL 读（JPEG 头解析，失败则用缩略图尺寸兜底）
-        width = height = None
-        try:
-            from PIL import Image
-
-            with Image.open(io.BytesIO(data)) as im:
-                width, height = im.size
-        except Exception:  # noqa: BLE001
-            width, height = thumb_w, thumb_h
-        tail = Resource(
-            owner_id=video.owner_id,
-            folder_id=video.folder_id,
-            media_type="image",
-            direction="output",
-            filename=filename,
-            mime="image/jpeg",
-            size=len(data),
-            sha256=sha,
-            storage_key=key,
-            thumb_key=thumb_key,
-            width=width,
-            height=height,
-            visibility=video.visibility,
-            meta={"source_video": video.id, "extract": "tail_frame"},
-        )
-        db.add(tail)
-        db.flush()
-
-        tail_node = FreeCanvasNode(
+        stem = os.path.splitext(os.path.basename(video.filename or f"video_{video.id}"))[0][:180]
+        frame_node = FreeCanvasNode(
             board_id=board.id,
             kind="content",
-            pos_x=float(node.pos_x) + 28.0,
+            pos_x=float(node.pos_x) + pos_x_offset,
             pos_y=float(node.pos_y) + 196.0,
             width=220.0,
             height=180.0,
             payload={
                 "source": "run_output",
-                "resource_id": int(tail.id),
+                "resource_id": int(frame_res.id),
                 "media_type": "image",
                 "label_ids": [],
-                "title": f"尾帧 · {stem}",
-                "tail_of": int(video.id),
+                "title": f"{label} · {stem}",
+                payload_ref_key: int(video.id),
             },
         )
-        db.add(tail_node)
+        db.add(frame_node)
         db.flush()
         board.lock_version = (board.lock_version or 0) + 1
         db.commit()
-        db.refresh(tail_node)
-        return {"node": node_out(db, tail_node), "resource_id": int(tail.id), "created": True,
+        db.refresh(frame_node)
+        return {"node": node_out(db, frame_node), "resource_id": int(frame_res.id), "created": True,
                 "base_version": base_version, "lock_version": base_version + 1}
     except Exception:
         db.rollback()
@@ -697,6 +844,16 @@ def extract_tail_frame(db: Session, owner_id: int, board_id: int, node_id: int) 
             except Exception:  # noqa: BLE001
                 pass
         raise
+
+
+def extract_first_frame(db: Session, owner_id: int, board_id: int, node_id: int) -> dict[str, Any]:
+    """截取视频节点的首帧（第一帧）为图片资源并落一个新 content 节点。"""
+    return _extract_edge_frame(db, owner_id, board_id, node_id, "first")
+
+
+def extract_tail_frame(db: Session, owner_id: int, board_id: int, node_id: int) -> dict[str, Any]:
+    """截取视频节点的尾帧（最后一帧）为图片资源并落一个新 content 节点。"""
+    return _extract_edge_frame(db, owner_id, board_id, node_id, "tail")
 
 
 def node_out(db: Session, node: FreeCanvasNode) -> dict[str, Any]:

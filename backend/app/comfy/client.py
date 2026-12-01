@@ -26,7 +26,11 @@ class ComfyUIClient:
 
     # ---------- HTTP ----------
     async def probe(self) -> dict[str, Any]:
-        r = await self._http.get("/system_stats")
+        # Health checks must finish promptly even when a node is unreachable.
+        # Keep upload/generation timeouts independent of this short probe.
+        r = await asyncio.wait_for(
+            self._http.get("/system_stats", timeout=5.0), timeout=8.0
+        )
         r.raise_for_status()
         return r.json()
 

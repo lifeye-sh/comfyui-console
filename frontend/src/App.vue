@@ -29,6 +29,7 @@ onMounted(async () => {
       <NDialogProvider>
         <NMessageProvider>
           <RouterView />
+          <FeedbackHost />
         </NMessageProvider>
       </NDialogProvider>
     </NLoadingBarProvider>
@@ -38,4 +39,5 @@ onMounted(async () => {
 <script lang="ts">
 import { NConfigProvider, NLoadingBarProvider, NDialogProvider, NMessageProvider } from 'naive-ui'
 import { RouterView } from 'vue-router'
+import FeedbackHost from '@/v2/components/FeedbackHost.vue'
 </script>

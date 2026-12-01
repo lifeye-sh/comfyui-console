@@ -541,6 +541,239 @@ def test_run_checks_saved_revision_before_creating_any_task(monkey_patch_canvas_
     assert submitted.json()["lock_version"] == version + 1
 
 
+def test_extract_first_and_tail_frame(monkey_patch_canvas_enabled: None, monkeypatch) -> None:
+    import io
+    import subprocess
+    from PIL import Image
+    from app.models import FreeCanvasNode, Resource
+    from app.storage.local_fs import get_storage
+
+    _, board_id, _, _ = _setup_board_with_workflow(monkey_patch_canvas_enabled)
+    headers = _headers()
+    storage = get_storage()
+    video_key = "resources/test/sample_video_for_frames.mp4"
+    storage.save_bytes(b"fake-mp4-bytes", video_key)
+
+    with engine_session() as db:
+        video = Resource(
+            owner_id=_admin_id(),
+            media_type="video",
+            direction="input",
+            filename="sample_clip.mp4",
+            mime="video/mp4",
+            size=14,
+            storage_key=video_key,
+        )
+        db.add(video)
+        db.flush()
+        vnode = FreeCanvasNode(
+            board_id=board_id,
+            kind="content",
+            pos_x=300.0,
+            pos_y=120.0,
+            payload={"source": "uploads", "resource_id": video.id, "media_type": "video"},
+        )
+        db.add(vnode)
+        db.commit()
+        video_id = video.id
+        vnode_id = vnode.id
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), color=(120, 180, 220)).save(buf, format="JPEG")
+    fake_jpg = buf.getvalue()
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        seen_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout=fake_jpg, stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    # 1. 首帧截取 + 幂等
+    r1 = client.post(f"/api/v2/free-canvas/boards/{board_id}/nodes/{vnode_id}/first-frame", headers=headers)
+    assert r1.status_code == 200, r1.text
+    b1 = r1.json()
+    assert b1["created"] is True
+    assert b1["node"]["payload"]["first_of"] == video_id
+    assert b1["node"]["payload"]["title"].startswith("首帧")
+    assert "-sseof" not in seen_cmds[0]
+
+    r1_dup = client.post(f"/api/v2/free-canvas/boards/{board_id}/nodes/{vnode_id}/first-frame", headers=headers)
+    assert r1_dup.status_code == 200
+    assert r1_dup.json()["created"] is False
+    assert r1_dup.json()["resource_id"] == b1["resource_id"]
+
+    # 2. 尾帧截取 + 幂等（互不冲突）
+    r2 = client.post(f"/api/v2/free-canvas/boards/{board_id}/nodes/{vnode_id}/tail-frame", headers=headers)
+    assert r2.status_code == 200, r2.text
+    b2 = r2.json()
+    assert b2["created"] is True
+    assert b2["node"]["payload"]["tail_of"] == video_id
+    assert b2["resource_id"] != b1["resource_id"]
+    assert "-sseof" in seen_cmds[1]
+
+
+def test_video_wired_to_image_slot_uses_tail_frame(monkey_patch_canvas_enabled: None, monkeypatch) -> None:
+    import io
+    import subprocess
+    from PIL import Image
+    from app.models import FreeCanvasEdge, FreeCanvasNode, Resource, Task, WorkflowVersion
+    from app.storage.local_fs import get_storage
+
+    _, board_id, _, version_id = _setup_board_with_workflow(monkey_patch_canvas_enabled)
+    headers = _headers()
+    storage = get_storage()
+    video_key = "resources/test/video_wire_to_img_slot.mp4"
+    storage.save_bytes(b"fake-mp4-bytes-wire", video_key)
+
+    with engine_session() as db:
+        wv = db.get(WorkflowVersion, version_id)
+        assert wv is not None
+        wv.param_schema = [
+            {"key": "head", "type": "image", "label": "首帧"},
+            {"key": "tail", "type": "image", "label": "尾帧"},
+        ]
+        video = Resource(
+            owner_id=_admin_id(),
+            media_type="video",
+            direction="input",
+            filename="wire_clip.mp4",
+            mime="video/mp4",
+            size=19,
+            storage_key=video_key,
+        )
+        db.add(video)
+        db.flush()
+        vnode = FreeCanvasNode(
+            board_id=board_id,
+            kind="content",
+            pos_x=100.0,
+            pos_y=100.0,
+            payload={"source": "uploads", "resource_id": video.id, "media_type": "video"},
+        )
+        gnode = FreeCanvasNode(
+            board_id=board_id,
+            kind="generator",
+            pos_x=420.0,
+            pos_y=100.0,
+            payload={"workflow_version_id": version_id, "prompt": "continue motion", "params": {"tail": ""}},
+        )
+        db.add_all([vnode, gnode])
+        db.flush()
+        # 显式连线到 head 图片槽（wf:<ver>:0 -> spec key 'head', type='image'）
+        db.add(
+            FreeCanvasEdge(
+                board_id=board_id,
+                from_node_id=vnode.id,
+                from_port="out",
+                to_node_id=gnode.id,
+                to_port=f"wf:{version_id}:0",
+            )
+        )
+        db.commit()
+        vnode_id, gnode_id, vid = vnode.id, gnode.id, video.id
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), color=(15, 190, 90)).save(buf, format="JPEG")
+    fake_jpg = buf.getvalue()
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        seen_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout=fake_jpg, stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    run_resp = client.post(
+        f"/api/v2/free-canvas/boards/{board_id}/run",
+        json={"node_ids": [gnode_id]},
+        headers=headers,
+    )
+    assert run_resp.status_code == 200, run_resp.text
+    task_id = run_resp.json()["results"][0]["task_id"]
+    assert len(seen_cmds) == 1 and "-sseof" in seen_cmds[0]
+
+    with engine_session() as db:
+        task = db.get(Task, task_id)
+        assert task is not None
+        bound_head = int(task.params["head"])
+        assert bound_head != vid
+        tail_res = db.get(Resource, bound_head)
+        assert tail_res is not None
+        assert tail_res.media_type == "image"
+        assert tail_res.meta.get("extract") == "tail_frame"
+        assert int(tail_res.meta.get("source_video") or 0) == vid
+
+    # 再次通过通用端口连接同视频，应复用同一尾帧 Resource（不重复调用 ffmpeg）
+    with engine_session() as db:
+        db.query(FreeCanvasEdge).filter(FreeCanvasEdge.to_node_id == gnode_id).delete()
+        db.add(
+            FreeCanvasEdge(
+                board_id=board_id,
+                from_node_id=vnode_id,
+                from_port="out",
+                to_node_id=gnode_id,
+                to_port="in",
+            )
+        )
+        db.commit()
+
+    run_resp2 = client.post(
+        f"/api/v2/free-canvas/boards/{board_id}/run",
+        json={"node_ids": [gnode_id]},
+        headers=headers,
+    )
+    assert run_resp2.status_code == 200, run_resp2.text
+    assert len(seen_cmds) == 1  # 复用同一尾帧，未重复触发 ffmpeg
+    with engine_session() as db:
+        task2 = db.get(Task, run_resp2.json()["results"][0]["task_id"])
+        assert task2 is not None
+        assert int(task2.params["head"]) == bound_head
+
+    # 用户显式改选为「首帧」与「指定 2.45s 帧」
+    with engine_session() as db:
+        g = db.get(FreeCanvasNode, gnode_id)
+        assert g is not None
+        p = dict(g.payload or {})
+        p["video_frame_overrides"] = {f"wf:{version_id}:0:{vid}": {"mode": "first"}}
+        g.payload = p
+        db.commit()
+
+    run_first = client.post(
+        f"/api/v2/free-canvas/boards/{board_id}/run",
+        json={"node_ids": [gnode_id]},
+        headers=headers,
+    )
+    assert run_first.status_code == 200, run_first.text
+    assert len(seen_cmds) == 2
+    assert "-sseof" not in seen_cmds[1]
+    with engine_session() as db:
+        t_first = db.get(Task, run_first.json()["results"][0]["task_id"])
+        r_first = db.get(Resource, int(t_first.params["head"]))
+        assert r_first is not None and r_first.meta.get("extract") == "first_frame"
+
+    with engine_session() as db:
+        g = db.get(FreeCanvasNode, gnode_id)
+        assert g is not None
+        p = dict(g.payload or {})
+        p["video_frame_overrides"] = {f"wf:{version_id}:0:{vid}": {"mode": "time", "time_ms": 2450}}
+        g.payload = p
+        db.commit()
+
+    run_time = client.post(
+        f"/api/v2/free-canvas/boards/{board_id}/run",
+        json={"node_ids": [gnode_id]},
+        headers=headers,
+    )
+    assert run_time.status_code == 200, run_time.text
+    assert len(seen_cmds) == 3
+    assert "-ss" in seen_cmds[2] and "2.450" in seen_cmds[2]
+    with engine_session() as db:
+        t_time = db.get(Task, run_time.json()["results"][0]["task_id"])
+        r_time = db.get(Resource, int(t_time.params["head"]))
+        assert r_time is not None and r_time.meta.get("extract") == "time_2450"
+
+
 # ---- helpers ----
 
 def _admin_id() -> int:

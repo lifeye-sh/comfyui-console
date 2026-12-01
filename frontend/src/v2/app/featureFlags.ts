@@ -37,14 +37,14 @@ export function setUiPreference(version: 'v1' | 'v2'): void {
 }
 
 export function isShortDramaEnabled(): boolean {
-  return isV2Enabled() && envFlag(import.meta.env.VITE_UI_V2_1_SHORT_DRAMA_ENABLED, true)
+  return isV2Enabled() && envFlag(import.meta.env.VITE_UI_V2_1_SHORT_DRAMA_ENABLED, false)
 }
 
 /**
- * V3 AI 导演前期制作模块（实验）。默认关闭，灰度开放。
+ * V3 AI 导演前期制作模块（已废弃）。
  */
 export function isV3DirectorEnabled(): boolean {
-  return isShortDramaEnabled() && envFlag(import.meta.env.VITE_V3_DIRECTOR_ENABLED, false)
+  return false
 }
 
 /**
@@ -55,8 +55,8 @@ export function isAIAssistantEnabled(): boolean {
 }
 
 /**
- * V5 自由画布（RFC §13）。默认关闭；后端 v5_canvas_enabled 关闭时 /api/v2/free-canvas* 一律 404。
+ * V5 自由画布（RFC §13）。已与短剧模块解耦，独立开关控制；后端 v5_canvas_enabled 关闭时 /api/v2/free-canvas* 返回 404。
  */
 export function isV5CanvasEnabled(): boolean {
-  return isShortDramaEnabled() && envFlag(import.meta.env.VITE_V5_CANVAS_ENABLED, false)
+  return isV2Enabled() && envFlag(import.meta.env.VITE_V5_CANVAS_ENABLED, false)
 }

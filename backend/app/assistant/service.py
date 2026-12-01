@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -24,7 +25,15 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import AIGenerationRecord, AssistantAction, AssistantMessage, AssistantUsage
+from app.models import (
+    AIGenerationRecord,
+    AIProviderConfig,
+    AssistantAction,
+    AssistantMessage,
+    AssistantPlanRun,
+    AssistantUsage,
+    Setting,
+)
 from app.assistant import actions, plans, prompts
 from app.assistant.tools import registry
 from app.short_drama.ai_service import _endpoint, decrypt_api_key, provider
@@ -63,8 +72,59 @@ def _check_rate_limit(db: Session, user_id: int) -> None:
         )
 
 
+def _resolve_provider(db: Session) -> AIProviderConfig:
+    """优先使用系统设置中为 AI 助手单独指定的模型，未配置或停用时回退全局默认模型。"""
+    setting = db.get(Setting, "assistant_provider_config_id")
+    if setting and setting.value is not None:
+        raw = setting.value
+        pid = raw.get("id") if isinstance(raw, dict) else raw
+        try:
+            pid_int = int(pid)
+        except (TypeError, ValueError):
+            pid_int = 0
+        if pid_int > 0:
+            cfg = (
+                db.query(AIProviderConfig)
+                .filter(AIProviderConfig.id == pid_int, AIProviderConfig.enabled.is_(True))
+                .first()
+            )
+            if cfg is not None:
+                return cfg
+    return provider(db, None)
+
+
+def _format_action_memory(action: AssistantAction) -> str:
+    status_label = {
+        "pending": "待确认",
+        "confirmed": "已确认执行",
+        "rejected": "已取消",
+        "expired": "已过期",
+    }.get(action.status, action.status)
+    parts = [f"动作 #{action.id}({action.action_type}) {status_label}"]
+    res = action.result if isinstance(action.result, dict) else {}
+    if res.get("batch_id"):
+        parts.append(f"批次 #{res['batch_id']}")
+    if res.get("task_ids"):
+        parts.append(f"任务 {res['task_ids'][:6]}")
+    if res.get("resource_ids"):
+        parts.append(f"素材 {res['resource_ids'][:6]}")
+    return "，".join(parts)
+
+
+def _format_plan_memory(plan: AssistantPlanRun) -> str:
+    status_label = {
+        "awaiting_approval": "待批准",
+        "running": "执行中",
+        "paused": "已暂停",
+        "done": "已完成",
+        "failed": "已失败",
+        "cancelled": "已终止",
+    }.get(plan.status, plan.status)
+    return f"计划 #{plan.id}「{(plan.goal or '')[:40]}」{status_label}"
+
+
 def history_messages(db: Session, conversation_id: int, user_id: int, limit: int | None = None) -> list[dict[str, str]]:
-    """最近 N 条历史（A 期 CRUD 面），旧→新。"""
+    """最近 N 条历史（A 期 CRUD 面 + 多轮动作产物摘要记忆），旧→新。"""
     cap = limit if limit is not None else settings.assistant_context_messages
     rows = (
         db.query(AssistantMessage)
@@ -73,7 +133,52 @@ def history_messages(db: Session, conversation_id: int, user_id: int, limit: int
         .limit(max(1, cap))
         .all()
     )
-    return [{"role": r.role, "content": r.content} for r in reversed(rows)]
+    ordered = list(reversed(rows))
+    action_ids: set[int] = set()
+    plan_ids: set[int] = set()
+    for r in ordered:
+        if r.role != "assistant" or not isinstance(r.meta_json, dict):
+            continue
+        for t in r.meta_json.get("trace") or []:
+            if not isinstance(t, dict):
+                continue
+            if t.get("action_id"):
+                action_ids.add(int(t["action_id"]))
+            if t.get("plan_id"):
+                plan_ids.add(int(t["plan_id"]))
+
+    actions_map = (
+        {a.id: a for a in db.query(AssistantAction).filter(AssistantAction.id.in_(action_ids)).all()}
+        if action_ids
+        else {}
+    )
+    plans_map = (
+        {p.id: p for p in db.query(AssistantPlanRun).filter(AssistantPlanRun.id.in_(plan_ids)).all()}
+        if plan_ids
+        else {}
+    )
+
+    out: list[dict[str, str]] = []
+    for r in ordered:
+        content = r.content
+        if r.role == "assistant" and isinstance(r.meta_json, dict):
+            notes: list[str] = []
+            seen_keys: set[str] = set()
+            for t in r.meta_json.get("trace") or []:
+                if not isinstance(t, dict):
+                    continue
+                aid = t.get("action_id")
+                if aid and f"a:{aid}" not in seen_keys and int(aid) in actions_map:
+                    seen_keys.add(f"a:{aid}")
+                    notes.append(_format_action_memory(actions_map[int(aid)]))
+                pid = t.get("plan_id")
+                if pid and f"p:{pid}" not in seen_keys and int(pid) in plans_map:
+                    seen_keys.add(f"p:{pid}")
+                    notes.append(_format_plan_memory(plans_map[int(pid)]))
+            if notes:
+                content = f"{content}\n[系统记忆：{'；'.join(notes)}]"
+        out.append({"role": r.role, "content": content})
+    return out
 
 
 def _chat_call(
@@ -107,23 +212,144 @@ def _chat_call(
     return message, int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
 
 
+_DEFAULT_CHAT_CALL = _chat_call
+
+
+def _chat_call_stream(
+    db: Session,
+    user: Any,
+    provider_config: Any,
+    messages: list[dict[str, Any]],
+    tools: list[dict] | None,
+) -> Iterator[tuple[str, Any]]:
+    """真流式调用 OpenAI 兼容 chat/completions；若 _chat_call 被单测 patch 或上游非 SSE 则自动降级。"""
+    if _chat_call is not _DEFAULT_CHAT_CALL:
+        msg, pt, ct = _chat_call(db, user, provider_config, messages, tools)
+        yield ("done", (msg, pt, ct))
+        return
+
+    payload: dict[str, Any] = {
+        "model": provider_config.model,
+        "messages": messages,
+        "temperature": 0.3,
+        "max_tokens": provider_config.max_tokens,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
+
+    headers = {
+        "Authorization": f"Bearer {decrypt_api_key(provider_config.api_key_encrypted)}",
+        "Content-Type": "application/json",
+    }
+    content_parts: list[str] = []
+    tool_calls_acc: dict[int, dict[str, Any]] = {}
+    prompt_tokens = 0
+    completion_tokens = 0
+
+    with httpx.stream(
+        "POST",
+        _endpoint(provider_config.base_url),
+        headers=headers,
+        json=payload,
+        timeout=provider_config.timeout_seconds,
+    ) as response:
+        response.raise_for_status()
+        ctype = (response.headers.get("content-type") or "").lower()
+        if "text/event-stream" not in ctype:
+            body = json.loads(response.read().decode("utf-8", errors="ignore") or "{}")
+            choice = (body.get("choices") or [{}])[0]
+            msg = choice.get("message") or {}
+            usage = body.get("usage") or {}
+            yield ("done", (msg, int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)))
+            return
+
+        for raw_line in response.iter_lines():
+            line = raw_line.strip()
+            if not line or not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if data_str == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data_str)
+            except ValueError:
+                continue
+            usage = chunk.get("usage")
+            if isinstance(usage, dict):
+                prompt_tokens = int(usage.get("prompt_tokens") or prompt_tokens)
+                completion_tokens = int(usage.get("completion_tokens") or completion_tokens)
+            choices = chunk.get("choices") or []
+            if not choices:
+                continue
+            delta = choices[0].get("delta") or {}
+            for tc in delta.get("tool_calls") or []:
+                idx = int(tc.get("index", 0))
+                slot = tool_calls_acc.setdefault(
+                    idx,
+                    {"id": tc.get("id") or f"call_{idx}", "type": "function", "function": {"name": "", "arguments": ""}},
+                )
+                if tc.get("id"):
+                    slot["id"] = tc["id"]
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    slot["function"]["name"] += fn["name"]
+                if fn.get("arguments"):
+                    slot["function"]["arguments"] += fn["arguments"]
+            delta_content = delta.get("content")
+            if isinstance(delta_content, str) and delta_content:
+                content_parts.append(delta_content)
+                if not tool_calls_acc:
+                    yield ("delta", delta_content)
+
+    assembled: dict[str, Any] = {"role": "assistant", "content": "".join(content_parts)}
+    if tool_calls_acc:
+        assembled["tool_calls"] = [tool_calls_acc[k] for k in sorted(tool_calls_acc.keys())]
+    yield ("done", (assembled, prompt_tokens, completion_tokens))
+
+
 def run_turn(
     db: Session,
     user: Any,
     conversation: Any,
     user_message: str,
     context_page: str = "",
+    workspace_context: dict[str, Any] | None = None,
+    attachments: list[int] | None = None,
 ) -> tuple[AssistantMessage, list[dict[str, Any]]]:
-    """执行一轮对话：返回 (assistant 消息行, 本轮工具调用 trace)。
+    """同步执行一轮对话：返回 (assistant 消息行, 本轮工具调用 trace)。"""
+    final_pair: tuple[AssistantMessage, list[dict[str, Any]]] | None = None
+    for ev_type, ev_val in run_turn_stream(
+        db,
+        user,
+        conversation,
+        user_message,
+        context_page=context_page,
+        workspace_context=workspace_context,
+        attachments=attachments,
+    ):
+        if ev_type == "done":
+            final_pair = ev_val
+    assert final_pair is not None
+    return final_pair
 
-    trace 元素形如 {"name","status","args","summary","elapsed_ms"}，
-    SSE 层用它发 tool 事件；消息 meta 里也带一份完整 trace。
-    db.commit() 由调用方（SSE 路由在生成器内）负责。
-    """
+
+def run_turn_stream(
+    db: Session,
+    user: Any,
+    conversation: Any,
+    user_message: str,
+    context_page: str = "",
+    workspace_context: dict[str, Any] | None = None,
+    attachments: list[int] | None = None,
+) -> Iterator[tuple[str, Any]]:
+    """真流式执行一轮对话：实时产出 tool / action / plan / canvas_op / token / done 事件。"""
     if not settings.assistant_enabled:
         raise AssistantConfigurationError("助手未启用")
     _check_rate_limit(db, user.id)
-    provider_config = provider(db, None)  # 复用默认文本供应商；无配置抛 AIConfigurationError
+    provider_config = _resolve_provider(db)  # 优先助手专属模型，未配置则回退默认文本供应商
 
     trace: list[dict[str, Any]] = []
     user_id = user.id
@@ -136,6 +362,8 @@ def run_turn(
         tool_names=tool_names,
         capabilities=prompts.summarize_generation_capabilities(db),
         context_page=context_page,
+        workspace_context=workspace_context,
+        attachments=attachments,
     )
     llm_messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
     llm_messages.extend(history_messages(db, conversation.id, user_id))
@@ -179,12 +407,57 @@ def run_turn(
             "message": "计划已生成，等待用户在计划卡上确认后开始执行。",
         }
 
-    registry.set_plan_handler(_draft_plan)
+    plan_token = registry.set_plan_handler(_draft_plan)
+    try:
+        yield from _run_turn_loop(
+            db=db,
+            user=user,
+            conversation=conversation,
+            user_message=user_message,
+            context_page=context_page,
+            attachments=attachments,
+            provider_config=provider_config,
+            llm_messages=llm_messages,
+            tools_payload=tools_payload,
+            trace=trace,
+            started=started,
+        )
+    finally:
+        registry.reset_plan_handler(plan_token)
+
+
+def _run_turn_loop(
+    *,
+    db: Session,
+    user: Any,
+    conversation: Any,
+    user_message: str,
+    context_page: str,
+    attachments: list[int] | None = None,
+    provider_config: Any,
+    llm_messages: list[dict[str, Any]],
+    tools_payload: list[dict[str, Any]],
+    trace: list[dict[str, Any]],
+    started: float,
+) -> Iterator[tuple[str, Any]]:
+    user_id = user.id
+    input_tokens = 0
+    output_tokens = 0
+    streamed_any_token = False
 
     # ---- 2. Agent 循环（≤ assistant_max_tool_rounds） ----
     final_text = ""
     for _round in range(max(1, settings.assistant_max_tool_rounds)):
-        message, pt, ct = _chat_call(db, user, provider_config, llm_messages, tools_payload)
+        message: dict[str, Any] = {}
+        pt = ct = 0
+        round_streamed = False
+        for ev_type, ev_val in _chat_call_stream(db, user, provider_config, llm_messages, tools_payload):
+            if ev_type == "delta":
+                round_streamed = True
+                streamed_any_token = True
+                yield ("token", ev_val)
+            elif ev_type == "done":
+                message, pt, ct = ev_val
         input_tokens += pt
         output_tokens += ct
 
@@ -193,6 +466,10 @@ def run_turn(
 
         if not tool_calls:
             final_text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+            if not round_streamed and final_text:
+                for i in range(0, len(final_text), 24):
+                    yield ("token", final_text[i : i + 24])
+                streamed_any_token = True
             break
 
         llm_messages.append(
@@ -213,16 +490,20 @@ def run_turn(
             t_started = time.time()
             result: dict[str, Any] = registry.dispatch(db, user, name, args)
             elapsed = round((time.time() - t_started) * 1000)
-            trace.append(
-                {
-                    "name": name,
-                    "status": "ok" if result.get("ok") else "error",
-                    "code": result.get("code"),
-                    "args": args,
-                    "summary": _summarize_result(result),
-                    "elapsed_ms": elapsed,
-                }
-            )
+            t_item = {
+                "name": name,
+                "status": "ok" if result.get("ok") else "error",
+                "code": result.get("code"),
+                "args": args,
+                "summary": _summarize_result(result),
+                "elapsed_ms": elapsed,
+            }
+            trace.append(t_item)
+            yield ("tool", t_item)
+            if result.get("ok") and isinstance(result.get("canvas_op"), dict):
+                yield ("canvas_op", result["canvas_op"])
+            if result.get("ok") and isinstance(result.get("timeline_op"), dict):
+                yield ("timeline_op", result["timeline_op"])
             # ---- L1 工具：把提案持久化为待确认动作（两阶段确认，docs/v4 §4.4） ----
             if result.get("ok") and name == "draft_generation" and settings.assistant_tools_enabled != "l0":
                 actions.create_action(
@@ -258,6 +539,7 @@ def run_turn(
                             "action_id": pending.id,
                         }
                     )
+                    yield ("action", pending.id)
             # ---- L3/Admin 高危工具：提案阶段只落确认动作（永不免确认） ----
             _ACTION_TOOL_TYPES = {
                 "cancel_tasks": "cancel_tasks",
@@ -275,7 +557,7 @@ def run_turn(
             }
             if (
                 result.get("ok")
-                and (name in registry.L3_TOOLS or name in registry.ADMIN_TOOLS)
+                and (name in registry.L1_TOOLS or name in registry.L3_TOOLS or name in registry.ADMIN_TOOLS)
                 and result.get("action_required")
                 and settings.assistant_tools_enabled not in ("l0",)
             ):
@@ -310,6 +592,7 @@ def run_turn(
                         "action_id": pending.id,
                     }
                 )
+                yield ("action", pending.id)
             # ---- L2 工具：计划单生成成功 → trace 标记 plan，由 SSE 层发 plan 事件 ----
             if result.get("ok") and name == "draft_plan" and result.get("plan_id"):
                 trace.append(
@@ -323,6 +606,7 @@ def run_turn(
                         "plan_id": result["plan_id"],
                     }
                 )
+                yield ("plan", result["plan_id"])
             llm_messages.append(
                 {
                     "role": "tool",
@@ -336,16 +620,26 @@ def run_turn(
         input_tokens += pt
         output_tokens += ct
         final_text = message.get("content") or "（本轮工具调用超出上限，未能给出结论，请换个更具体的问题）"
+        if not streamed_any_token:
+            for i in range(0, len(final_text), 24):
+                yield ("token", final_text[i : i + 24])
 
     if not final_text:
         final_text = "（我没有生成有效回答，请换个问法。）"
+        if not streamed_any_token:
+            yield ("token", final_text)
 
     # ---- 3. 落库：用户消息 + 助手消息 + usage + AIGenerationRecord ----
+    user_meta: dict[str, Any] = {}
+    if context_page:
+        user_meta["context_page"] = context_page
+    if attachments:
+        user_meta["attachments"] = attachments[:10]
     user_row = AssistantMessage(
         conversation_id=conversation.id,
         role="user",
         content=user_message,
-        meta_json={"context_page": context_page} if context_page else {},
+        meta_json=user_meta,
     )
     db.add(user_row)
 
@@ -385,7 +679,7 @@ def run_turn(
     )
 
     conversation.last_message_at = assistant_row.created_at
-    return assistant_row, trace
+    yield ("done", (assistant_row, trace))
 
 
 def _summarize_result(result: dict[str, Any]) -> str:
@@ -403,19 +697,51 @@ def _summarize_result(result: dict[str, Any]) -> str:
     return "ok"
 
 
+def _clip_json_value(value: Any, *, max_str: int, max_items: int, depth: int = 0) -> Any:
+    if depth >= 5:
+        return "…"
+    if isinstance(value, str):
+        return value if len(value) <= max_str else value[:max_str] + "…"
+    if isinstance(value, list):
+        sliced = [_clip_json_value(v, max_str=max_str, max_items=max_items, depth=depth + 1) for v in value[:max_items]]
+        if len(value) > max_items:
+            sliced.append(f"…（省略其余 {len(value) - max_items} 项）")
+        return sliced
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for idx, (k, v) in enumerate(value.items()):
+            if idx >= max_items:
+                out["_truncated_keys"] = len(value) - max_items
+                break
+            out[str(k)] = _clip_json_value(v, max_str=max_str, max_items=max_items, depth=depth + 1)
+        return out
+    return value
+
+
 def _budget_result(result: dict[str, Any]) -> dict[str, Any]:
-    """回灌给 LLM 的工具结果（≤2KB 截断预算）。"""
-    payload = {"ok": result.get("ok", False), "code": result.get("code"), "message": result.get("message")}
+    """回灌给 LLM 的工具结果（≤2KB 结构化裁剪，绝不对半截 JSON 二次反序列化）。"""
+    payload: dict[str, Any] = {
+        "ok": result.get("ok", False),
+        "code": result.get("code"),
+        "message": result.get("message"),
+    }
     if not result.get("ok"):
         return payload
-    serialized = json.dumps(result.get("data"), ensure_ascii=False)
-    if serialized and len(serialized.encode("utf-8")) > 2048:
-        payload["data"] = json.loads(
-            bytes(serialized[:1024], "utf-8").decode("utf-8", errors="ignore") or '"…"',
-        )
-        payload["truncated"] = True
-    else:
-        payload["data"] = result.get("data")
-        if result.get("total") is not None:
-            payload["total"] = result["total"]
+    data = result.get("data")
+    if result.get("total") is not None:
+        payload["total"] = result["total"]
+    serialized = json.dumps(data, ensure_ascii=False)
+    if len(serialized.encode("utf-8")) <= 2048:
+        payload["data"] = data
+        return payload
+
+    for max_items, max_str in ((10, 240), (6, 120), (3, 60)):
+        clipped = _clip_json_value(data, max_str=max_str, max_items=max_items)
+        if len(json.dumps(clipped, ensure_ascii=False).encode("utf-8")) <= 1800:
+            payload["data"] = clipped
+            payload["truncated"] = True
+            return payload
+
+    payload["data"] = {"preview": serialized[:600] + "…"}
+    payload["truncated"] = True
     return payload

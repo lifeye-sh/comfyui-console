@@ -10,7 +10,8 @@ export type GeometryChange = { id: string; before: Geometry; after: Geometry }
 type GeometryUpdate = { id: string; value: Geometry }
 export type FragmentNode = { id: string; position: { x: number; y: number }; data: CanvasNodeData }
 type Fragment = { label: string; operation: 'add' | 'remove'; fragment: FragmentNode[]; links: Link[] }
-type Edit = { label: string; removed: Link[]; added: Link[] } | { label: string; nodes: GeometryChange[] } | Fragment
+type PayloadChange = { id: string; before: Record<string, any>; after: Record<string, any> }
+type Edit = { label: string; removed: Link[]; added: Link[]; payload?: PayloadChange } | { label: string; nodes: GeometryChange[] } | Fragment
 type History = { undo: Edit[]; redo: Edit[] }
 const fields = ['x', 'y', 'width', 'height'] as const
 
@@ -61,6 +62,7 @@ function validEdit(edit: Edit): boolean {
       })
     })
   }
+  if (edit.payload && (!edit.payload.id || !edit.payload.before || !edit.payload.after)) return false
   return Array.isArray(edit.removed) && edit.removed.every(validLink)
     && Array.isArray(edit.added) && edit.added.every(validLink)
 }
@@ -72,6 +74,7 @@ export function useCanvasHistory(
   applyGeometry: (updates: GeometryUpdate[]) => void,
   applyNodes: (removeIds: string[], add: FragmentNode[], restoring: boolean) => void,
   restoreId: (node: FragmentNode) => string,
+  applyPayload?: (id: string, patch: Record<string, any>) => void,
 ) {
   const history = shallowRef<History>({ undo: [], redo: [] })
   const storageKey = computed(() => boardId() ? 'free-canvas:edge-history:v1:' + boardId() : '')
@@ -126,8 +129,9 @@ export function useCanvasHistory(
     return true
   }
 
-  function replaceEdges(removeIds: string[], add: Connection[], label: string) {
+  function replaceEdges(removeIds: string[], add: Connection[], label: string, payload?: PayloadChange) {
     if (!boardId()) return false
+    if (payload && (!applyPayload || !nodes.value.has(payload.id))) return false
     const deleting = new Set(removeIds)
     const removedEdges = getEdges().filter(e => deleting.has(e.id))
     if (removedEdges.length !== deleting.size) return false
@@ -143,10 +147,12 @@ export function useCanvasHistory(
     const removedKeys = new Set(removed.map(key))
     const changedRemoved = removed.filter(e => !addedKeys.has(key(e)))
     const changedAdded = added.filter(e => !removedKeys.has(key(e)))
-    if (!changedRemoved.length && !changedAdded.length) return false
+    if (!changedRemoved.length && !changedAdded.length && !payload) return false
+    if (payload) applyPayload!(payload.id, payload.after)
     apply(removedEdges.filter((_, i) => !addedKeys.has(key(removed[i]))).map(e => e.id),
       add.filter((_, i) => !removedKeys.has(key(added[i]))))
-    record({ label, removed: changedRemoved, added: changedAdded })
+    record({ label, removed: changedRemoved, added: changedAdded,
+      ...(payload ? { payload: { ...JSON.parse(JSON.stringify(payload)), id: nodes.value.get(payload.id)! } } : {}) })
     return true
   }
 
@@ -236,6 +242,13 @@ export function useCanvasHistory(
       }
       return { edit, apply: () => applyGeometry(updates) }
     }
+    const payloadId = edit.payload && localIds.value.get(edit.payload.id)
+    if (edit.payload) {
+      if (!payloadId || !applyPayload) return null
+      const expected = direction === 'undo' ? edit.payload.after : edit.payload.before
+      const current = byId.value.get(payloadId)?.data?.canvas.payload
+      if (!current || Object.keys(expected).some(k => JSON.stringify(current[k]) !== JSON.stringify(expected[k]))) return null
+    }
     const removeIds: string[] = []
     const add: Connection[] = []
     for (const e of direction === 'undo' ? edit.added : edit.removed) {
@@ -249,11 +262,25 @@ export function useCanvasHistory(
       if (!source || !target || edges.value.has(key(e))) return null
       add.push({ ...e, source, target })
     }
-    return { edit, apply: () => apply(removeIds, add) }
+    return { edit, apply: () => {
+      if (edit.payload) applyPayload!(payloadId!, direction === 'undo' ? edit.payload.before : edit.payload.after)
+      apply(removeIds, add)
+    } }
+  }
+
+  function recordPayload(id: string, before: Record<string, any>, after: Record<string, any>, label: string) {
+    if (!boardId() || !applyPayload) return false
+    const stable = nodes.value.get(id)
+    if (!stable) return false
+    applyPayload(id, after)
+    record({ label, removed: [], added: [], payload: { id: stable, before, after } })
+    return true
   }
 
   const undo = computed(() => plan('undo'))
   const redo = computed(() => plan('redo'))
+  const undoList = computed(() => history.value.undo.map((e, i) => ({ index: i, label: e.label })))
+  const redoList = computed(() => history.value.redo.map((e, i) => ({ index: i, label: e.label })))
   function replay(direction: 'undo' | 'redo') {
     const action = direction === 'undo' ? undo.value : redo.value
     if (!action) return false
@@ -262,8 +289,17 @@ export function useCanvasHistory(
     store({ ...history.value, [direction]: history.value[direction].slice(0, -1), [other]: [...history.value[other], replayed] })
     return true
   }
+  function replaySteps(direction: 'undo' | 'redo', count: number) {
+    let applied = 0
+    for (let i = 0; i < count; i++) {
+      if (!replay(direction)) break
+      applied++
+    }
+    return applied
+  }
   return {
-    replaceEdges, changeGeometry, addFragment, removeFragment, replay, undo, redo,
+    replaceEdges, changeGeometry, addFragment, removeFragment, recordPayload,
+    replay, replaySteps, undo, redo, undoList, redoList,
     clearHistory: () => store({ undo: [], redo: [] }),
   }
 }

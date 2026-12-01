@@ -144,10 +144,44 @@ function down(e:PointerEvent){if(!isImage.value)return;if(e.pointerType==='touch
 function move(e:PointerEvent){if(dragging.value){x.value=originX+e.clientX-startX;y.value=originY+e.clientY-startY}}
 function up(){dragging.value=false}
 /** 触摸事件：双指缩放 */
-function onTouchStart(e:TouchEvent){if(!isImage.value||e.touches.length!==2)return;e.preventDefault();dragging.value=false;const t1=e.touches[0],t2=e.touches[1];pinchDist=Math.hypot(t2.clientX-t1.clientX,t2.clientY-t1.clientY);pinchScale=scale.value;pinchCenterX=(t1.clientX+t2.clientX)/2;pinchCenterY=(t1.clientY+t2.clientY)/2;pinchOriginX=x.value;pinchOriginY=y.value}
-function onTouchMove(e:TouchEvent){if(!isImage.value||e.touches.length!==2)return;e.preventDefault();const t1=e.touches[0],t2=e.touches[1];const dist=Math.hypot(t2.clientX-t1.clientX,t2.clientY-t1.clientY);const ratio=dist/pinchDist;if(ratio>0){scale.value=Math.min(8,Math.max(.25,pinchScale*ratio));// 保持双指中心点不动
-  const cx=(t1.clientX+t2.clientX)/2,cy=(t1.clientY+t2.clientY)/2;x.value=pinchOriginX+(cx-pinchCenterX);y.value=pinchOriginY+(cy-pinchCenterY)}}
-function onTouchEnd(e:TouchEvent){if(e.touches.length<2){pinchDist=0}}
+let touchStartX = 0, touchStartY = 0, touchTracking = false
+function onTouchStart(e:TouchEvent){
+  if(!isImage.value)return
+  if(e.touches.length===2){
+    e.preventDefault();dragging.value=false;touchTracking=false
+    const t1=e.touches[0],t2=e.touches[1]
+    pinchDist=Math.hypot(t2.clientX-t1.clientX,t2.clientY-t1.clientY)
+    pinchScale=scale.value;pinchCenterX=(t1.clientX+t2.clientX)/2;pinchCenterY=(t1.clientY+t2.clientY)/2
+    pinchOriginX=x.value;pinchOriginY=y.value
+  }else if(e.touches.length===1 && scale.value<=1.05){
+    touchStartX=e.touches[0].clientX;touchStartY=e.touches[0].clientY;touchTracking=true
+  }
+}
+function onTouchMove(e:TouchEvent){
+  if(!isImage.value||e.touches.length!==2)return
+  e.preventDefault()
+  const t1=e.touches[0],t2=e.touches[1]
+  const dist=Math.hypot(t2.clientX-t1.clientX,t2.clientY-t1.clientY)
+  const ratio=dist/pinchDist
+  if(ratio>0){
+    scale.value=Math.min(8,Math.max(.25,pinchScale*ratio))
+    const cx=(t1.clientX+t2.clientX)/2,cy=(t1.clientY+t2.clientY)/2
+    x.value=pinchOriginX+(cx-pinchCenterX);y.value=pinchOriginY+(cy-pinchCenterY)
+  }
+}
+function onTouchEnd(e:TouchEvent){
+  if(e.touches.length<2){pinchDist=0}
+  if(touchTracking && e.changedTouches.length===1 && scale.value<=1.05){
+    const dx=e.changedTouches[0].clientX-touchStartX
+    const dy=e.changedTouches[0].clientY-touchStartY
+    if(Math.abs(dx)>60 && Math.abs(dx)>Math.abs(dy)*1.4){
+      if(imageOutputs.value.length>1) stepImage(dx<0?1:-1)
+    }else if(dy>90 && dy>Math.abs(dx)*1.5){
+      emit('close')
+    }
+  }
+  touchTracking=false
+}
 /** 双击重置/放大 */
 let lastTap=0
 function onTap(){const now=Date.now();if(now-lastTap<350){if(scale.value>1.5){reset()}else{scale.value=2.5;lastTap=now};lastTap=0}else{lastTap=now;showInfo.value=!showInfo.value}}

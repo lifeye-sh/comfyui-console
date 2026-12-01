@@ -227,10 +227,20 @@ _EXECUTOR_TYPES = {
     "cancel_tasks", "retry_tasks", "regenerate_task", "delete_resources",
     "test_workflow", "publish_config", "rollback_config", "toggle_provider",
     "edit_config_draft", "edit_settings", "save_user", "resubmit_task",
+    "canvas_run_nodes", "canvas_delete_nodes",
+    "timeline_clear", "timeline_start_render",
 }
 
 
 def _execute_confirmed(db: Session, action: AssistantAction) -> dict:
+    if action.action_type in ("canvas_run_nodes", "canvas_delete_nodes"):
+        from app.assistant.tools import canvas
+
+        return canvas.execute_confirmed_canvas_action(db, action)
+    if action.action_type in ("timeline_clear", "timeline_start_render"):
+        from app.assistant.tools import timeline
+
+        return timeline.execute_confirmed_timeline_action(db, action)
     from app.assistant.tools import danger
 
     return danger.execute_confirmed(db, action)

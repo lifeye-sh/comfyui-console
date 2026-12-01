@@ -1,4 +1,4 @@
-import { isShortDramaEnabled, isV5CanvasEnabled } from '@/v2/app/featureFlags'
+import { isV5CanvasEnabled } from '@/v2/app/featureFlags'
 
 export type V2MenuItem = {
   key: string
@@ -37,14 +37,10 @@ export function buildV2Menu(generationMenu?: Partial<GenerationMenu>): V2MenuIte
 
   return [
     { key: 'overview', label: '系统概览', icon: 'file', to: '/v2' },
-    ...(isShortDramaEnabled() ? [{ key: 'drama', label: '短剧项目', icon: 'file', children: [
-      { key: 'drama-projects', label: '全部项目', icon: 'file', to: '/v2/drama/projects' },
-      { key: 'drama-new', label: '新建短剧', icon: 'file', to: '/v2/drama/new' },
-    ] }] : []),
     { key: 'creation', label: '创作生成', icon: 'file', children: [...generationGroups, ...canvasGroup, ...toolsGroup] },
     { key: 'tasks', label: '任务中心', icon: 'file', children: [{ key: 'task-list', label: '任务管理', icon: 'file', to: '/v2/tasks' }, { key: 'batches', label: '批次任务', icon: 'file', to: '/v2/batches' }] },
     { key: 'assets', label: '素材中心', icon: 'file', children: [{ key: 'library', label: '素材库', icon: 'file', to: '/v2/assets' }, { key: 'reference-video', label: '参考视频', icon: 'file', to: '/v2/reference-videos' }, { key: 'prompt-library', label: '提示词库', icon: 'file', to: '/v2/prompts' }, { key: 'recycle', label: '回收站', icon: 'file', to: '/v2/recycle-bin' }] },
-    { key: 'system', label: '系统配置', icon: 'file', adminOnly: true, children: [{ key: 'generation-types', label: '生成类型配置', icon: 'file', to: '/v2/settings/generation-types' }, { key: 'ai-settings', label: 'AI 模型配置', icon: 'file', to: '/v2/settings/ai' }, { key: 'image-providers', label: '图片模型配置', icon: 'file', to: '/v2/settings/image-providers' }, { key: 'nodes', label: '运行监控', icon: 'file', to: '/v2/settings/nodes' }, { key: 'users', label: '用户与权限', icon: 'file', to: '/v2/settings/users' }, { key: 'settings', label: '系统设置', icon: 'file', to: '/v2/settings/system' }, { key: 'audit', label: '审计日志', icon: 'file', to: '/v2/settings/audit' }] },
+    { key: 'system', label: '系统配置', icon: 'file', adminOnly: true, children: [{ key: 'generation-types', label: '生成类型配置', icon: 'file', to: '/v2/settings/generation-types' }, { key: 'workflows-manage', label: '工作流管理', icon: 'file', to: '/v2/workflows' }, { key: 'ai-settings', label: 'AI 模型配置', icon: 'file', to: '/v2/settings/ai' }, { key: 'image-providers', label: '图片模型配置', icon: 'file', to: '/v2/settings/image-providers' }, { key: 'nodes', label: '运行监控', icon: 'file', to: '/v2/settings/nodes' }, { key: 'users', label: '用户与权限', icon: 'file', to: '/v2/settings/users' }, { key: 'settings', label: '系统设置', icon: 'file', to: '/v2/settings/system' }, { key: 'audit', label: '审计日志', icon: 'file', to: '/v2/settings/audit' }] },
   ]
 }
 

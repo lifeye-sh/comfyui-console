@@ -56,25 +56,27 @@ function openNav(key: string) {
   void router.push(routes[key])
 }
 const aiLogOpen = ref(false)
+const mobileNavOpen = ref(false)
 onMounted(loadContext)
 </script>
 
 <template>
   <div class="project-shell" :class="{'director-shell':active==='director'}">
-    <aside class="project-sidebar" aria-label="漫剧项目主菜单">
-      <div class="project-brand"><span><StudioIcon name="drama" :size="24"/></span><div><strong>漫剧制作</strong><small>COMFY DIRECTOR</small></div></div>
-      <button class="back-library" @click="router.push(`/v2/drama/projects/${projectId}`)">‹ 返回项目总览</button>
-      <section class="project-context"><small>当前项目</small><strong :title="project?.name">{{ project?.name || '加载中…' }}</strong><label><span>当前集数</span><select :value="episodeId" @change="openEpisode"><option v-for="episode in episodes" :key="episode.id" :value="episode.id">第 {{ episode.number }} 集{{ episode.title && episode.title !== `第 ${episode.number} 集` ? ` · ${episode.title}` : '' }}</option></select></label></section>
+    <aside class="project-sidebar" :class="{ 'mobile-open': mobileNavOpen }" aria-label="漫剧项目主菜单">
+      <div class="project-brand"><span><StudioIcon name="drama" :size="24"/></span><div><strong>漫剧制作</strong><small>COMFY DIRECTOR</small></div><button type="button" class="mobile-drawer-close" aria-label="关闭菜单" @click="mobileNavOpen = false">✕</button></div>
+      <button class="back-library" @click="mobileNavOpen = false; router.push(`/v2/drama/projects/${projectId}`)">‹ 返回项目总览</button>
+      <section class="project-context"><small>当前项目</small><strong :title="project?.name">{{ project?.name || '加载中…' }}</strong><label><span>当前集数</span><select :value="episodeId" @change="openEpisode($event); mobileNavOpen = false"><option v-for="episode in episodes" :key="episode.id" :value="episode.id">第 {{ episode.number }} 集{{ episode.title && episode.title !== `第 ${episode.number} 集` ? ` · ${episode.title}` : '' }}</option></select></label></section>
       <nav class="project-nav">
-        <button v-for="entry in navItems" :key="entry.key" :class="{ active: entry.key === active || (entry.key === 'story' && (active === 'script' || active === 'manifest')) }" @click="openNav(entry.key)"><i><StudioIcon :name="entry.icon"/></i><span>{{ entry.label }}</span><small>{{ entry.phase }}</small></button>
+        <button v-for="entry in navItems" :key="entry.key" :class="{ active: entry.key === active || (entry.key === 'story' && (active === 'script' || active === 'manifest')) }" @click="openNav(entry.key); mobileNavOpen = false"><i><StudioIcon :name="entry.icon"/></i><span>{{ entry.label }}</span><small>{{ entry.phase }}</small></button>
       </nav>
-      <div class="project-secondary"><button @click="aiLogOpen = true">☰ AI 调用日志</button><button @click="router.push(`/v2/drama/projects/${projectId}`)">⌂ 项目总览</button><button @click="router.push('/v2/assets')">◇ 素材库</button><button @click="router.push('/v2/tasks')">☷ 任务日志</button></div>
-      <footer><button @click="router.push('/v2')">← 返回 Comfy Console</button></footer>
+      <div class="project-secondary"><button @click="aiLogOpen = true; mobileNavOpen = false">☰ AI 调用日志</button><button @click="mobileNavOpen = false; router.push(`/v2/drama/projects/${projectId}`)">⌂ 项目总览</button><button @click="mobileNavOpen = false; router.push('/v2/assets')">◇ 素材库</button><button @click="mobileNavOpen = false; router.push('/v2/tasks')">☷ 任务日志</button></div>
+      <footer><button @click="mobileNavOpen = false; router.push('/v2')">← 返回 Comfy Console</button></footer>
     </aside>
+    <div v-if="mobileNavOpen" class="mobile-nav-scrim" @click="mobileNavOpen = false" />
 
     <section class="project-stage">
       <header class="context-bar">
-        <div class="mobile-context"><button @click="router.push('/v2/drama/projects')" aria-label="上一项"><StudioIcon name="back"/></button><div><small>{{ project?.name || '漫剧项目' }} · 第 {{ currentEpisode?.number || 1 }} 集</small><strong>{{ pageTitle }}</strong></div></div>
+        <div class="mobile-context"><button class="mobile-menu-btn" @click="mobileNavOpen = true" aria-label="打开项目菜单">☰</button><button @click="router.push('/v2/drama/projects')" aria-label="上一项"><StudioIcon name="back"/></button><div><small>{{ project?.name || '漫剧项目' }} · 第 {{ currentEpisode?.number || 1 }} 集</small><strong>{{ pageTitle }}</strong></div></div>
         <div v-if="active === 'script' || active === 'manifest'" class="view-tabs" role="tablist" aria-label="剧本页面切换"><button :class="{ active: active === 'script' }" @click="openView('script')">剧本与故事</button><button :class="{ active: active === 'manifest' }" :disabled="!hasManifest" :title="hasManifest ? '查看拍摄清单' : '生成分镜脚本后可查看'" @click="openView('manifest')">拍摄清单<span v-if="hasManifest"><StudioIcon name="circle"/></span></button></div>
         <div v-else class="stage-label">{{ active === 'assets' ? 'P2 · 数字资产包' : active === 'spatial' ? 'P3 · 空间与分镜' : active === 'director' ? 'P4 · 视频制作' : 'P5 · 质检与交付' }}</div>
         <div class="context-status"><span v-if="saveState" :class="saveTone">{{ saveState }}</span><slot name="actions" /></div>
@@ -99,8 +101,27 @@ onMounted(loadContext)
 .ai-log-drawer-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px}
 .ai-log-drawer-head b{font-size:16px}
 .ai-log-close{width:30px;height:30px;color:var(--ws-text-muted);background:var(--ws-surface);border:1px solid var(--ws-border);border-radius:8px;cursor:pointer}
+.mobile-drawer-close, .mobile-nav-scrim { display:none; }
 @media(max-width:1024px){.project-shell{grid-template-columns:72px minmax(0,1fr)}.project-brand{padding:0 18px}.project-brand div,.back-library,.project-context,.project-nav span,.project-nav small,.project-secondary button,.project-sidebar footer{display:none}.project-nav{padding:14px 8px}.project-nav button{padding:0;display:grid;grid-template-columns:1fr;place-items:center}.project-nav button.active{border-left:1px solid var(--ws-border)}.project-brand>span{min-width:36px}}
-@media(max-width:700px){.project-shell{display:block;height:auto;min-height:100vh;overflow:visible;padding-bottom:0}.project-sidebar{display:none}.project-stage{height:auto;min-height:100vh;display:block;overflow:visible}.context-bar{height:auto;min-height:64px;padding:8px 12px;grid-template-columns:1fr auto}.mobile-context button{display:block;width:32px;height:32px;background:var(--ws-bg-elevated);border:0;border-radius:8px}.mobile-context small{display:none}.view-tabs{grid-column:1/-1;grid-row:2;width:100%;box-sizing:border-box}.view-tabs button{flex:1}.context-status{grid-column:2;grid-row:1}.project-content,.director-shell .project-content{min-height:calc(100vh - 112px);overflow:visible}}
+@media(max-width:767px){
+  .project-shell{display:block;height:auto;min-height:100dvh;overflow:visible;padding-bottom:var(--safe-bottom, 0px)}
+  .project-sidebar{display:none}
+  .project-sidebar.mobile-open{display:flex;position:fixed;inset:0 auto 0 0;width:min(300px, 84vw);height:100dvh;z-index:1200;box-shadow:12px 0 40px rgba(0,0,0,.55);padding-bottom:var(--safe-bottom, 0px)}
+  .project-sidebar.mobile-open .project-brand div,.project-sidebar.mobile-open .back-library,.project-sidebar.mobile-open .project-context,.project-sidebar.mobile-open .project-nav span,.project-sidebar.mobile-open .project-nav small,.project-sidebar.mobile-open .project-secondary button,.project-sidebar.mobile-open footer{display:grid}
+  .project-sidebar.mobile-open .project-brand{padding:0 16px}
+  .project-sidebar.mobile-open .project-nav{padding:14px 10px}
+  .project-sidebar.mobile-open .project-nav button{padding:0 13px;grid-template-columns:28px 1fr auto;place-items:center start}
+  .project-sidebar.mobile-open .mobile-drawer-close{display:grid;place-items:center;margin-left:auto;width:32px;height:32px;color:var(--ws-text);background:var(--ws-surface);border:1px solid var(--ws-border);border-radius:8px;cursor:pointer}
+  .mobile-nav-scrim{display:block;position:fixed;inset:0;z-index:1150;background:rgba(0,0,0,.55);backdrop-filter:blur(3px)}
+  .project-stage{height:auto;min-height:100dvh;display:block;overflow:visible}
+  .context-bar{height:auto;min-height:60px;padding:calc(8px + var(--safe-top, 0px)) 12px 8px;grid-template-columns:1fr auto}
+  .mobile-context button{display:grid;place-items:center;width:34px;height:34px;color:var(--ws-text);background:var(--ws-bg-elevated);border:1px solid var(--ws-border);border-radius:8px;cursor:pointer}
+  .mobile-context small{display:none}
+  .view-tabs{grid-column:1/-1;grid-row:2;width:100%;box-sizing:border-box}
+  .view-tabs button{flex:1}
+  .context-status{grid-column:2;grid-row:1}
+  .project-content,.director-shell .project-content{min-height:calc(100dvh - 112px);overflow:visible}
+}
 </style>
 
 <style scoped>

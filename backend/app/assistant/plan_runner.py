@@ -29,8 +29,30 @@ from app.models import (
 from app.assistant import actions as actions_svc
 from app.assistant import plans as plans_svc
 from app.assistant.tools import registry
+from app.core.events import publish_assistant_event_sync
 
 logger = logging.getLogger(__name__)
+
+
+def _emit_plan_update(db: Session, run: AssistantPlanRun) -> None:
+    """向前端推送 Plan 最新状态与步骤快照（WS assistant.plan_updated）。"""
+    try:
+        steps_view = plans_svc.run_steps_view(db, run.id)
+        publish_assistant_event_sync(
+            run.owner_id,
+            "plan_updated",
+            {
+                "plan_id": run.id,
+                "conversation_id": run.conversation_id,
+                "goal": run.goal,
+                "status": run.status,
+                "current_step": run.current_step,
+                "failure_policy": run.failure_policy,
+                "steps": steps_view,
+            },
+        )
+    except Exception:  # noqa: BLE001
+        pass
 
 _POLL_INTERVAL_SECONDS = 20
 _MAX_RESULT_BYTES = 2048
@@ -117,6 +139,18 @@ def run_plan(db: Session, run_id: int) -> None:
         return
     user = _owner_proxy(db, run.owner_id)
     step_results: dict[int, dict[str, Any]] = {}  # step_no -> {"value": ...}
+    # 恢复执行时回填已完成步骤的产物，确保 {{stepN.result}} 在暂停/确认恢复后依然有效
+    done_steps = (
+        db.query(AssistantPlanStep)
+        .filter(AssistantPlanStep.run_id == run.id, AssistantPlanStep.status == "done")
+        .order_by(AssistantPlanStep.step_no.asc())
+        .all()
+    )
+    for done_row in done_steps:
+        if done_row.result is not None:
+            step_results[done_row.step_no] = (
+                done_row.result if isinstance(done_row.result, dict) and "value" in done_row.result else {"value": done_row.result}
+            )
 
     # 恢复：从 current_step 继续（首次为 0 → 步骤 1）
     while run.current_step < len(run.steps or []):
@@ -148,6 +182,7 @@ def run_plan(db: Session, run_id: int) -> None:
         row.status = "running"
         row.started_at = _now()
         db.commit()
+        _emit_plan_update(db, run)
 
         ok: bool
         value: Any = None
@@ -164,7 +199,15 @@ def run_plan(db: Session, run_id: int) -> None:
             # act 步挂起：提案待确认。row.status 已在 _exec_step 内置 awaiting_confirmation，
             # run.status=paused；current_step 不推进，resume 后重跑本步取确认结果。
             db.commit()
+            _emit_plan_update(db, run)
             logger.info("plan %s step %s awaiting confirmation", run.id, row.step_no)
+            return
+
+        if error == "__paused__":
+            row.status = "pending"
+            db.commit()
+            _emit_plan_update(db, run)
+            logger.info("plan %s step %s paused during wait", run.id, row.step_no)
             return
 
         row.finished_at = _now()
@@ -176,6 +219,7 @@ def run_plan(db: Session, run_id: int) -> None:
             db.commit()
             run.current_step = row.step_no  # 指向下一待执行步（0-based index = step_no）
             db.commit()
+            _emit_plan_update(db, run)
             continue
 
         # 失败：按 failure_policy
@@ -187,21 +231,25 @@ def run_plan(db: Session, run_id: int) -> None:
             run.status = "failed"
             run.finished_at = _now()
             db.commit()
+            _emit_plan_update(db, run)
             return
         if policy == "skip":
             row.status = "skipped" if error == "__skip__" else "failed"
             db.commit()
             run.current_step = row.step_no
             db.commit()
+            _emit_plan_update(db, run)
             continue
         # retry2：只读自动重试（已含在 _exec_step 循环里）；落地为失败
         run.status = "failed"
         run.finished_at = _now()
         db.commit()
+        _emit_plan_update(db, run)
         return
 
     # 全部步完成 → 清尾
     _finish_plan(db, run, step_results)
+    _emit_plan_update(db, run)
 
 
 def _exec_step(
@@ -271,13 +319,13 @@ def _exec_step(
         return False, {"awaiting_confirmation": True, "action_id": existing.id}, "__await_confirm__"
 
     if stype == "wait":
-        return _exec_wait(db, row, args)
+        return _exec_wait(db, run, row, args)
 
     return False, None, f"未知步骤类型：{stype}"
 
 
-def _exec_wait(db: Session, row: AssistantPlanStep, args: dict[str, Any]) -> tuple[bool, Any, str | None]:
-    """对账任务列表至终态；间隔 20s；超时上限 settings.assistant_plan_wait_timeout_min。"""
+def _exec_wait(db: Session, run: AssistantPlanRun, row: AssistantPlanStep, args: dict[str, Any]) -> tuple[bool, Any, str | None]:
+    """对账任务列表至终态；每轮分段短睡以快速响应暂停/取消；超时上限 settings.assistant_plan_wait_timeout_min。"""
     ids_raw = args.get("wait_task_ids") or []
     ids: list[int] = []
     for v in ids_raw:
@@ -293,6 +341,9 @@ def _exec_wait(db: Session, row: AssistantPlanStep, args: dict[str, Any]) -> tup
     deadline = _now() + timedelta(minutes=deadline_minutes)
     while True:
         db.expire_all()
+        fresh_run = db.get(AssistantPlanRun, run.id)
+        if fresh_run is not None and fresh_run.status != "running":
+            return False, None, "__paused__"
         rows = db.query(Task).filter(Task.id.in_(ids)).all()
         if len(rows) >= len(ids) and all(r.status in (_TERMINAL_OK | _TERMINAL_BAD) for r in rows):
             bad = [r.id for r in rows if r.status in _TERMINAL_BAD]
@@ -302,7 +353,30 @@ def _exec_wait(db: Session, row: AssistantPlanStep, args: dict[str, Any]) -> tup
             return True, summary, None
         if _now() >= deadline:
             return False, None, f"等待超时（>{deadline_minutes} 分钟），任务仍在执行"
-        time.sleep(_POLL_INTERVAL_SECONDS)
+        remaining = _POLL_INTERVAL_SECONDS
+        while remaining > 0:
+            slice_sec = min(2.0, float(remaining))
+            time.sleep(slice_sec)
+            remaining -= slice_sec
+            db.expire_all()
+            fresh_run = db.get(AssistantPlanRun, run.id)
+            if fresh_run is not None and fresh_run.status != "running":
+                return False, None, "__paused__"
+
+
+def recover_orphaned_plans(db: Session) -> int:
+    """服务启动时将遗留在 running 状态的僵尸计划安全置为 paused，便于用户恢复。"""
+    orphans = db.query(AssistantPlanRun).filter(AssistantPlanRun.status == "running").all()
+    if not orphans:
+        return 0
+    for run in orphans:
+        run.status = "paused"
+        db.query(AssistantPlanStep).filter(
+            AssistantPlanStep.run_id == run.id,
+            AssistantPlanStep.status == "running",
+        ).update({"status": "pending"}, synchronize_session=False)
+    db.commit()
+    return len(orphans)
 
 
 def _summarize_deliver(db: Session, run: AssistantPlanRun, step_results: dict[int, dict[str, Any]]) -> dict[str, Any]:

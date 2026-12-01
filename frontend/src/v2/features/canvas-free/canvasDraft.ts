@@ -72,8 +72,11 @@ export function mergeDraft(d: CanvasDraft, remote: Board, choices: Choices = {})
       if (remoteId > 0 && !other && !restoring) {
         // Keeping an edit to a deleted node recreates it under a fresh database ID.
         remoteId = nextId--
+        const { canvas_client_id: _drop, ...cleanPayload } = merged.payload || {}
+        nodes.set(remoteId, { ...merged, id: remoteId, payload: cleanPayload })
+      } else {
+        nodes.set(remoteId, { ...merged, id: remoteId })
       }
-      nodes.set(remoteId, { ...merged, id: remoteId })
     } else nodes.delete(remoteId)
     idMap.set(id, remoteId)
   }

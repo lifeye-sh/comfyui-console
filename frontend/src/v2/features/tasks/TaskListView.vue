@@ -10,6 +10,7 @@ import MediaViewer from '@/v2/components/MediaViewer.vue'
 import StatusBadge from '@/v2/components/StatusBadge.vue'
 import V2Button from '@/v2/components/V2Button.vue'
 import V2Field from '@/v2/components/V2Field.vue'
+import { confirmDialog, toast } from '@/v2/composables/useFeedback'
 import TaskDetailDrawer from './TaskDetailDrawer.vue'
 import { useTaskOutputThumbs } from './useTaskOutputThumbs'
 import './task-output-thumbnails.css'
@@ -23,12 +24,12 @@ async function load(){const version=++loadVersion;loading.value=true;loadError.v
 async function loadPreviews(items:TaskItem[],version=loadVersion){const ids=items.filter(t=>t.status==='SUCCESS'&&!(outputs.value[t.id]?.length)).map(t=>t.id);if(!ids.length)return;try{const summaries=await taskApi.outputSummaries(ids);if(version!==loadVersion)return;for(const id of ids){release(outputs.value[id]);outputs.value[id]=await withThumbs(summaries[id]||[]);if(version!==loadVersion)return}}catch{/* previews are optional */}}
 async function refreshTask(taskId:number){const index=tasks.value.findIndex(task=>task.id===taskId);if(index<0)return;try{const item=await taskApi.get(taskId);Object.assign(tasks.value[index],item);if(item.status==='SUCCESS'&&!outputs.value[taskId]?.length)void loadPreviews([item])}catch{/* a deleted task will disappear on manual refresh */}}
 function openPreview(output:TaskOutput,siblings:TaskOutput[]){previewOutputs.value=siblings;preview.value=output}
-async function act(task:TaskItem,action:'cancel'|'retry'|'regenerate'|'delete'){actionId.value=task.id;try{if(action==='delete'){if(!confirm(`确定删除任务 #${task.id}？生成产物会保留在素材库。`))return;await taskApi.delete(task.id);release(outputs.value[task.id]);delete outputs.value[task.id]}else await taskApi[action](task.id);selected.value.delete(task.id);await load()}catch(e:any){alert(e.response?.data?.detail||e.message||'操作失败')}finally{actionId.value=null}}
-async function recheck(task:TaskItem){recheckingId.value=task.id;try{const result=await taskApi.recheck(task.id);alert(result.message||'再检查完成');if(result.ok)await load()}catch(e:any){alert(e?.response?.data?.detail||e?.message||'再检查失败')}finally{recheckingId.value=null}}
+async function act(task:TaskItem,action:'cancel'|'retry'|'regenerate'|'delete'){actionId.value=task.id;try{if(action==='delete'){if(!(await confirmDialog({title:'删除任务',message:`确定删除任务 #${task.id}？生成产物会保留在素材库。`,confirmText:'删除',tone:'danger'})))return;await taskApi.delete(task.id);release(outputs.value[task.id]);delete outputs.value[task.id]}else await taskApi[action](task.id);selected.value.delete(task.id);await load()}catch(e:any){toast.error(e.response?.data?.detail||e.message||'操作失败')}finally{actionId.value=null}}
+async function recheck(task:TaskItem){recheckingId.value=task.id;try{const result=await taskApi.recheck(task.id);toast.info(result.message||'再检查完成');if(result.ok)await load()}catch(e:any){toast.error(e?.response?.data?.detail||e?.message||'再检查失败')}finally{recheckingId.value=null}}
 const savingPromptId=ref<number|null>(null)
 async function savePromptToLib(task:TaskItem){
   const text=String(task.params?.prompt||'').trim()
-  if(!text){alert('提示词内容为空');return}
+  if(!text){toast.warn('提示词内容为空');return}
   const isNegative=false
   savingPromptId.value=task.id
   try{
@@ -40,12 +41,12 @@ async function savePromptToLib(task:TaskItem){
     if(!cat)cat=await promptApi.createCategory(categoryName) as any
     const name=text.slice(0,20)+(text.length>20?'…':'')
     await promptApi.create({name,content:text,negative_content:'',category_id:cat.id,remark:`从任务 #${task.id} 添加`,tags:[]})
-    alert(`已存入提示词库「${categoryName}」`)
-  }catch(e:any){alert(typeof e==='string'?e:(e?.response?.data?.detail?String(e.response.data.detail):e?.message?String(e.message):'保存失败'))}
+    toast.success(`已存入提示词库「${categoryName}」`)
+  }catch(e:any){toast.error(typeof e==='string'?e:(e?.response?.data?.detail?String(e.response.data.detail):e?.message?String(e.message):'保存失败'))}
   finally{savingPromptId.value=null}
 }
 function toggle(taskId:number){const next=new Set(selected.value);next.has(taskId)?next.delete(taskId):next.add(taskId);selected.value=next}function toggleAll(){selected.value=allSelected.value?new Set():new Set(filtered.value.map(task=>task.id))}
-async function bulk(action:'delete'|'cancel'|'retry'|'regenerate'){const ids=[...selected.value];if(!ids.length)return;const label={delete:'删除',cancel:'取消',retry:'重试',regenerate:'重新生成'}[action];if(!confirm(`对已选择的 ${ids.length} 个任务执行“${label}”？${action==='delete'?'生成产物会保留在素材库。':''}`))return;bulkLoading.value=true;try{const result=await taskApi.bulk(ids,action);selected.value=new Set();await load();alert(`批量${label}完成：成功 ${result.succeeded}，失败 ${result.failed.length}${result.failed.length?'\n'+result.failed.map((v:any)=>`#${v.task_id} ${v.reason}`).join('\n'):''}`)}catch(e:any){alert(e.response?.data?.detail||'批量操作失败')}finally{bulkLoading.value=false}}
+async function bulk(action:'delete'|'cancel'|'retry'|'regenerate'){const ids=[...selected.value];if(!ids.length)return;const label={delete:'删除',cancel:'取消',retry:'重试',regenerate:'重新生成'}[action];if(!(await confirmDialog({title:`批量${label}`,message:`对已选择的 ${ids.length} 个任务执行“${label}”？${action==='delete'?'生成产物会保留在素材库。':''}`,confirmText:`确认${label}`,tone:action==='delete'?'danger':'default'})))return;bulkLoading.value=true;try{const result=await taskApi.bulk(ids,action);selected.value=new Set();await load();toast.info(`批量${label}完成：成功 ${result.succeeded}，失败 ${result.failed.length}${result.failed.length?'\n'+result.failed.map((v:any)=>`#${v.task_id} ${v.reason}`).join('\n'):''}`)}catch(e:any){toast.error(e.response?.data?.detail||'批量操作失败')}finally{bulkLoading.value=false}}
 function applyFilters(){page.value=1;jumpPage.value=null;void load()}function reset(){if(searchTimer)clearTimeout(searchTimer);keyword.value='';status.value='';typeId.value='';date.value=todayRange().date;applyFilters()}function changePage(next:number){if(next<1||next>totalPages.value||next===page.value||loading.value)return;page.value=next;void load();window.scrollTo({top:0,behavior:'smooth'})}function jumpToPage(){if(jumpPage.value===null||loading.value)return;const target=Math.min(totalPages.value,Math.max(1,Math.floor(Number(jumpPage.value))));jumpPage.value=null;changePage(target)}
 /** 快捷日期选择 */
 function dateOffset(days:number){const d=new Date();d.setDate(d.getDate()+days);const y=d.getFullYear();const m=String(d.getMonth()+1).padStart(2,'0');const day=String(d.getDate()).padStart(2,'0');date.value=`${y}-${m}-${day}`;applyFilters()}

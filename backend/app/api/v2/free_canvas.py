@@ -15,8 +15,6 @@ router = APIRouter(prefix="/free-canvas", tags=["v2-free-canvas"])
 
 
 def _require_canvas() -> None:
-    if not settings.short_drama_enabled:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "短剧模块当前未启用")
     if not settings.v5_canvas_enabled:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "自由画布模块当前未启用")
 
@@ -163,6 +161,18 @@ def run_board(board_id: int, body: RunIn, user: CurrentUser, db: DBSession) -> d
 
 
 # ---- nodes / edges 批量 ----
+
+@router.post("/boards/{board_id}/nodes/{node_id}/first-frame")
+def extract_first_frame(board_id: int, node_id: int, user: CurrentUser, db: DBSession) -> dict[str, Any]:
+    """视频 content 节点 → 截取首帧为新图片资源 + 新 content 节点。"""
+    _require_canvas()
+    from app.short_drama import free_canvas_run
+
+    try:
+        return free_canvas_run.extract_first_frame(db, user.id, board_id, node_id)
+    except (svc.BoardNotFoundError, svc.ValidationError, ProjectNotFoundError) as exc:
+        raise _translate(exc) from exc
+
 
 @router.post("/boards/{board_id}/nodes/{node_id}/tail-frame")
 def extract_tail_frame(board_id: int, node_id: int, user: CurrentUser, db: DBSession) -> dict[str, Any]:

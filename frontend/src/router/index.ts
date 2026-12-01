@@ -54,7 +54,7 @@ router.beforeEach(async (to) => {
     return { name: 'v2-home' }
   }
   if (to.matched.some((record) => record.meta.requiresV5Canvas) && !isV5CanvasEnabled()) {
-    return { name: 'v2-drama-projects' }
+    return { name: 'v2-home' }
   }
   if (to.matched.some((record) => record.meta.adminOnly) && getAccessToken()) {
     const auth = useAuthStore()

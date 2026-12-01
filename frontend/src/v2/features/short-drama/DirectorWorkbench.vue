@@ -10,6 +10,7 @@ import GuidancePanel from './GuidancePanel.vue'
 import DirectorChat from './DirectorChat.vue'
 import SourceMaterialStep from './SourceMaterialStep.vue'
 import AdaptationStep from './AdaptationStep.vue'
+import { confirmDialog } from '@/v2/composables/useFeedback'
 import PromptTemplateEditor from './PromptTemplateEditor.vue'
 import AICallLogPanel from './AICallLogPanel.vue'
 import GlassPanel from '@/v2/components/GlassPanel.vue'
@@ -236,7 +237,7 @@ async function createSceneManually() {
 
 async function resolveFact(factId: number) {
   const resolution = prompt('输入处理方式') || ''
-  if (!resolution && !confirm('不填写处理方式直接标记解决？')) return
+  if (!resolution && !(await confirmDialog({ title: '标记解决', message: '不填写处理方式直接标记解决？', confirmText: '标记解决' }))) return
   try {
     await shortDramaApi.directorResolveFact(projectId.value, factId, { resolution })
     void loadFacts()
@@ -1146,7 +1147,7 @@ onMounted(() => { void load(); void loadActiveJobs(); scheduleJobPoll() })
 .scene-input:focus{border-color:var(--v2-primary);outline:none}
 .manual-create-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .manual-create-actions small{color:var(--v2-text-subtle);font-size:10px}
-@media(max-width:650px){.manual-create-grid{grid-template-columns:1fr}}
+@media(max-width:767px){.workbench{grid-template-columns:1fr}.step-nav{position:static;display:flex;overflow-x:auto;gap:8px;padding:10px}.step-nav-head,.advance-btn,.step-nav-actions{display:none}.step-item{flex:0 0 auto;min-width:140px}.manual-create-grid{grid-template-columns:1fr}}
 details pre{margin-top:6px;max-height:200px;overflow:auto;font-size:11px;background:rgba(0,0,0,.3);padding:8px;border-radius:8px}
 .curve-summary-boxes{display:flex;flex-direction:column;gap:5px;margin-top:8px;color:var(--ws-text-muted);font-size:12px}
 .beat-table{overflow-x:auto;border:1px solid var(--v2-border);border-radius:10px}

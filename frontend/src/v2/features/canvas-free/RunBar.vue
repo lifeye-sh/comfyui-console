@@ -5,11 +5,17 @@ import { layoutActions, type LayoutAction } from './nodeLayout'
 const props = defineProps<{
   selectedCount: number
   generatorCount: number
+  mediaCount?: number
+  videoCount?: number
+  editorClipCount?: number
+  dockOpen?: boolean
+  mergingVideos?: boolean
+  isPhone?: boolean
   running: boolean
   copyNotice: string
   layoutReason: (action: LayoutAction) => string | undefined
 }>()
-const emit = defineEmits<{ run: []; clear: []; copy: []; duplicate: []; remove: []; labels: [event: MouseEvent]; align: [action: LayoutAction] }>()
+const emit = defineEmits<{ run: []; clear: []; copy: []; duplicate: []; remove: []; attachAssistant: []; mergeVideos: []; addToEditor: []; editNode: []; labels: [event: MouseEvent]; align: [action: LayoutAction] }>()
 const layoutRoot = ref<HTMLElement>()
 const trigger = ref<HTMLButtonElement>()
 const layoutOpen = ref(false)
@@ -38,7 +44,7 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', onPointerDown)
 </script>
 
 <template>
-  <div v-if="selectedCount > 0" class="run-bar" role="group" aria-label="已选节点操作">
+  <div v-if="selectedCount > 0" class="run-bar" :class="{ 'above-editor-dock': dockOpen }" role="group" aria-label="已选节点操作">
     <span role="status"><template v-if="copyNotice">{{ copyNotice }}</template><template v-else>已选 <b>{{ selectedCount }}</b> 个节点</template></span>
     <div v-if="selectedCount > 1" ref="layoutRoot" class="layout-root" @focusout="onFocusOut" @keydown.esc.stop.prevent="closeLayout(true)">
       <button ref="trigger" class="tag" type="button" :aria-expanded="layoutOpen" @click="layoutOpen = !layoutOpen">整理</button>
@@ -48,10 +54,33 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', onPointerDown)
         <small v-for="hint in hints" :key="hint">{{ hint }}</small>
       </div>
     </div>
+    <button v-if="isPhone && selectedCount === 1" class="tag" type="button" @click="emit('editNode')">编辑节点</button>
     <button class="tag" type="button" @click="emit('labels', $event)">设置标签</button>
     <button class="tag" type="button" title="复制节点，可在本标签页的其他画布粘贴（Ctrl / ⌘ + C）" @click="emit('copy')">复制</button>
     <button class="tag" type="button" title="创建副本（Ctrl / ⌘ + D）" @click="emit('duplicate')">创建副本</button>
     <button class="tag remove" type="button" title="删除所选节点（Delete）" @click="emit('remove')">删除</button>
+    <button v-if="mediaCount" class="tag" type="button" title="将选中的图片/视频节点添加到小映附件" @click="emit('attachAssistant')">
+      ✦ 加到小映 ({{ mediaCount }})
+    </button>
+    <button
+      v-if="(editorClipCount ?? 0) >= 1"
+      class="go"
+      type="button"
+      title="按选中顺序加入画布底部剪辑时间轴"
+      @click="emit('addToEditor')"
+    >
+      ＋ 加入剪辑 ({{ editorClipCount }})
+    </button>
+    <button
+      v-if="(videoCount ?? 0) >= 2"
+      class="tag"
+      type="button"
+      :disabled="mergingVideos"
+      title="按选中顺序一键合并生成新视频（跳过时间轴）"
+      @click="emit('mergeVideos')"
+    >
+      {{ mergingVideos ? '合并中…' : `快速合并 (${videoCount})` }}
+    </button>
     <button v-if="generatorCount" class="go" type="button" :disabled="running" @click="emit('run')">
       {{ running ? '提交中…' : `运行生成节点 (${generatorCount})` }}
     </button>
@@ -80,6 +109,9 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', onPointerDown)
   border-radius: 12px;
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.5);
   font-size: 12px;
+}
+.run-bar.above-editor-dock {
+  bottom: 150px;
 }
 .run-bar b {
   color: var(--ws-primary);
@@ -151,5 +183,16 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', onPointerDown)
 .clear:hover {
   color: var(--ws-text);
   background: var(--ws-surface-soft);
+}
+@media (max-width: 767px) {
+  .run-bar {
+    bottom: calc(68px + var(--safe-bottom, 0px));
+    max-width: calc(100vw - 16px);
+    gap: 6px;
+    padding: 7px 9px;
+  }
+  .tag, .go {
+    min-height: 34px;
+  }
 }
 </style>

@@ -66,7 +66,16 @@ export type AssistantActionPayload = {
   status: string
   expires_at: string | null
 }
-export type AssistantActionConfirmResult = { batch_id: number; task_ids: number[]; enqueued?: number }
+export type AssistantActionConfirmResult = {
+  batch_id: number
+  task_ids: number[]
+  enqueued?: number
+  board_id?: number
+  timeline_id?: number
+  render_id?: number
+  scope?: string
+  status?: string
+}
 /** D 期计划单（docs/v4 §3.5 计划卡）。 */
 export type AssistantPlanStep = {
   step_no: number
@@ -88,6 +97,8 @@ export type AssistantSseHandler = {
   onTool?: (data: AssistantToolTrace) => void
   onAction?: (data: AssistantActionPayload) => void
   onPlan?: (data: AssistantPlanPayload) => void
+  onCanvasOp?: (data: Record<string, unknown>) => void
+  onTimelineOp?: (data: Record<string, unknown>) => void
   onToken?: (data: { delta: string }) => void
   onDone?: (data: { finish_reason: string; payload: { message: AssistantMessage; trace: AssistantToolTrace[] } }) => void
   onError?: (data: { code: string; message: string }) => void
@@ -99,7 +110,12 @@ export type AssistantSseHandler = {
  */
 export async function streamAssistantMessage(
   conversationId: number,
-  body: { content: string; context_page?: string; attachments?: AssistantMessageAttachment[] },
+  body: {
+    content: string
+    context_page?: string
+    workspace_context?: Record<string, unknown>
+    attachments?: Array<AssistantMessageAttachment | number>
+  },
   handler: AssistantSseHandler,
   signal?: AbortSignal,
 ): Promise<void> {
@@ -145,6 +161,8 @@ export async function streamAssistantMessage(
         else if (event === 'tool') handler.onTool?.(data)
         else if (event === 'action') handler.onAction?.(data)
         else if (event === 'plan') handler.onPlan?.(data)
+        else if (event === 'canvas_op') handler.onCanvasOp?.(data)
+        else if (event === 'timeline_op') handler.onTimelineOp?.(data)
         else if (event === 'token') handler.onToken?.(data)
         else if (event === 'done') handler.onDone?.(data)
         else if (event === 'error') handler.onError?.(data)
@@ -612,7 +630,7 @@ export const imageProviderApi = {
 export const nodeApi = {
   list: () => http.get('/nodes').then((r) => r.data),
   create: (body: any) => http.post('/nodes', body).then((r) => r.data),
-  probe: (id: number) => http.post(`/nodes/${id}/probe`).then((r) => r.data),
+  probe: (id: number) => http.post(`/nodes/${id}/probe`, null, { timeout: 15000 }).then((r) => r.data),
 }
 
 export const runtimeApi = {
@@ -789,7 +807,15 @@ export const freeCanvasApi = {
     http.post(`free-canvas/boards/${boardId}/delta`, body, { baseURL: '/api/v2' }).then((r) => r.data),
   run: (boardId: number, nodeIds: number[], lockVersion?: number) =>
     http.post(`free-canvas/boards/${boardId}/run`, { node_ids: nodeIds, lock_version: lockVersion }, { baseURL: '/api/v2' }).then((r) => r.data),
-  /** 视频尾帧图（m05771-1）：POST 截帧 → 新图片资源 + 新 content 节点。 */
+  /** 视频首帧/尾帧图：POST 截帧 → 新图片资源 + 新 content 节点。 */
+  extractFirstFrame: (boardId: number, nodeId: number | string) =>
+    http.post(`free-canvas/boards/${boardId}/nodes/${nodeId}/first-frame`, {}, { baseURL: '/api/v2' }).then((r) => r.data) as Promise<{
+      node: FreeCanvasNode
+      resource_id: number
+      created: boolean
+      base_version?: number
+      lock_version?: number
+    }>,
   extractTailFrame: (boardId: number, nodeId: number | string) =>
     http.post(`free-canvas/boards/${boardId}/nodes/${nodeId}/tail-frame`, {}, { baseURL: '/api/v2' }).then((r) => r.data) as Promise<{
       node: FreeCanvasNode
@@ -804,6 +830,207 @@ export const freeCanvasApi = {
     http.post(`free-canvas/projects/${projectId}/labels`, body, { baseURL: '/api/v2' }).then((r) => r.data),
   deleteLabel: (projectId: number, labelId: number) =>
     http.delete(`free-canvas/projects/${projectId}/labels/${labelId}`, { baseURL: '/api/v2' }).then((r) => r.data),
+}
+
+export type TimelineAspectRatio = '16:9' | '9:16' | '1:1' | 'source'
+export type TimelineResolutionPreset = '720p' | '1080p' | 'source'
+export type TimelineFitMode = 'cover' | 'contain'
+export type TimelineTransitionType = 'none' | 'crossfade' | 'fade_black' | 'slide_left' | 'slide_right'
+export type TimelineKenBurnsPreset = 'zoom_in' | 'zoom_out' | 'pan_left' | 'pan_right'
+export type TimelineColorPreset = 'none' | 'warm' | 'cool' | 'vintage' | 'bw'
+
+export interface TimelineTransition {
+  type: TimelineTransitionType
+  duration_ms: number
+}
+
+export interface TimelineKenBurns {
+  enabled: boolean
+  preset: TimelineKenBurnsPreset
+  intensity: number
+}
+
+export interface TimelineColor {
+  preset: TimelineColorPreset
+  brightness: number
+  contrast: number
+  saturation: number
+}
+
+export interface TimelineSubtitleStyle {
+  font_size: number
+  color: string
+  stroke_color: string
+  stroke_width: number
+  bg_opacity: number
+  y_percent: number
+}
+
+export interface TimelineSubtitleClip {
+  id: string
+  text: string
+  start_ms: number
+  end_ms: number
+  style: TimelineSubtitleStyle
+}
+
+export interface TimelineVideoClip {
+  id: string
+  media_type: 'video' | 'image'
+  resource_id: number
+  source_node_id?: number | null
+  title?: string
+  // video fields
+  source_duration_ms?: number | null
+  trim_start_ms?: number
+  trim_end_ms?: number | null
+  speed?: number
+  reverse?: boolean
+  freeze_frame_ms?: number | null
+  // image fields
+  duration_ms?: number
+  ken_burns?: TimelineKenBurns
+  // common fields
+  volume?: number
+  muted?: boolean
+  fit_mode?: 'inherit' | TimelineFitMode
+  transition_out?: TimelineTransition
+  color?: TimelineColor
+  [key: string]: any
+}
+
+export interface TimelineAudioClip {
+  id: string
+  resource_id: number
+  source_node_id?: number | null
+  title?: string
+  start_ms: number
+  trim_start_ms?: number
+  trim_end_ms?: number | null
+  source_duration_ms?: number | null
+  volume?: number
+  fade_in_ms?: number
+  fade_out_ms?: number
+  [key: string]: any
+}
+
+export interface TimelineAudioTrack {
+  id: string
+  name: string
+  role: 'bgm' | 'voice' | 'sfx'
+  muted: boolean
+  volume: number
+  clips: TimelineAudioClip[]
+}
+
+export interface TimelineJson {
+  schema_version: number
+  canvas: {
+    fit_mode: TimelineFitMode
+    background_color: string
+    [key: string]: any
+  }
+  video_clips: TimelineVideoClip[]
+  audio_tracks: TimelineAudioTrack[]
+  subtitle_clips: TimelineSubtitleClip[]
+  [key: string]: any
+}
+
+export interface FreeCanvasTimeline {
+  id: number
+  board_id: number
+  title: string
+  is_default: boolean
+  aspect_ratio: TimelineAspectRatio
+  fps: 24 | 30
+  resolution_preset: TimelineResolutionPreset
+  timeline: TimelineJson
+  duration_ms: number
+  lock_version: number
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface FreeCanvasTimelineRender {
+  id: number
+  timeline_id: number
+  board_id: number
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+  progress: number
+  export_options: {
+    resolution_preset?: TimelineResolutionPreset
+    fps?: 24 | 30
+    aspect_ratio?: TimelineAspectRatio
+    write_back_canvas?: boolean
+    title?: string
+  }
+  output_resource_id: number | null
+  error_message: string | null
+  created_at: string | null
+  started_at: string | null
+  finished_at: string | null
+}
+
+export const freeCanvasTimelineApi = {
+  list: (boardId: number) =>
+    http.get(`free-canvas/boards/${boardId}/timelines`, { baseURL: '/api/v2' }).then((r) => r.data as FreeCanvasTimeline[]),
+  create: (
+    boardId: number,
+    body: { title?: string; duplicate_from_id?: number | null; aspect_ratio?: TimelineAspectRatio; timeline?: Partial<TimelineJson> },
+  ) => http.post(`free-canvas/boards/${boardId}/timelines`, body, { baseURL: '/api/v2' }).then((r) => r.data as FreeCanvasTimeline),
+  get: (boardId: number, timelineId: number) =>
+    http.get(`free-canvas/boards/${boardId}/timelines/${timelineId}`, { baseURL: '/api/v2' }).then((r) => r.data as FreeCanvasTimeline),
+  patch: (
+    boardId: number,
+    timelineId: number,
+    body: {
+      lock_version?: number
+      title?: string
+      aspect_ratio?: TimelineAspectRatio
+      fps?: 24 | 30
+      resolution_preset?: TimelineResolutionPreset
+      timeline?: TimelineJson
+      is_default?: boolean
+    },
+  ) => http.patch(`free-canvas/boards/${boardId}/timelines/${timelineId}`, body, { baseURL: '/api/v2' }).then((r) => r.data as FreeCanvasTimeline),
+  remove: (boardId: number, timelineId: number) =>
+    http.delete(`free-canvas/boards/${boardId}/timelines/${timelineId}`, { baseURL: '/api/v2' }),
+  startRender: (
+    boardId: number,
+    timelineId: number,
+    body: {
+      lock_version?: number
+      resolution_preset?: TimelineResolutionPreset
+      fps?: 24 | 30
+      write_back_canvas?: boolean
+    },
+  ) =>
+    http
+      .post(`free-canvas/boards/${boardId}/timelines/${timelineId}/render`, body, { baseURL: '/api/v2' })
+      .then((r) => r.data as FreeCanvasTimelineRender),
+  listRenders: (boardId: number, timelineId: number) =>
+    http
+      .get(`free-canvas/boards/${boardId}/timelines/${timelineId}/renders`, { baseURL: '/api/v2' })
+      .then((r) => r.data as FreeCanvasTimelineRender[]),
+  getRender: (renderId: number) =>
+    http.get(`free-canvas/renders/${renderId}`, { baseURL: '/api/v2' }).then((r) => r.data as FreeCanvasTimelineRender),
+  cancelRender: (renderId: number) =>
+    http.post(`free-canvas/renders/${renderId}/cancel`, {}, { baseURL: '/api/v2' }).then((r) => r.data as FreeCanvasTimelineRender),
+  importSubtitles: (
+    boardId: number,
+    timelineId: number,
+    body: {
+      text?: string
+      source?: 'text' | 'episode'
+      start_ms?: number
+      end_ms?: number | null
+      replace_existing?: boolean
+      style?: Partial<TimelineSubtitleStyle>
+    },
+  ) =>
+    http
+      .post(`free-canvas/boards/${boardId}/timelines/${timelineId}/import-subtitles`, body, { baseURL: '/api/v2' })
+      .then((r) => r.data as { created: TimelineSubtitleClip[]; timeline: FreeCanvasTimeline }),
 }
 
 export const resourceApi = {
@@ -917,4 +1144,168 @@ export const userApi = {
 
 export const auditApi = {
   list: (params?: any) => http.get('/audit-logs', { params: { limit: 200, ...params } }).then((r) => r.data),
+}
+
+export type GlobalAssetKind = 'character' | 'scene' | 'prop'
+
+export interface GlobalAssetVariant {
+  id: number
+  asset_id: number
+  name: string
+  prompt_snippet: string
+  primary_resource_id: number | null
+  reference_resource_ids: number[]
+  version: number
+  is_default: boolean
+  sort_order: number
+  created_by: number | null
+  updated_by: number | null
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface GlobalAssetVersion {
+  id: number
+  asset_id: number
+  variant_id: number | null
+  version_no: number
+  resource_id: number | null
+  source_task_id: number | null
+  purpose: string
+  prompt: string
+  generation_snapshot: Record<string, any>
+  is_current: boolean
+  created_by: number | null
+  created_at: string | null
+}
+
+export interface GlobalAssetItem {
+  id: number
+  kind: GlobalAssetKind
+  name: string
+  aliases: string[]
+  tags: string[]
+  prompt_snippet: string
+  negative_prompt: string
+  extra_meta: Record<string, any>
+  primary_resource_id: number | null
+  reference_resource_ids: number[]
+  version: number
+  created_by: number | null
+  updated_by: number | null
+  legacy_source: Record<string, any> | null
+  variants: GlobalAssetVariant[]
+  versions?: GlobalAssetVersion[]
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface GlobalAssetListResult {
+  items: GlobalAssetItem[]
+  total: number
+  all_tags: string[]
+}
+
+export interface GlobalAssetSummaryEntry {
+  id: number
+  kind?: GlobalAssetKind
+  name?: string
+  version?: number
+  primary_resource_id?: number | null
+  prompt_snippet?: string
+  deleted: boolean
+  variants?: Record<string, {
+    id: number
+    name: string
+    version: number
+    primary_resource_id: number | null
+    deleted: boolean
+  }>
+}
+
+export const globalAssetApi = {
+  list: (params?: { kind?: string; q?: string; tag?: string }) =>
+    http.get('global-assets', { baseURL: '/api/v2', params }).then((r) => r.data) as Promise<GlobalAssetListResult>,
+  summaryBatch: (ids: number[]) =>
+    http.get('global-assets/summary-batch', { baseURL: '/api/v2', params: { ids: ids.join(',') } }).then((r) => r.data) as Promise<{
+      items: Record<string, GlobalAssetSummaryEntry>
+    }>,
+  get: (assetId: number) =>
+    http.get(`global-assets/${assetId}`, { baseURL: '/api/v2' }).then((r) => r.data) as Promise<GlobalAssetItem>,
+  create: (body: {
+    kind: GlobalAssetKind
+    name: string
+    aliases?: string[]
+    tags?: string[]
+    prompt_snippet?: string
+    negative_prompt?: string
+    extra_meta?: Record<string, any>
+    primary_resource_id?: number | null
+    reference_resource_ids?: number[]
+  }) =>
+    http.post('global-assets', body, { baseURL: '/api/v2' }).then((r) => r.data) as Promise<GlobalAssetItem>,
+  update: (assetId: number, body: Record<string, any>) =>
+    http.patch(`global-assets/${assetId}`, body, { baseURL: '/api/v2' }).then((r) => r.data) as Promise<GlobalAssetItem>,
+  remove: (assetId: number) =>
+    http.delete(`global-assets/${assetId}`, { baseURL: '/api/v2' }).then((r) => r.data),
+  createVariant: (assetId: number, body: {
+    name: string
+    prompt_snippet?: string
+    primary_resource_id?: number | null
+    reference_resource_ids?: number[]
+    is_default?: boolean
+  }) =>
+    http.post(`global-assets/${assetId}/variants`, body, { baseURL: '/api/v2' }).then((r) => r.data) as Promise<GlobalAssetVariant>,
+  updateVariant: (assetId: number, variantId: number, body: Record<string, any>) =>
+    http.patch(`global-assets/${assetId}/variants/${variantId}`, body, { baseURL: '/api/v2' }).then((r) => r.data) as Promise<GlobalAssetVariant>,
+  removeVariant: (assetId: number, variantId: number) =>
+    http.delete(`global-assets/${assetId}/variants/${variantId}`, { baseURL: '/api/v2' }).then((r) => r.data),
+  addVersion: (assetId: number, body: {
+    resource_id: number
+    variant_id?: number | null
+    source_task_id?: number | null
+    purpose?: string
+    prompt?: string
+    generation_snapshot?: Record<string, any>
+    adopt?: boolean
+  }) =>
+    http.post(`global-assets/${assetId}/versions`, body, { baseURL: '/api/v2' }).then((r) => r.data) as Promise<GlobalAssetItem>,
+  adoptVersion: (assetId: number, versionId: number) =>
+    http.post(`global-assets/${assetId}/versions/${versionId}/adopt`, {}, { baseURL: '/api/v2' }).then((r) => r.data) as Promise<GlobalAssetItem>,
+  captureFromResource: (body: {
+    resource_id: number
+    mode: 'new_asset' | 'add_variant' | 'append_reference' | 'replace_primary'
+    kind?: GlobalAssetKind
+    name?: string
+    prompt_snippet?: string
+    tags?: string[]
+    target_asset_id?: number | null
+    variant_name?: string
+  }) =>
+    http.post('global-assets/from-resource', body, { baseURL: '/api/v2' }).then((r) => r.data) as Promise<GlobalAssetItem>,
+  getTemplates: () =>
+    http.get('global-assets/templates', { baseURL: '/api/v2' }).then((r) => r.data) as Promise<{
+      character_turnaround: string
+      character_portrait: string
+      scene_concept: string
+      prop_concept: string
+    }>,
+  saveTemplates: (body: Partial<Record<'character_turnaround' | 'character_portrait' | 'scene_concept' | 'prop_concept', string>>) =>
+    http.put('global-assets/templates', body, { baseURL: '/api/v2' }).then((r) => r.data) as Promise<Record<string, string>>,
+  legacyDramaPreview: () =>
+    http.get('global-assets/legacy-drama-preview', { baseURL: '/api/v2' }).then((r) => r.data) as Promise<{
+      projects: Array<{
+        project_id: number
+        project_name: string
+        characters: Array<{ id: number; name: string; summary: string; primary_resource_id: number | null; variant_count: number; already_imported: boolean }>
+        locations: Array<{ id: number; name: string; summary: string; primary_resource_id: number | null; already_imported: boolean }>
+        props: Array<{ id: number; name: string; summary: string; primary_resource_id: number | null; already_imported: boolean }>
+      }>
+    }>,
+  importLegacyDrama: (body: { character_ids: number[]; location_ids: number[]; prop_ids: number[] }) =>
+    http.post('global-assets/import-legacy-drama', body, { baseURL: '/api/v2' }).then((r) => r.data) as Promise<{
+      imported_count: number
+      skipped_count: number
+      items: GlobalAssetItem[]
+    }>,
 }

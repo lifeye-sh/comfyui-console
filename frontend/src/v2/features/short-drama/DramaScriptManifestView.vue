@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { shortDramaApi, type ScriptManifest } from '@/api/modules'
 import DramaProjectShell from './DramaProjectShell.vue'
 import V2Button from '@/v2/components/V2Button.vue'
+import { confirmDialog } from '@/v2/composables/useFeedback'
 
 const route = useRoute()
 const router = useRouter()
@@ -121,7 +122,7 @@ async function save(): Promise<boolean> {
 async function confirmManifest() {
   if (!item.value || readOnly.value) return
   if (!await save()) return
-  if (!window.confirm('确认后将固化拍摄清单并生成 V6.5 数字资产需求，下一步进入资产图册。继续吗？')) return
+  if (!(await confirmDialog({ title: '确认拍摄清单', message: '确认后将固化拍摄清单并生成 V6.5 数字资产需求，下一步进入资产图册。继续吗？', confirmText: '确认并继续' }))) return
   try {
     item.value = await shortDramaApi.confirmScriptManifest(projectId.value, episodeId.value, item.value.id)
     await router.push({path:'/v2/drama/projects/'+projectId.value+'/assets',query:{episode_id:episodeId.value}})
@@ -211,7 +212,7 @@ function shotIssues(si: number, hi: number) {
 }
 async function unlockManifest() {
   if (!item.value) return
-  if (!window.confirm('解锁后拍摄清单回到可编辑状态；已生成的场景/镜头/角色素材保留，重新确认时会重建场景与镜头。继续吗？')) return
+  if (!(await confirmDialog({ title: '解锁拍摄清单', message: '解锁后拍摄清单回到可编辑状态；已生成的场景/镜头/角色素材保留，重新确认时会重建场景与镜头。继续吗？', confirmText: '确认解锁' }))) return
   unlocking.value = true; error.value = ''
   try {
     const unlocked = await shortDramaApi.unlockScriptManifest(projectId.value, episodeId.value, item.value.id)
@@ -236,7 +237,7 @@ function scheduleSave() { if (readOnly.value) return; if (saveTimer) clearTimeou
 async function deleteVersion() {
   if (!item.value || versions.value.length <= 1) return
   if (item.value.status === 'confirmed') { error.value = '已确认的版本不可删除，请先解锁'; return }
-  if (!window.confirm(`确定删除 V${item.value.version}（${item.value.status === 'confirmed' ? '已确认' : '草稿'}）？此操作不可恢复。`)) return
+  if (!(await confirmDialog({ title: '删除拍摄清单版本', message: `确定删除 V${item.value.version}（${item.value.status === 'confirmed' ? '已确认' : '草稿'}）？此操作不可恢复。`, confirmText: '删除', tone: 'danger' }))) return
   try {
     await shortDramaApi.deleteScriptManifest(projectId.value, episodeId.value, item.value.id)
     versions.value = await shortDramaApi.scriptManifests(projectId.value, episodeId.value)

@@ -115,11 +115,33 @@ def _project_owned_by(project_id: int, user_id: int) -> bool:
         db.close()
 
 
+async def _on_assistant_event(payload: dict[str, Any]) -> None:
+    await manager.broadcast(
+        {
+            "type": f"assistant.{payload['type']}",
+            "payload": payload["payload"],
+        },
+        owner_id=payload.get("owner_id"),
+    )
+
+
+async def _on_canvas_event(payload: dict[str, Any]) -> None:
+    await manager.broadcast(
+        {
+            "type": f"canvas.{payload['type']}",
+            "payload": payload["payload"],
+        },
+        owner_id=payload.get("owner_id"),
+    )
+
+
 def init_ws(app: FastAPI) -> None:
     global _subscribed
     if not _subscribed:
         bus.subscribe("task", _on_task_event)
         bus.subscribe("director", _on_director_event)
+        bus.subscribe("assistant", _on_assistant_event)
+        bus.subscribe("canvas", _on_canvas_event)
         _subscribed = True
 
     @app.websocket("/ws/events")

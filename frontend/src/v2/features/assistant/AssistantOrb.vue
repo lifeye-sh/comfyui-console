@@ -6,9 +6,11 @@
  * - localStorage 恢复最近会话；消息列表 + SSE 流式回答 + 工具过程提示；
  * - 玻璃拟态 token（--ws-*）；移动端全宽；prefers-reduced-motion 关动画。
  */
-import { computed, nextTick, onBeforeUnmount, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import {
   assistantApi,
+  resourceApi,
   streamAssistantMessage,
   type AssistantActionPayload,
   type AssistantMessage,
@@ -16,12 +18,131 @@ import {
   type AssistantPlanStep,
   type AssistantToolTrace,
 } from '@/api/modules'
+import { onWsEvent } from '@/ws/client'
+import { useAssistantContextStore } from '@/v2/stores/assistantContext'
+import { renderAssistantMarkdown } from './assistantMarkdown'
+import AssetPicker from '@/v2/components/AssetPicker.vue'
+import MediaViewer from '@/v2/components/MediaViewer.vue'
+import { useDevice } from '@/v2/composables/useDevice'
+import type { ResourceItem } from '@/v2/features/assets/model'
+import type { TaskOutput } from '@/v2/features/tasks/model'
 
 const props = defineProps<{ size?: number }>()
+const route = useRoute()
+const router = useRouter()
+const ctxStore = useAssistantContextStore()
+const { isMobile } = useDevice()
 
+const isCanvasPage = computed(() => route.path.startsWith('/v2/canvas'))
+const isCanvasDock = computed(() => isCanvasPage.value && !isMobile.value)
+const visualViewportHeight = ref<number | null>(null)
+function syncVisualViewport() {
+  if (typeof window === 'undefined' || !window.visualViewport) return
+  visualViewportHeight.value = Math.round(window.visualViewport.height)
+}
+const currentPagePath = computed(() => route.fullPath || route.path || '/')
 const open = ref(false)
 const orbSize = computed(() => `${props.size ?? 56}px`)
 const metaOk = ref(false)
+
+/** 附带素材与画布选区关联（Phase 3/4，与 assistantContext 双向同步） */
+const attachedResources = computed(() => ctxStore.attachedResources)
+const linkCanvasSelection = ref(true)
+const pickerOpen = ref(false)
+const previewOutput = ref<TaskOutput | null>(null)
+const stepActionBusy = ref<number | null>(null)
+
+watch(
+  () => ctxStore.requestOpen,
+  (req) => {
+    if (!req) return
+    ctxStore.requestOpen = false
+    if (!open.value) {
+      open.value = true
+      if (isCanvasDock.value) ctxStore.canvasDockOpen = true
+      void bootstrap()
+    }
+  },
+)
+
+/** 可拖拽/缩放浮层状态（非画布桌面端生效） */
+const PANEL_RECT_KEY = 'cc_assistant_panel_rect_v1'
+const panelRect = ref<{ right: number; bottom: number; width: number; height: number }>({
+  right: 24,
+  bottom: 24,
+  width: 400,
+  height: 560,
+})
+let dragState: { mode: 'move' | 'resize'; startX: number; startY: number; orig: typeof panelRect.value } | null = null
+
+function loadPanelRect(): void {
+  try {
+    const raw = localStorage.getItem(PANEL_RECT_KEY)
+    if (!raw) return
+    const parsed = JSON.parse(raw)
+    if (typeof parsed?.width === 'number' && typeof parsed?.height === 'number') {
+      panelRect.value = {
+        right: Math.max(8, Math.min(window.innerWidth - 260, Number(parsed.right) || 24)),
+        bottom: Math.max(8, Math.min(window.innerHeight - 200, Number(parsed.bottom) || 24)),
+        width: Math.max(320, Math.min(720, Number(parsed.width))),
+        height: Math.max(380, Math.min(window.innerHeight - 40, Number(parsed.height))),
+      }
+    }
+  } catch { /* ignore */ }
+}
+
+function savePanelRect(): void {
+  try {
+    localStorage.setItem(PANEL_RECT_KEY, JSON.stringify(panelRect.value))
+  } catch { /* ignore */ }
+}
+
+function startPanelDrag(mode: 'move' | 'resize', event: MouseEvent): void {
+  if (isCanvasDock.value || isMobile.value) return
+  event.preventDefault()
+  dragState = { mode, startX: event.clientX, startY: event.clientY, orig: { ...panelRect.value } }
+  window.addEventListener('mousemove', onPanelDragMove)
+  window.addEventListener('mouseup', stopPanelDrag)
+}
+
+function onPanelDragMove(event: MouseEvent): void {
+  if (!dragState) return
+  const dx = event.clientX - dragState.startX
+  const dy = event.clientY - dragState.startY
+  if (dragState.mode === 'move') {
+    panelRect.value.right = Math.max(8, Math.min(window.innerWidth - panelRect.value.width - 8, dragState.orig.right - dx))
+    panelRect.value.bottom = Math.max(8, Math.min(window.innerHeight - panelRect.value.height - 8, dragState.orig.bottom - dy))
+  } else {
+    panelRect.value.width = Math.max(320, Math.min(720, dragState.orig.width - dx))
+    panelRect.value.height = Math.max(380, Math.min(window.innerHeight - 40, dragState.orig.height - dy))
+  }
+}
+
+function stopPanelDrag(): void {
+  dragState = null
+  window.removeEventListener('mousemove', onPanelDragMove)
+  window.removeEventListener('mouseup', stopPanelDrag)
+  savePanelRect()
+}
+
+const panelInlineStyle = computed(() => {
+  if (isCanvasDock.value) return {}
+  if (isMobile.value) {
+    return visualViewportHeight.value ? { '--iris-vvh': `${visualViewportHeight.value}px` } : {}
+  }
+  return {
+    width: `${panelRect.value.width}px`,
+    height: `${panelRect.value.height}px`,
+  }
+})
+
+const wrapInlineStyle = computed(() => {
+  if (isCanvasDock.value || isMobile.value) return {}
+  return {
+    right: `${panelRect.value.right}px`,
+    bottom: `${panelRect.value.bottom}px`,
+  }
+})
 /** F 期体验打磨：会话抽屉/能力卡/限流/移动端/状态机（docs/v4 §4/§7 F）。 */
 const rateLimit = ref<{ turns_used: number; limit_per_hour: number } | null>(null)
 const limited = ref(false)          // 429 之后置真；发新会话/换窗口后重探
@@ -97,16 +218,19 @@ const conversationId = ref<number | null>(null)
 const listEl = ref<HTMLElement | null>(null)
 let aborter: AbortController | null = null
 
-const CONTEXT_PAGE = typeof window !== 'undefined' ? window.location.hash.replace(/^#/, '') : ''
-
 function toggle(): void {
   open.value = !open.value
+  if (isCanvasDock.value) ctxStore.canvasDockOpen = open.value
   if (open.value) {
     void bootstrap()
   } else {
     historyOpen.value = false
   }
 }
+
+watch(isCanvasDock, (dock) => {
+  ctxStore.canvasDockOpen = dock ? open.value : false
+})
 
 const fabHidden = ref(false)
 
@@ -151,15 +275,17 @@ async function newConversation(): Promise<void> {
   await createConversation()
 }
 
-/** 能力卡示例（docs/v4 §4.8：按当前页面动态挑选，点击直接发送）。 */
+/** 能力卡示例（docs/v4 §4.8：按当前路由动态挑选，点击直接发送）。 */
 const CAPABILITY_SUGGESTIONS: { match: RegExp; items: string[] }[] = [
-  { match: /assets|素材/, items: ['找一下最近上传的竖图', '把回收站的素材恢复'] },
-  { match: /tasks|batches|任务/, items: ['昨天那批任务跑完了吗', '看看失败的失败原因'] },
+  { match: /\/v2\/canvas/, items: ['润色当前选中节点的提示词', '把最近生成的图加入画布并接图生视频', '检查画布里的失败节点'] },
+  { match: /assets|素材/, items: ['找一下最近上传的竖图', '看看素材库存储占用'] },
+  { match: /tasks|batches|任务/, items: ['昨天那批任务跑完了吗', '看看失败任务的报错原因'] },
   { match: /settings|配置|generation-config/, items: ['看看生成配置最近有没有改动', '现在启用了哪些生成能力'] },
 ]
 const capabilityChips = computed<string[]>(() => {
+  const path = currentPagePath.value
   for (const rule of CAPABILITY_SUGGESTIONS) {
-    if (rule.match.test(CONTEXT_PAGE)) return [...rule.items, '你能做什么？']
+    if (rule.match.test(path)) return [...rule.items, '你能做什么？']
   }
   return ['查一下我的任务进度', '找最近上传的图片', '你能做什么？']
 })
@@ -201,26 +327,109 @@ async function loadHistory(): Promise<void> {
     const rows: AssistantMessage[] = await assistantApi.messages(conversationId.value, { limit: 50 })
     lines.value = rows
       .filter((r) => r.role !== 'system')
-      .map((r) => ({
-        role: r.role === 'user' ? 'user' : 'assistant',
-        content: r.content,
-        tools: (r.meta as { trace?: AssistantToolTrace[] })?.trace,
-      }))
+      .map((r) => {
+        const meta = (r.meta ?? {}) as {
+          trace?: AssistantToolTrace[]
+          actions?: Array<AssistantActionPayload & { result?: { batch_id?: number; task_ids?: number[] } }>
+          plans?: AssistantPlanPayload[]
+        }
+        const line: ChatLine = {
+          role: r.role === 'user' ? 'user' : 'assistant',
+          content: r.content,
+          tools: meta.trace?.filter((t) => (t.status as string) !== 'action' && (t.status as string) !== 'plan'),
+        }
+        if (meta.actions?.length) {
+          const lastAct = meta.actions[meta.actions.length - 1]
+          const card = toActionCard(lastAct)
+          if (lastAct.status === 'confirmed') {
+            card.status = 'confirmed'
+            card.batch_id = lastAct.result?.batch_id
+            card.task_ids = lastAct.result?.task_ids
+          } else if (lastAct.status === 'rejected' || lastAct.status === 'expired') {
+            card.status = 'cancelled'
+          }
+          line.action = card
+        }
+        if (meta.plans?.length) {
+          line.plan = toPlanCard(meta.plans[meta.plans.length - 1])
+        }
+        return line
+      })
     void scrollBottom()
   } catch {
     lines.value = []
   }
 }
 
+function onPickAssets(picked: ResourceItem[]): void {
+  ctxStore.addAttachments(
+    picked.map((item) => ({
+      id: item.id,
+      filename: item.filename || `素材 #${item.id}`,
+      mediaType: item.media_type,
+    })),
+    false,
+  )
+}
+
+function removeAttachment(id: number): void {
+  ctxStore.removeAttachment(id)
+}
+
+async function onInputPaste(event: ClipboardEvent): Promise<void> {
+  const files = event.clipboardData?.files
+  if (!files?.length) return
+  for (const file of Array.from(files)) {
+    if (!file.type.startsWith('image/')) continue
+    try {
+      const saved = await resourceApi.upload(file, 'image', 'input') as ResourceItem
+      onPickAssets([saved])
+    } catch {
+      errorText.value = '粘贴图片上传失败'
+    }
+  }
+}
+
+async function onBubbleClick(event: MouseEvent): Promise<void> {
+  const target = (event.target as HTMLElement | null)?.closest?.('.iris-entity-chip') as HTMLElement | null
+  if (!target) return
+  const etype = target.dataset.entityType
+  const eid = Number(target.dataset.entityId)
+  if (!etype || !eid) return
+  if (etype === 'task') {
+    await router.push({ path: '/v2/tasks', query: { task_id: String(eid) } })
+  } else if (etype === 'batch') {
+    await router.push({ path: '/v2/batches', query: { batch_id: String(eid) } })
+  } else if (etype === 'resource') {
+    try {
+      const res = await resourceApi.get(eid)
+      previewOutput.value = {
+        id: res.id,
+        filename: res.filename,
+        media_type: res.media_type,
+        mime: res.mime,
+        width: res.width,
+        height: res.height,
+        duration: res.duration,
+      }
+    } catch {
+      await router.push('/v2/assets')
+    }
+  }
+}
+
 async function send(): Promise<void> {
   const content = draft.value.trim()
   if (!content || busy.value || !conversationId.value || limited.value) return
+  const sendAttachments = attachedResources.value.map((a) => a.id)
+  const attachPrefix = sendAttachments.length ? `[附带素材 ${sendAttachments.map((id) => `#${id}`).join(', ')}] ` : ''
   draft.value = ''
+  ctxStore.clearAttachments()
   busy.value = true
   orbState.value = 'thinking'
   errorText.value = ''
   lastError.value = null
-  lines.value.push({ role: 'user', content })
+  lines.value.push({ role: 'user', content: `${attachPrefix}${content}` })
   const reply: ChatLine = { role: 'assistant', content: '', tools: [] }
   lines.value.push(reply)
   void scrollBottom()
@@ -233,7 +442,12 @@ async function send(): Promise<void> {
   try {
     await streamAssistantMessage(
       conversationId.value,
-      { content, context_page: CONTEXT_PAGE.slice(0, 200) },
+      {
+        content,
+        context_page: currentPagePath.value.slice(0, 200),
+        workspace_context: ctxStore.buildWorkspaceContext(linkCanvasSelection.value),
+        attachments: sendAttachments,
+      },
       {
         onMeta: (p) => {
           if (p && typeof p.turns_used === 'number' && rateLimit.value) {
@@ -241,6 +455,8 @@ async function send(): Promise<void> {
           }
         },
         onTool: (t) => patch(() => { orbState.value = 'acting'; reply.tools?.push(t) }),
+        onCanvasOp: (op) => { void ctxStore.dispatchCanvasOp(op) },
+        onTimelineOp: (op) => { void ctxStore.dispatchTimelineOp(op) },
         onAction: (a) => patch(() => { orbState.value = 'attention'; reply.action = toActionCard(a) }),
         onPlan: (p) => patch(() => {
           orbState.value = 'attention'
@@ -287,7 +503,8 @@ function retryLast(): void {
 const DANGER_TYPES = new Set([
   'cancel_tasks', 'retry_tasks', 'regenerate_task', 'delete_resources', 'test_workflow',
   'publish_config', 'rollback_config', 'toggle_provider', 'edit_config_draft',
-  'edit_settings', 'save_user', 'resubmit_task',
+  'edit_settings', 'save_user', 'resubmit_task', 'canvas_run_nodes', 'canvas_delete_nodes',
+  'timeline_clear', 'timeline_start_render',
 ])
 
 function toActionCard(a: AssistantActionPayload): ActionCard {
@@ -351,6 +568,11 @@ async function confirmAction(line: ChatLine): Promise<void> {
     card.status = 'confirmed'
     card.batch_id = result.batch_id
     card.task_ids = result.task_ids
+    if (card.type === 'timeline_clear') {
+      void ctxStore.dispatchTimelineOp({ op: 'reload', board_id: result.board_id, timeline_id: result.timeline_id })
+    } else if (card.type === 'timeline_start_render') {
+      void ctxStore.dispatchTimelineOp({ op: 'render_started', board_id: result.board_id, timeline_id: result.timeline_id, render_id: result.render_id })
+    }
   } catch (err) {
     card.status = 'failed'
     errorText.value = err instanceof Error ? err.message : '确认失败'
@@ -395,22 +617,74 @@ function onWindowScroll(): void {
   }
 }
 
+async function confirmPlanStepAction(line: ChatLine, actionId: number, approve: boolean): Promise<void> {
+  if (stepActionBusy.value === actionId) return
+  stepActionBusy.value = actionId
+  errorText.value = ''
+  try {
+    if (approve) {
+      await assistantApi.confirmAction(actionId)
+      await planOp(line, 'resume')
+    } else {
+      await assistantApi.cancelAction(actionId)
+      await planOp(line, 'cancel')
+    }
+  } catch (err) {
+    errorText.value = err instanceof Error ? err.message : '步骤操作失败'
+  } finally {
+    stepActionBusy.value = null
+  }
+}
+
+function handlePlanWsEvent(ev: any): void {
+  if (ev?.type !== 'assistant.plan_updated' || !ev.payload?.plan_id) return
+  const payload = ev.payload as AssistantPlanPayload
+  for (const line of lines.value) {
+    if (line.plan?.plan_id === payload.plan_id) {
+      line.plan.status = payload.status
+      line.plan.steps = payload.steps
+      const runnable = payload.steps.filter((s) => s.step_type !== 'deliver')
+      const doneCount = runnable.filter((s) => s.status === 'done').length
+      planProgress.value = payload.status === 'running' && runnable.length > 0 ? { done: doneCount, total: runnable.length } : null
+      if (payload.status === 'running') orbState.value = 'acting'
+      else if (payload.steps.some((s) => s.status === 'awaiting_confirmation')) orbState.value = 'attention'
+      else orbState.value = 'idle'
+    }
+  }
+}
+
+let unsubWs: (() => void) | null = null
+
 onMounted(() => {
+  loadPanelRect()
   lastScrollY = window.scrollY
   window.addEventListener('scroll', onWindowScroll, { passive: true })
+  syncVisualViewport()
+  window.visualViewport?.addEventListener('resize', syncVisualViewport)
+  unsubWs = onWsEvent(handlePlanWsEvent)
 })
 
 onUnmounted(() => {
   window.removeEventListener('scroll', onWindowScroll)
+  window.visualViewport?.removeEventListener('resize', syncVisualViewport)
+  window.removeEventListener('mousemove', onPanelDragMove)
+  window.removeEventListener('mouseup', stopPanelDrag)
   if (hideTimer !== null) window.clearTimeout(hideTimer)
+  unsubWs?.()
+  ctxStore.canvasDockOpen = false
 })
 </script>
 
 <template>
-  <div class="iris-fab-wrap" :class="{ hidden: fabHidden && !open }">
+  <div
+    class="iris-fab-wrap"
+    :class="{ hidden: fabHidden && !open && !isCanvasDock, 'is-canvas-dock': isCanvasDock, 'dock-open': isCanvasDock && open }"
+    :style="wrapInlineStyle"
+  >
     <button
       v-if="!open"
       class="iris-fab"
+      :class="{ 'iris-dock-tab': isCanvasDock }"
       type="button"
       aria-label="打开 AI 助手"
       @click="toggle"
@@ -419,14 +693,26 @@ onUnmounted(() => {
         <span class="iris-core" />
         <span class="iris-arc iris-arc-a" />
         <span class="iris-arc iris-arc-b" />
-        <!-- F 期进度弧：Plan Run 执行中显示（docs/v4 §2.4） -->
         <span v-if="orbState === 'acting'" class="iris-progress-ring" aria-hidden="true" />
       </span>
-      <span class="iris-label">助手</span>
+      <span class="iris-label">{{ isCanvasPage ? 'Iris 编排' : '助手' }}</span>
     </button>
 
-    <section v-else class="iris-panel" role="dialog" aria-label="AI 助手">
-      <header class="iris-panel-head">
+    <section
+      v-else
+      class="iris-panel"
+      :class="{ 'iris-panel-dock': isCanvasPage }"
+      :style="panelInlineStyle"
+      role="dialog"
+      aria-label="AI 助手"
+    >
+      <div
+        v-if="!isCanvasPage"
+        class="iris-resize-handle"
+        title="拖动调整面板大小"
+        @mousedown="startPanelDrag('resize', $event)"
+      />
+      <header class="iris-panel-head" :class="{ draggable: !isCanvasPage }" @mousedown="startPanelDrag('move', $event)">
         <span class="iris-orb iris-orb-sm" aria-hidden="true">
           <span class="iris-core" :class="{ 'iris-thinking': busy }" />
         </span>
@@ -434,14 +720,14 @@ onUnmounted(() => {
         <span class="iris-state-badge" :data-state="busy ? orbState : 'idle'">
           {{ busy ? ORB_STATE_LABEL[orbState] : '在线' }}
         </span>
-        <div class="iris-head-btns">
+        <div class="iris-head-btns" @mousedown.stop>
           <button class="iris-head-btn" type="button" title="历史会话" @click="openHistory">历史</button>
           <button class="iris-head-btn" type="button" title="新会话（保留旧会话）" @click="newConversation">新会话</button>
           <button class="iris-close" type="button" aria-label="收起" @click="toggle">×</button>
         </div>
       </header>
 
-      <!-- 历史会话抽屉（docs/v4 §4.6） -->
+      <!-- 历史会话抽屉 -->
       <div v-if="historyOpen" class="iris-history">
         <p v-if="historyRows.length === 0" class="iris-history-empty">还没有历史会话</p>
         <button
@@ -459,18 +745,17 @@ onUnmounted(() => {
 
       <div ref="listEl" class="iris-panel-list">
         <p v-if="lines.length === 0" class="iris-empty">
-          我是工作台助手 Iris。可以问我：任务进度、素材查找、生成能力怎么用。
+          {{ isCanvasPage ? '我是画布副驾驶 Iris。可以帮你润色提示词、添加素材/生成节点、连线排版，或一键搭建多步工作流。' : '我是工作台助手 Iris。可以问我：任务进度、素材查找、生成能力怎么用。' }}
         </p>
-        <!-- 能力卡示例（docs/v4 §4.8：按当前页面动态挑选，点击直接发送） -->
         <div v-if="lines.length === 0 && metaOk && !limited" class="iris-chips">
           <button v-for="chip in capabilityChips" :key="chip" class="iris-chip" type="button" @click="draft = chip; send()">
             {{ chip }}
           </button>
         </div>
         <div v-for="(line, idx) in lines" :key="idx" class="iris-line" :class="`iris-line-${line.role}`">
-          <div class="iris-bubble">
+          <div class="iris-bubble" @click="onBubbleClick">
             <ul v-if="line.role === 'assistant' && line.tools?.length" class="iris-tools">
-              <li v-for="t in line.tools" :key="`${t.name}-${t.elapsed_ms ?? 0}`" :class="{ failed: t.status === 'error' }">
+              <li v-for="(t, ti) in line.tools" :key="`${t.name}-${ti}`" :class="{ failed: t.status === 'error' }">
                 <span class="iris-tool-dot" aria-hidden="true" />
                 {{ t.name }} · {{ t.summary || '…' }}
               </li>
@@ -497,6 +782,20 @@ onUnmounted(() => {
                   <span class="iris-plan-type" :data-type="s.step_type">{{ STEP_TYPE_LABEL[s.step_type] ?? s.step_type }}</span>
                   <span class="iris-plan-name">{{ s.title || s.tool || s.step_type }}</span>
                   <span class="iris-plan-status">{{ STEP_STATUS_LABEL[s.status] ?? s.status }}</span>
+                  <span v-if="s.status === 'awaiting_confirmation' && s.result?.action_id" class="iris-step-confirm">
+                    <button
+                      class="iris-act-confirm"
+                      type="button"
+                      :disabled="stepActionBusy === s.result.action_id"
+                      @click="confirmPlanStepAction(line, Number(s.result.action_id), true)"
+                    >确认</button>
+                    <button
+                      class="iris-act-cancel"
+                      type="button"
+                      :disabled="stepActionBusy === s.result.action_id"
+                      @click="confirmPlanStepAction(line, Number(s.result.action_id), false)"
+                    >取消</button>
+                  </span>
                 </li>
               </ol>
               <div class="iris-plan-btns">
@@ -509,7 +808,8 @@ onUnmounted(() => {
               <span v-else-if="line.plan.status === 'failed'" class="iris-action-state failed">计划已停止（失败策略：{{ line.plan.failure_policy }}）</span>
               <span v-else-if="line.plan.status === 'cancelled'" class="iris-action-state">计划已终止</span>
             </div>
-            <span class="iris-text">{{ line.content }}</span>
+            <div v-if="line.role === 'assistant'" class="iris-text iris-md" v-html="renderAssistantMarkdown(line.content)" />
+            <span v-else class="iris-text">{{ line.content }}</span>
           </div>
         </div>
         <div v-if="errorText" class="iris-error-row">
@@ -519,24 +819,44 @@ onUnmounted(() => {
       </div>
 
       <footer class="iris-panel-foot">
-        <!-- 限流提示条（docs/v4 §4.3：人话原因 + 可恢复时机） -->
+        <div v-if="attachedResources.length || (isCanvasPage && ctxStore.canvasSnapshot?.selected_node_ids.length)" class="iris-context-bar">
+          <span
+            v-if="isCanvasPage && ctxStore.canvasSnapshot?.selected_node_ids.length"
+            class="iris-ctx-pill"
+            :class="{ muted: !linkCanvasSelection }"
+            @click="linkCanvasSelection = !linkCanvasSelection"
+          >
+            {{ linkCanvasSelection ? `已关联 ${ctxStore.canvasSnapshot.selected_node_ids.length} 个选中节点` : '已忽略选中节点（点击恢复）' }}
+          </span>
+          <span v-for="att in attachedResources" :key="att.id" class="iris-ctx-pill" :title="att.filename">
+            {{ att.mediaType === 'video' ? '视频' : att.mediaType === 'image' ? '图片' : '素材' }} #{{ att.id }}
+            <button type="button" class="iris-ctx-x" @click="removeAttachment(att.id)">×</button>
+          </span>
+        </div>
         <p v-if="limited" class="iris-limit">
           今天聊得有点多，{{ retryAfterMin || 60 }} 分钟后再来；已提交的任务不受影响。
         </p>
         <div v-else-if="rateLimit && rateLimit.limit_per_hour > 0" class="iris-quota" aria-hidden="true">
           本小时 {{ rateLimit.turns_used }}/{{ rateLimit.limit_per_hour }}
         </div>
-        <textarea
-          v-model="draft"
-          class="iris-input"
-          :placeholder="busy ? 'Iris 正在处理…' : limited ? '已达本小时上限，稍后再来' : '问点什么，Enter 发送'"
-          rows="1"
-          :disabled="busy || !metaOk || limited"
-          @keydown="onKeydown"
-        />
-        <button class="iris-send" type="button" :disabled="busy || limited || !draft.trim() || !metaOk" @click="send">发送</button>
+        <div class="iris-input-row">
+          <button class="iris-attach-btn" type="button" title="从素材库选择图片/视频" :disabled="busy || !metaOk || limited" @click="pickerOpen = true">＋</button>
+          <textarea
+            v-model="draft"
+            class="iris-input"
+            :placeholder="busy ? 'Iris 正在处理…' : limited ? '已达本小时上限，稍后再来' : '问点什么，Enter 发送（支持粘贴图片）'"
+            rows="1"
+            :disabled="busy || !metaOk || limited"
+            @keydown="onKeydown"
+            @paste="onInputPaste"
+          />
+          <button class="iris-send" type="button" :disabled="busy || limited || !draft.trim() || !metaOk" @click="send">发送</button>
+        </div>
       </footer>
     </section>
+
+    <AssetPicker :open="pickerOpen" media-type="image" multiple @close="pickerOpen = false" @select="onPickAssets" />
+    <MediaViewer :open="!!previewOutput" :output="previewOutput" @close="previewOutput = null" />
   </div>
 </template>
 
@@ -1100,22 +1420,27 @@ onUnmounted(() => {
   cursor: default;
 }
 
-@media (max-width: 480px) {
+@media (max-width: 767px) {
   .iris-fab-wrap {
-    right: 16px;
-    bottom: 76px; /* 避开移动端底部 tab */
+    right: 14px;
+    bottom: calc(78px + var(--safe-bottom, 0px)); /* 避开移动端底部 tab 与安全区 */
   }
 
-  /* F 期移动端：面板改为全屏 inset 抽屉（docs/v4 §4.7 验收 375px） */
+  /* 移动端：面板改为全屏抽屉，并随 visualViewport 适配软键盘 */
   .iris-panel {
-    right: -12px;
     position: fixed;
-    width: calc(100vw - 32px);
-    height: calc(100vh - 96px);
+    inset: 0;
+    width: 100vw;
+    height: var(--iris-vvh, 100dvh);
+    max-height: none;
+    border-radius: 0;
+    border: 0;
+    padding-top: var(--safe-top, 0px);
+    padding-bottom: var(--safe-bottom, 0px);
   }
 
   .iris-history {
-    max-height: 30vh;
+    max-height: 36vh;
   }
 
   .iris-panel-list {
@@ -1151,5 +1476,151 @@ onUnmounted(() => {
   .iris-fab-wrap {
     transition: none;
   }
+}
+/* ---- Phase 3/4: 画布右侧停靠栏、可拖拽缩放、Markdown 实体芯片与附件条 ---- */
+.iris-fab-wrap.is-canvas-dock {
+  right: 0;
+  bottom: 0;
+  top: 0;
+  display: flex;
+  align-items: center;
+  pointer-events: none;
+}
+.iris-fab-wrap.is-canvas-dock > * {
+  pointer-events: auto;
+}
+.iris-fab-wrap.is-canvas-dock.dock-open {
+  align-items: stretch;
+}
+.iris-dock-tab {
+  border-radius: 14px 0 0 14px !important;
+  padding: 10px 12px !important;
+  box-shadow: -4px 4px 18px rgba(0, 0, 0, 0.28);
+}
+.iris-panel-dock {
+  width: 376px !important;
+  height: 100% !important;
+  max-height: none !important;
+  border-radius: 0 !important;
+  border-right: none !important;
+  border-top: none !important;
+  border-bottom: none !important;
+}
+.iris-resize-handle {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 14px;
+  height: 14px;
+  cursor: nwse-resize;
+  z-index: 4;
+}
+.iris-panel-head.draggable {
+  cursor: move;
+  user-select: none;
+}
+.iris-md :deep(.iris-md-p) {
+  margin: 0 0 6px;
+  line-height: 1.55;
+}
+.iris-md :deep(.iris-md-p:last-child) {
+  margin-bottom: 0;
+}
+.iris-md :deep(.iris-md-h) {
+  margin: 8px 0 4px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.iris-md :deep(.iris-md-list) {
+  margin: 4px 0 6px;
+  padding-left: 18px;
+}
+.iris-md :deep(.iris-inline-code) {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.08);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+.iris-md :deep(.iris-code-block) {
+  margin: 6px 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.35);
+  overflow-x: auto;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.iris-md :deep(.iris-entity-chip) {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  margin: 0 2px;
+  border-radius: 999px;
+  border: 1px solid rgba(130, 177, 255, 0.45);
+  background: rgba(130, 177, 255, 0.14);
+  color: #a8cbff;
+  font-size: 12px;
+  cursor: pointer;
+}
+.iris-md :deep(.iris-entity-chip:hover) {
+  background: rgba(130, 177, 255, 0.28);
+}
+.iris-step-confirm {
+  display: inline-flex;
+  gap: 4px;
+  margin-left: auto;
+}
+.iris-context-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+  width: 100%;
+}
+.iris-ctx-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: rgba(130, 177, 255, 0.16);
+  color: #cfe0ff;
+  border: 1px solid rgba(130, 177, 255, 0.35);
+  cursor: pointer;
+}
+.iris-ctx-pill.muted {
+  opacity: 0.55;
+  text-decoration: line-through;
+}
+.iris-ctx-x {
+  background: none;
+  border: none;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 12px;
+}
+.iris-input-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  width: 100%;
+}
+.iris-attach-btn {
+  flex: 0 0 auto;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.05);
+  color: inherit;
+  cursor: pointer;
+  font-size: 16px;
+  line-height: 1;
+}
+.iris-attach-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.12);
 }
 </style>

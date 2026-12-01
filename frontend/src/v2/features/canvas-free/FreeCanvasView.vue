@@ -11,7 +11,7 @@ import '@vue-flow/node-resizer/dist/style.css'
 import { Background } from '@vue-flow/background'
 import { MiniMap } from '@vue-flow/minimap'
 import { Controls } from '@vue-flow/controls'
-import { freeCanvasApi, resourceApi, workflowApi, type FreeCanvasBoard, type FreeCanvasBoardSummary } from '@/api/modules'
+import { freeCanvasApi, resourceApi, workflowApi, settingsApi, type FreeCanvasBoard, type FreeCanvasBoardSummary, type GlobalAssetItem, type GlobalAssetVariant } from '@/api/modules'
 import type { ResourceItem } from '@/v2/features/assets/model'
 import { useAuthStore } from '@/stores/auth'
 import { captureFragment, instantiateFragment, type CanvasFragment } from './nodeClipboard'
@@ -31,9 +31,44 @@ import RunBar from './RunBar.vue'
 import { layoutActions, planNodeLayout, type LayoutAction } from './nodeLayout'
 import { useCanvasHistory, type GeometryChange, type FragmentNode } from './useCanvasHistory'
 import WorkflowPickerModal from './WorkflowPickerModal.vue'
+import { switchWorkflowInputs } from './workflowSwitch'
+import type { ParameterConfig } from '../generation-config/model'
+import { resolveMediaSlots, type InputWire } from './mediaSlots'
+import {
+  planGeneratorMediaSlots,
+  type AttachGlobalAssetResult,
+  type MentionAttachItem,
+} from './global-assets/mentionPrompt'
+import { getWorkflowVersionCached } from './canvasResourceCache'
+import { createGlobalAssetStore, assetKindLabel } from './global-assets/useGlobalAssetStore'
+import CanvasGlobalAssetDrawer from './global-assets/CanvasGlobalAssetDrawer.vue'
+import MobileGlobalAssetSheet from './global-assets/MobileGlobalAssetSheet.vue'
+import GlobalAssetFormModal from './global-assets/GlobalAssetFormModal.vue'
+import CaptureGlobalAssetModal from './global-assets/CaptureGlobalAssetModal.vue'
+import LegacyDramaImportModal from './global-assets/LegacyDramaImportModal.vue'
+import { useAssistantContextStore } from '@/v2/stores/assistantContext'
+import { useDevice } from '@/v2/composables/useDevice'
+import { confirmDialog, toast } from '@/v2/composables/useFeedback'
+import GlassDrawer from '@/v2/components/GlassDrawer.vue'
+import MobileNodeSheet from './MobileNodeSheet.vue'
+import { useTimelineStore } from './editor/useTimelineStore'
+import { TimelineCompositor } from './editor/TimelineCompositor'
+import type { TimelineSourceNodeCandidate } from './editor/types'
+import CanvasEditorDock from './editor/CanvasEditorDock.vue'
+import CanvasEditorFullscreen from './editor/CanvasEditorFullscreen.vue'
+import ExportRenderModal from './editor/ExportRenderModal.vue'
+import MobileTimelineSheet from './editor/MobileTimelineSheet.vue'
 
 const route = useRoute()
 const router = useRouter()
+const assistantCtx = useAssistantContextStore()
+const historyPanelOpen = ref(false)
+const globalAssetStore = createGlobalAssetStore()
+const captureModal = ref<{ open: boolean; resourceId: number | null; initialPrompt: string }>({
+  open: false,
+  resourceId: null,
+  initialPrompt: '',
+})
 
 const projectId = computed(() => Number(route.params.projectId) || persistedProjectId.value || 0)
 const routeBoardId = computed(() => (route.params.boardId ? Number(route.params.boardId) : null))
@@ -65,6 +100,9 @@ const {
   getSelectedEdges,
   addSelectedNodes,
   removeSelectedElements,
+  setCenter,
+  getViewport,
+  vueFlowRef,
 } = useVueFlow(FLOW_ID)
 
 /* ── API 注入（子组件 ↔ 主视图契约） ─────────────────────── */
@@ -72,9 +110,32 @@ const {
 const pickerOpen = ref(false)
 const pickerCurrentVersion = ref<number | null>(null)
 let pickerTarget = ''
+const workflowRequests = new Map<string, symbol>()
 
 const canvasApi: CanvasApi = {
   get readOnly() { return isMobileReadonly.value },
+  get isPhoneMode() { return isPhoneMode.value },
+  get connectSourceId() { return connectSourceId.value },
+  selectionRank(nodeId) {
+    if (selectedVideoNodes.value.length < 2) return null
+    const idx = selectedVideoNodes.value.findIndex((n) => n.id === nodeId)
+    return idx >= 0 ? idx + 1 : null
+  },
+  timelineRanks(nodeId) {
+    const pid = persistedNodeId(nodeId)
+    if (!pid || pid <= 0) return []
+    return timelineStore.nodeClipRanks.value.get(pid) || []
+  },
+  locateTimelineClipByNode(nodeId) {
+    locateTimelineClipByNodeId(nodeId)
+  },
+  openMobileInspector(nodeId) {
+    mobileInspectorId.value = nodeId
+  },
+  startTapConnect(nodeId) {
+    connectSourceId.value = nodeId
+    toast.info('请点击目标节点以建立连线')
+  },
   resizeNode(id, size, move) {
     if (isMobileReadonly.value) return
     const node = findNode(id)
@@ -113,8 +174,51 @@ const canvasApi: CanvasApi = {
   async runNode(nodeId) {
     await runFromCanvas([nodeId])
   },
+  extractFirstFrame(nodeId) {
+    return extractEdgeFrameFromCanvas(nodeId, 'first')
+  },
   extractTailFrame(nodeId) {
-    return extractTailFrameFromCanvas(nodeId)
+    return extractEdgeFrameFromCanvas(nodeId, 'tail')
+  },
+  getGlobalAssetSync(payload) {
+    return globalAssetStore.getNodeSyncStatus(payload)
+  },
+  syncNodeGlobalAsset(nodeId) {
+    syncCanvasNodeGlobalAsset(nodeId)
+  },
+  openGlobalAssetDetail(assetId) {
+    if (isPhoneMode.value) {
+      globalAssetStore.openEditModal(assetId)
+    } else {
+      globalAssetStore.openAssetInDrawer(assetId, true)
+    }
+  },
+  openCaptureGlobalAsset(rid, initialPrompt = '') {
+    let promptDraft = initialPrompt.trim()
+    if (!promptDraft) {
+      const targetNode = (flowNodes.value as FlowNode<CanvasNodeData>[]).find(
+        (n) => Number(n.data?.canvas?.payload?.resource_id) === rid,
+      )
+      if (targetNode) {
+        const incoming = flowEdges.value.find((e) => e.target === targetNode.id)
+        const src = incoming ? findNode(incoming.source) : null
+        const srcPrompt = src?.data?.canvas?.kind === 'generator' ? String(src.data.canvas.payload?.prompt || '').trim() : ''
+        if (srcPrompt) promptDraft = srcPrompt
+      }
+    }
+    captureModal.value = { open: true, resourceId: rid, initialPrompt: promptDraft }
+  },
+  get globalAssets() {
+    return globalAssetStore.items.value
+  },
+  get globalAssetThumbs() {
+    return globalAssetStore.thumbs.value
+  },
+  attachGlobalAssetToGenerator(generatorNodeId, assetId, variantId = null) {
+    return attachGlobalAssetNodeToGenerator(generatorNodeId, assetId, variantId)
+  },
+  attachGlobalAssetsToGenerator(generatorNodeId, items, opts) {
+    return attachMultipleGlobalAssetsToGenerator(generatorNodeId, items, opts)
   },
   removeNode(nodeId) {
     removeCanvasNodes([nodeId])
@@ -139,6 +243,8 @@ function canUseOfflineDraft(error: any) {
 
 async function load() {
   const generation = ++loadGeneration
+  editingName.value = false
+  nameError.value = ''
   const requestedId = routeBoardId.value
   loading.value = true
   const savedDrafts = requestedId ? await draftsFor(requestedId).catch((): StoredDraft[] => []) : []
@@ -302,6 +408,7 @@ let sendingViewport: FreeCanvasBoard['viewport'] | undefined
 let needsRemoteBase = false
 let draftWrite: Promise<void> = Promise.resolve()
 let writeNumber = 0
+let consecutive409 = 0
 
 function isRemovingNode(serverId: number) {
   return [sending, pending].some(batch => batch && [...batch.removedNodes].some(id => persistedNodeId(id) === serverId))
@@ -358,7 +465,12 @@ function captureDraft(): CanvasDraft | null {
     removedEdges: [...removedEdges], restoredEdges: [...restoredEdges], ...(viewportDirty || sendingViewport ? { viewport: { ...viewport } } : {}) }
 }
 
+let checkpointTimer: number | null = null
 function checkpoint() {
+  if (checkpointTimer !== null) {
+    window.clearTimeout(checkpointTimer)
+    checkpointTimer = null
+  }
   if (!board.value || isMobileReadonly.value) return
   const seq = ++writeNumber
   const draft = captureDraft()
@@ -368,6 +480,14 @@ function checkpoint() {
   }).catch(() => {
     if (seq === writeNumber && draft) draftProblem.value = '本机草稿保存失败，请保持页面打开并重试保存。'
   })
+}
+function scheduleCheckpoint() {
+  if (!board.value || isMobileReadonly.value) return
+  if (checkpointTimer !== null) window.clearTimeout(checkpointTimer)
+  checkpointTimer = window.setTimeout(() => {
+    checkpointTimer = null
+    checkpoint()
+  }, 500)
 }
 
 function installGraph(remote: FreeCanvasBoard, graph: FreeCanvasBoard) {
@@ -385,6 +505,8 @@ function installGraph(remote: FreeCanvasBoard, graph: FreeCanvasBoard) {
   nextLocalId = Math.min(nextLocalId, ...graph.nodes.map(n => n.id - 1), ...graph.edges.map(e => e.id - 1))
   removeSelectedElements()
   saveState.value = 'saved'
+  const gaIds = [...new Set(graph.nodes.map((n) => Number(n.payload?.global_asset_id || 0)).filter((id) => id > 0))]
+  if (gaIds.length) void globalAssetStore.syncSummaryBatch(gaIds)
 }
 
 function restoreDraft(draft: CanvasDraft, remote: FreeCanvasBoard, offline = false, choices: Choices = {}) {
@@ -470,16 +592,21 @@ watch(unsavedGraph, (dirty) => {
 function discardPendingSave() {
   if (saveTimer !== null) window.clearTimeout(saveTimer)
   saveTimer = null
+  if (checkpointTimer !== null) {
+    window.clearTimeout(checkpointTimer)
+    checkpointTimer = null
+  }
   pending = emptyDelta()
   unsavedGraph.value = false
   viewportDirty = false
+  consecutive409 = 0
   saveState.value = 'saved'
 }
 
 function scheduleSave() {
   for (const [id, e] of pending.edges) localEdgeEndpoints.set(edgeNumber(id), e)
   if (hasGraphChanges(pending)) unsavedGraph.value = true
-  checkpoint()
+  scheduleCheckpoint()
   if (saveState.value === 'conflict') return
   saveState.value = 'dirty'
   if (saveTimer !== null) window.clearTimeout(saveTimer)
@@ -530,7 +657,11 @@ async function savePending() {
   sendingViewport = view
   viewportDirty = false
   let needsDelta = hasGraphChanges(batch)
-  if (!needsDelta && !view) { sending = undefined; return }
+  if (!needsDelta && !view) {
+    sending = undefined
+    saveState.value = unsavedGraph.value ? 'dirty' : 'saved'
+    return
+  }
   saveState.value = 'saving'
   try {
     if (needsDelta) {
@@ -589,6 +720,7 @@ async function savePending() {
       lockVersion.value = patched.lock_version
       board.value = patched
     }
+    consecutive409 = 0
     loadError.value = ''
     saveState.value = hasGraphChanges(pending) || viewportDirty ? 'dirty' : 'saved'
   } catch (e: any) {
@@ -610,9 +742,22 @@ async function savePending() {
     sendingViewport = undefined
     saveState.value = 'error'
     if (e?.response?.status === 409) {
+      consecutive409 += 1
+      const serverMsg = e?.response?.data?.message || e?.response?.data?.detail || ''
       try {
         const latest: FreeCanvasBoard = await freeCanvasApi.getBoard(boardId)
         if (board.value?.id !== boardId) return
+        if (consecutive409 >= 2) {
+          // 防止“节点已删除”等不可自动合并的 409 陷入每 800ms 无限重试死循环
+          installGraph(latest, latest)
+          discardPendingSave()
+          clearHistory()
+          consecutive409 = 0
+          const msg = serverMsg ? `${serverMsg}（已自动同步为服务器最新画布）` : '画布已同步为服务器最新状态，请确认后继续操作'
+          loadError.value = msg
+          toast.warn(msg)
+          return
+        }
         const draft = captureDraft()
         if (draft) restoreDraft(draft, latest)
         return
@@ -637,7 +782,10 @@ onBeforeUnmount(() => {
 
 /* ── 画布交互：连线 / 拖动 / 视口 / 选择 ─────────────────── */
 
-const { undo, redo, replay, replaceEdges, changeGeometry, addFragment, removeFragment, clearHistory } = useCanvasHistory(
+const {
+  undo, redo, undoList, redoList, replay, replaySteps,
+  replaceEdges, changeGeometry, addFragment, removeFragment, recordPayload, clearHistory,
+} = useCanvasHistory(
   () => board.value?.id, () => flowNodes.value as FlowNode<CanvasNodeData>[], () => flowEdges.value,
   (removeIds, add, restoring) => {
     const removed = new Set(removeIds)
@@ -725,6 +873,7 @@ const { undo, redo, replay, replaceEdges, changeGeometry, addFragment, removeFra
     }
     return Number(n.id) > 0 ? n.id : String(nextLocalId--)
   },
+  (id, patch) => canvasApi.updatePayload(id, patch),
 )
 
 function removeCanvasNodes(ids: string[], extraEdgeIds: string[] = []) {
@@ -1000,6 +1149,473 @@ function onLibraryPick(items: ResourceItem[]) {
   addCanvasNodes(nodes, [], '添加素材')
 }
 
+async function resolveNextImagePortForGenerator(genNode: FlowNode<CanvasNodeData>): Promise<string> {
+  const payload = genNode.data?.canvas?.payload || {}
+  const wfId = Number(payload.workflow_id || 0)
+  const verId = Number(payload.workflow_version_id || 0)
+  if (!wfId || !verId) return 'in'
+  try {
+    const detail = await getWorkflowVersionCached(wfId, verId)
+    const schema = (detail?.param_schema || []) as Record<string, any>[]
+    const existingWires: InputWire[] = []
+    for (const e of flowEdges.value) {
+      if (e.target !== genNode.id) continue
+      const src = findNode(e.source)?.data?.canvas
+      if (src?.kind !== 'content') continue
+      existingWires.push({
+        id: e.id,
+        source: e.source,
+        sourceHandle: e.sourceHandle,
+        port: e.targetHandle || 'in',
+        resourceId: Number(src.payload?.resource_id || 0),
+        mediaType: src.payload?.media_type || 'image',
+      })
+    }
+    const { slots } = resolveMediaSlots(schema, verId, existingWires, payload.params || {})
+    const imageSlots = slots.filter((s) => s.spec.type === 'image')
+    if (!imageSlots.length) return 'in'
+    const freeSlot = imageSlots.find((s) => !s.values.length) || imageSlots.find((s) => s.spec.multiple) || imageSlots[0]
+    return freeSlot.port
+  } catch {
+    return 'in'
+  }
+}
+
+async function placeGlobalAssetOnCanvas(
+  asset: GlobalAssetItem,
+  variant: GlobalAssetVariant | null,
+  explicitAt?: Point,
+) {
+  if (loading.value || guardMobile() || !board.value) return
+  const eff = globalAssetStore.effectiveResourceAndPrompt(asset, variant)
+  if (!eff.resourceId) {
+    globalAssetStore.openEditModal(asset.id)
+    return
+  }
+
+  const targetGen =
+    selectedGenerators.value.length === 1
+      ? (selectedGenerators.value[0] as unknown as FlowNode<CanvasNodeData>)
+      : null
+
+  const at =
+    explicitAt ??
+    (targetGen
+      ? { x: Math.round(targetGen.position.x - 270), y: Math.round(targetGen.position.y) }
+      : viewportCenter())
+
+  const node = newNode(
+    'content',
+    {
+      resource_id: eff.resourceId,
+      source: 'library',
+      media_type: 'image',
+      title: eff.variantName ? `${asset.name} · ${eff.variantName}` : asset.name,
+      global_asset_id: asset.id,
+      global_asset_variant_id: eff.variantId,
+      global_asset_name: asset.name,
+      global_asset_variant_name: eff.variantName,
+      global_asset_kind: asset.kind,
+      global_asset_version: eff.version,
+    },
+    at,
+  )
+
+  const connections: Connection[] = []
+  if (targetGen) {
+    const port = await resolveNextImagePortForGenerator(targetGen)
+    connections.push({
+      source: node.id,
+      sourceHandle: 'out',
+      target: targetGen.id,
+      targetHandle: port,
+    })
+  }
+
+  const ok = addCanvasNodes(
+    [node],
+    connections,
+    `投放${assetKindLabel(asset.kind)}「${asset.name}」`,
+  )
+  if (ok) {
+    toast.success(
+      targetGen
+        ? `已将「${asset.name}」放到画布并连入生成节点`
+        : `已将「${asset.name}」放到画布`,
+    )
+  }
+}
+
+async function attachGlobalAssetNodeToGenerator(
+  generatorNodeId: string,
+  assetId: number,
+  variantId: number | null = null,
+) {
+  return attachMultipleGlobalAssetsToGenerator(generatorNodeId, [{ assetId, variantId }])
+}
+
+async function attachMultipleGlobalAssetsToGenerator(
+  generatorNodeId: string,
+  items: MentionAttachItem[],
+  opts?: { wire?: boolean },
+): Promise<AttachGlobalAssetResult[]> {
+  if (!items.length) return []
+  const genNode = findNode(generatorNodeId) as unknown as FlowNode<CanvasNodeData> | undefined
+  if (!genNode || loading.value || guardMobile() || !board.value) {
+    return items.map((it) =>
+      it.source === 'canvas_media'
+        ? { source: 'canvas_media', nodeId: it.nodeId, resourceId: null, imageIndex: null, slotKind: 'image' }
+        : {
+            source: 'global_asset',
+            assetId: it.assetId,
+            variantId: it.variantId ?? null,
+            resourceId: null,
+            imageIndex: null,
+            slotKind: 'image',
+          },
+    )
+  }
+
+  const wireEnabled = opts?.wire !== false
+  const payload = genNode.data?.canvas?.payload || {}
+  const wfId = Number(payload.workflow_id || 0)
+  const verId = Number(payload.workflow_version_id || 0)
+  let schema: Record<string, any>[] = []
+  if (wfId && verId) {
+    try {
+      const detail = await getWorkflowVersionCached(wfId, verId)
+      schema = (detail?.param_schema || []) as Record<string, any>[]
+    } catch {
+      schema = []
+    }
+  }
+
+  const existingWires: InputWire[] = []
+  for (const e of flowEdges.value) {
+    if (e.target !== generatorNodeId) continue
+    const src = findNode(e.source)?.data?.canvas
+    if (src?.kind !== 'content') continue
+    existingWires.push({
+      id: e.id,
+      source: e.source,
+      sourceHandle: e.sourceHandle,
+      port: e.targetHandle || 'in',
+      resourceId: Number(src.payload?.resource_id || 0),
+      mediaType: src.payload?.media_type || 'image',
+    })
+  }
+  existingWires.sort((a, b) => (Number(a.id) || Infinity) - (Number(b.id) || Infinity))
+
+  type ResolvedPick = {
+    idx: number
+    source: 'global_asset' | 'canvas_media'
+    assetId?: number
+    variantId?: number | null
+    nodeId?: string
+    resourceId: number | null
+    mediaType: 'image' | 'video'
+    displayName: string
+    asset?: GlobalAssetItem
+    eff?: ReturnType<typeof globalAssetStore.effectiveResourceAndPrompt>
+    existingContent?: FlowNode<CanvasNodeData>
+    alreadyConnected?: boolean
+    planKey?: string
+  }
+
+  const picks: ResolvedPick[] = []
+  const newEntriesToPlan: Array<{ key: string; mediaType: 'image' | 'video' }> = []
+  const seenPlanKeyByIdentity = new Map<string, string>()
+  let skippedNoImg = 0
+
+  items.forEach((item, idx) => {
+    if (item.source === 'canvas_media') {
+      const canvasNode = findNode(item.nodeId) as unknown as FlowNode<CanvasNodeData> | undefined
+      const p = canvasNode?.data?.canvas?.payload || {}
+      const rid = canvasNode?.data?.canvas?.kind === 'content' ? Number(p.resource_id || 0) : 0
+      if (!canvasNode || !rid) {
+        picks.push({
+          idx,
+          source: 'canvas_media',
+          nodeId: item.nodeId,
+          resourceId: null,
+          mediaType: 'image',
+          displayName: `节点 #${item.nodeId}`,
+        })
+        return
+      }
+      const mType: 'image' | 'video' = p.media_type === 'video' ? 'video' : 'image'
+      const displayName = String(
+        p.global_asset_name ||
+          (p.title && p.title !== '生成产物' ? p.title : '') ||
+          p.filename ||
+          `#${canvasNode.id}`,
+      )
+      const alreadyConnected = flowEdges.value.some(
+        (e) => e.source === canvasNode.id && e.target === generatorNodeId,
+      )
+      if (alreadyConnected) {
+        picks.push({
+          idx,
+          source: 'canvas_media',
+          nodeId: canvasNode.id,
+          resourceId: rid,
+          mediaType: mType,
+          displayName,
+          existingContent: canvasNode,
+          alreadyConnected: true,
+        })
+        return
+      }
+      const identity = `node:${canvasNode.id}`
+      let planKey = seenPlanKeyByIdentity.get(identity)
+      if (!planKey) {
+        planKey = `pick:${idx}`
+        seenPlanKeyByIdentity.set(identity, planKey)
+        newEntriesToPlan.push({ key: planKey, mediaType: mType })
+      }
+      picks.push({
+        idx,
+        source: 'canvas_media',
+        nodeId: canvasNode.id,
+        resourceId: rid,
+        mediaType: mType,
+        displayName,
+        existingContent: canvasNode,
+        alreadyConnected: false,
+        planKey,
+      })
+      return
+    }
+
+    const asset = globalAssetStore.items.value.find((i) => i.id === item.assetId)
+    if (!asset) {
+      picks.push({
+        idx,
+        source: 'global_asset',
+        assetId: item.assetId,
+        variantId: item.variantId ?? null,
+        resourceId: null,
+        mediaType: 'image',
+        displayName: '',
+      })
+      return
+    }
+    const variant = item.variantId
+      ? (asset.variants || []).find((v) => v.id === item.variantId) || null
+      : null
+    const eff = globalAssetStore.effectiveResourceAndPrompt(asset, variant)
+    const displayName = eff.variantName ? `${asset.name}·${eff.variantName}` : asset.name
+    if (!eff.resourceId) {
+      skippedNoImg += 1
+      picks.push({
+        idx,
+        source: 'global_asset',
+        assetId: asset.id,
+        variantId: eff.variantId,
+        resourceId: null,
+        mediaType: 'image',
+        displayName,
+        asset,
+        eff,
+      })
+      return
+    }
+
+    const identity = `asset:${asset.id}:${eff.variantId ?? 0}:${eff.resourceId}`
+    const existingContent = (flowNodes.value as FlowNode<CanvasNodeData>[]).find((n) => {
+      const p = n.data?.canvas?.payload || {}
+      return (
+        n.data?.canvas?.kind === 'content' &&
+        Number(p.global_asset_id || 0) === asset.id &&
+        (p.global_asset_variant_id ?? null) === (eff.variantId ?? null) &&
+        Number(p.resource_id || 0) === eff.resourceId
+      )
+    })
+    const alreadyConnected = existingContent
+      ? flowEdges.value.some((e) => e.source === existingContent.id && e.target === generatorNodeId)
+      : false
+
+    if (alreadyConnected && existingContent) {
+      picks.push({
+        idx,
+        source: 'global_asset',
+        assetId: asset.id,
+        variantId: eff.variantId,
+        resourceId: eff.resourceId,
+        mediaType: 'image',
+        displayName,
+        asset,
+        eff,
+        existingContent,
+        alreadyConnected: true,
+      })
+      return
+    }
+
+    let planKey = seenPlanKeyByIdentity.get(identity)
+    if (!planKey) {
+      planKey = `pick:${idx}`
+      seenPlanKeyByIdentity.set(identity, planKey)
+      newEntriesToPlan.push({ key: planKey, mediaType: 'image' })
+    }
+    picks.push({
+      idx,
+      source: 'global_asset',
+      assetId: asset.id,
+      variantId: eff.variantId,
+      resourceId: eff.resourceId,
+      mediaType: 'image',
+      displayName,
+      asset,
+      eff,
+      existingContent,
+      alreadyConnected: false,
+      planKey,
+    })
+  })
+
+  const { existingBySourceId, plannedByKey } = planGeneratorMediaSlots(
+    schema,
+    verId,
+    existingWires,
+    payload.params || {},
+    newEntriesToPlan,
+  )
+
+  if (wireEnabled) {
+    if (!newEntriesToPlan.length && !picks.some((p) => p.alreadyConnected) && skippedNoImg > 0) {
+      toast.info('所选条目暂未设置主参考图，已仅插入设定词')
+    } else {
+      const createdNodes: FlowNode<CanvasNodeData>[] = []
+      const newConnections: Connection[] = []
+      const names: string[] = []
+      const handledKeys = new Set<string>()
+      const existingInputsCount = existingWires.length
+
+      for (const pick of picks) {
+        if (!pick.planKey || handledKeys.has(pick.planKey) || !pick.resourceId) continue
+        handledKeys.add(pick.planKey)
+        const targetPort = plannedByKey.get(pick.planKey)?.port || 'in'
+
+        if (pick.existingContent) {
+          newConnections.push({
+            source: pick.existingContent.id,
+            sourceHandle: 'out',
+            target: generatorNodeId,
+            targetHandle: targetPort,
+          })
+          names.push(pick.displayName)
+          continue
+        }
+
+        if (!pick.asset || !pick.eff) continue
+        const slotOffset = existingInputsCount + createdNodes.length
+        const created = newNode(
+          'content',
+          {
+            resource_id: pick.resourceId,
+            source: 'library',
+            media_type: 'image',
+            title: pick.eff.variantName ? `${pick.asset.name} · ${pick.eff.variantName}` : pick.asset.name,
+            global_asset_id: pick.asset.id,
+            global_asset_variant_id: pick.eff.variantId,
+            global_asset_name: pick.asset.name,
+            global_asset_variant_name: pick.eff.variantName,
+            global_asset_kind: pick.asset.kind,
+            global_asset_version: pick.eff.version,
+          },
+          {
+            x: Math.round(genNode.position.x - 270),
+            y: Math.round(genNode.position.y + slotOffset * 120),
+          },
+        )
+        createdNodes.push(created)
+        newConnections.push({
+          source: created.id,
+          sourceHandle: 'out',
+          target: generatorNodeId,
+          targetHandle: targetPort,
+        })
+        names.push(pick.displayName)
+      }
+
+      if (createdNodes.length) {
+        addCanvasNodes(createdNodes, newConnections, `@引用并接入 ${names.join('、')}`)
+        toast.success(`已添加并连入 ${names.join('、')}`)
+      } else if (newConnections.length) {
+        replaceEdges([], newConnections, `连入 ${names.join('、')}`)
+        toast.success(`已复用画布节点并连入 ${names.join('、')}`)
+      }
+    }
+  }
+
+  return picks.map((pick) => {
+    const slotInfo =
+      pick.alreadyConnected && pick.existingContent
+        ? existingBySourceId.get(pick.existingContent.id)
+        : pick.planKey
+          ? plannedByKey.get(pick.planKey)
+          : undefined
+    return {
+      source: pick.source,
+      assetId: pick.assetId,
+      variantId: pick.variantId,
+      nodeId: pick.nodeId,
+      resourceId: pick.resourceId,
+      imageIndex: slotInfo?.imageIndex ?? null,
+      slotKind: slotInfo?.slotKind ?? 'image',
+    }
+  })
+}
+
+function onCanvasDrop(ev: DragEvent) {
+  if (guardMobile() || !board.value) return
+  const raw = ev.dataTransfer?.getData('application/x-global-asset')
+  if (!raw) return
+  try {
+    const parsed = JSON.parse(raw) as { assetId?: number; variantId?: number | null }
+    const asset = globalAssetStore.items.value.find((i) => i.id === Number(parsed.assetId))
+    if (!asset) return
+    const variant = parsed.variantId
+      ? (asset.variants || []).find((v) => v.id === Number(parsed.variantId)) || null
+      : null
+    const flow = screenToFlowCoordinate({ x: ev.clientX, y: ev.clientY })
+    void placeGlobalAssetOnCanvas(asset, variant, { x: Math.round(flow.x - 100), y: Math.round(flow.y - 90) })
+  } catch {
+    // ignore malformed drag payload
+  }
+}
+
+function syncCanvasNodeGlobalAsset(nodeId: string) {
+  if (isMobileReadonly.value) return
+  const n = (flowNodes.value as FlowNode<CanvasNodeData>[]).find((x) => x.id === nodeId)
+  if (!n) return
+  const payload = n.data?.canvas?.payload || {}
+  const sync = globalAssetStore.getNodeSyncStatus(payload)
+  if (!sync || sync.isDeleted || !sync.latestResourceId) {
+    toast.warn('当前全局资产暂无可同步的新主图')
+    return
+  }
+  const beforeSnap = {
+    resource_id: payload.resource_id,
+    title: payload.title,
+    global_asset_name: payload.global_asset_name,
+    global_asset_variant_name: payload.global_asset_variant_name,
+    global_asset_version: payload.global_asset_version,
+  }
+  const newTitle = sync.variantName ? `${sync.name} · ${sync.variantName}` : sync.name
+  const afterPatch = {
+    resource_id: sync.latestResourceId,
+    title: newTitle,
+    global_asset_name: sync.name,
+    global_asset_variant_name: sync.variantName,
+    global_asset_version: sync.latestVersion,
+  }
+  canvasApi.updatePayload(nodeId, afterPatch)
+  recordPayload(nodeId, beforeSnap, afterPatch, `同步「${sync.name}」新版主图`)
+  toast.success(`已同步「${sync.name}」新版主图 (v${sync.latestVersion})`)
+}
+
 /* ── 空白区右键菜单（m04506-⑤）：素材库 / 新建生成节点 / 便签，按鼠标位置落节点 ── */
 
 const paneMenu = reactive({ open: false, x: 0, y: 0, flow: { x: 0, y: 0 } })
@@ -1036,26 +1652,29 @@ function paneMenuPick(kind: 'library' | 'generator' | 'note' | 'paste' | 'select
 
 const runRunning = ref(false)
 
-/** 尾帧图（m05771-1）：后端截帧 → 新图片资源 + 新 content 节点，乐观插入（id 由后端回填）。 */
-const tailRunning = ref<string | null>(null)
+/** 首帧/尾帧图：后端截帧 → 新图片资源 + 新 content 节点，乐观插入（id 由后端回填）。 */
+const frameExtracting = ref<{ nodeId: string; kind: 'first' | 'tail' } | null>(null)
 
-async function extractTailFrameFromCanvas(nodeId: string) {
-  if (guardMobile() || !board.value || tailRunning.value) return
+async function extractEdgeFrameFromCanvas(nodeId: string, kind: 'first' | 'tail') {
+  if (guardMobile() || !board.value || frameExtracting.value) return
+  const label = kind === 'first' ? '首帧' : '尾帧'
   const n = (flowNodes.value as any[]).find((x) => x.id === nodeId)
   if (!n?.data || n.data.canvas.kind !== 'content') return
   const payload = n.data.canvas.payload || {}
   if (String(payload.media_type || '') !== 'video' || !payload.resource_id) {
-    loadError.value = '只有视频内容节点可以截取尾帧'
+    toast.warn(`只有视频内容节点可以截取${label}`)
     return
   }
   const generation = loadGeneration
   const boardId = board.value.id
-  tailRunning.value = nodeId
+  frameExtracting.value = { nodeId, kind }
   try {
     if (!await finishEditing() || generation !== loadGeneration) return
     const persistedId = persistedNodeId(nodeId)
     if (persistedId <= 0) return
-    const res = await freeCanvasApi.extractTailFrame(boardId, persistedId)
+    const res = kind === 'first'
+      ? await freeCanvasApi.extractFirstFrame(boardId, persistedId)
+      : await freeCanvasApi.extractTailFrame(boardId, persistedId)
     if (generation !== loadGeneration) return
     if (!flowNodes.value.some((x) => persistedNodeId(x.id) === res.node.id)) {
       flowNodes.value = [...(flowNodes.value as FlowNode<CanvasNodeData>[]), nodeToFlow(res.node)]
@@ -1064,10 +1683,15 @@ async function extractTailFrameFromCanvas(nodeId: string) {
       const nodes = board.value.nodes.filter(n => n.id !== res.node.id)
       acceptBoardRevision(res.base_version, { ...board.value, lock_version: res.lock_version, nodes: [...nodes, res.node] })
     }
+    toast.success(res.created ? `${label}已截取并添加到画布` : `已定位到该视频的${label}节点`)
   } catch (e: any) {
-    if (generation === loadGeneration) loadError.value = e?.response?.data?.message || e?.message || '尾帧截取失败'
+    if (generation === loadGeneration) {
+      const msg = e?.response?.data?.detail || e?.response?.data?.message || e?.message || `${label}截取失败`
+      loadError.value = msg
+      toast.error(msg)
+    }
   } finally {
-    if (tailRunning.value === nodeId) tailRunning.value = null
+    if (frameExtracting.value?.nodeId === nodeId && frameExtracting.value?.kind === kind) frameExtracting.value = null
   }
 }
 
@@ -1085,16 +1709,37 @@ function alignSelection(action: LayoutAction) {
 
 async function runFromCanvas(nodeIdStrings: string[]) {
   if (isMobileReadonly.value) return
-  if (!board.value || !nodeIdStrings.length || runRunning.value) return
+  if (!board.value || !nodeIdStrings.length) return
+  if (runRunning.value) {
+    toast.info('正在提交任务，请稍候…')
+    return
+  }
   const runBoardId = board.value.id
   const generation = loadGeneration
   runRunning.value = true
   try {
-    if (!await finishEditing() || generation !== loadGeneration) return
+    const synced = await finishEditing()
+    if (generation !== loadGeneration) return
+    if (!synced) {
+      if (saveState.value === 'conflict') {
+        showDrafts.value = true
+        toast.warn('画布与服务器存在未解决冲突，请先处理冲突后再 Run')
+      } else {
+        const msg = loadError.value || '画布修改尚未保存同步到服务器，请重试或点击「重载画布」'
+        loadError.value = msg
+        toast.error(msg)
+      }
+      return
+    }
     const ids = nodeIdStrings.map(persistedNodeId).filter(id => id > 0)
+    if (!ids.length) {
+      toast.error('该节点尚未持久化到服务器，请稍候或重载画布后重试')
+      return
+    }
     const res = await freeCanvasApi.run(runBoardId, ids, lockVersion.value)
     if (generation !== loadGeneration || !board.value) return
     const confirmed = new Map<number, Record<string, any>>()
+    const warnings: string[] = []
     for (const result of res.results || []) {
       const node = flowNodes.value.find(n => persistedNodeId(n.id) === result.node_id)
       if (!node?.data) continue
@@ -1104,18 +1749,32 @@ async function runFromCanvas(nodeIdStrings: string[]) {
       if (current?.task_id === run.task_id && current?.status === 'SUCCESS' && run.status !== 'SUCCESS') continue
       node.data.canvas.payload.run = run
       if (result.run) confirmed.set(result.node_id, run)
+      if (!result.ok || run.status === 'DRAFT' || run.error) {
+        warnings.push(String(run.error || result.error || '未入队'))
+      }
     }
     const base = board.value
     acceptBoardRevision(res.base_version, {
       ...base, lock_version: res.lock_version,
       nodes: base.nodes.map(n => confirmed.has(n.id) ? { ...n, payload: { ...n.payload, run: confirmed.get(n.id) } } : n),
     })
+    if (warnings.length) {
+      toast.warn(warnings[0])
+    } else if (res.submitted > 0) {
+      toast.success(res.submitted > 1 ? `已提交 ${res.submitted} 个生成任务` : '已提交生成任务')
+    }
   } catch (e: any) {
     if (generation === loadGeneration && e?.response?.status === 409) {
       await reloadBoard()
-      if (board.value?.id === runBoardId && saveState.value === 'saved') loadError.value = '画布已同步，请确认输入后再次运行。'
+      if (board.value?.id === runBoardId && saveState.value === 'saved') {
+        const msg = '画布已同步，请确认输入后再次点击 Run。'
+        loadError.value = msg
+        toast.warn(msg)
+      }
     } else if (generation === loadGeneration) {
-      loadError.value = e?.response?.data?.message || e?.message || 'Run 提交失败'
+      const msg = e?.response?.data?.detail || e?.response?.data?.message || e?.message || 'Run 提交失败'
+      loadError.value = msg
+      toast.error(msg)
     }
   } finally {
     runRunning.value = false
@@ -1202,31 +1861,66 @@ async function onLabelDelete(labelId: number) {
 
 /* 工作流模态选完回填 */
 async function onWorkflowPick(versionId: number, meta: { workflowId: number; name: string; versionNo: number }) {
-  if (!pickerTarget) return
+  if (!pickerTarget || guardMobile()) return
   const targetId = pickerTarget
   pickerTarget = ''
-  canvasApi.updatePayload(targetId, { workflow_version_id: versionId, workflow_name: meta.name, workflow_version_no: meta.versionNo || null, workflow_id: meta.workflowId, params: {} })
-  // 默认值预填（与生成页 workflowDefaults 同口径：seed 随机、spec.default 直接写入、媒体键跳过）。
-  // 后端 run_nodes 也会按 schema 补默认；这里预填是为了让节点参数面板 Run 前就能看到将要提交的值。
+  const generation = loadGeneration
+  const request = Symbol()
+  workflowRequests.set(targetId, request)
+  const initial = findNode(targetId)?.data?.canvas.payload
+  if (!initial || initial.workflow_version_id === versionId) return
+  const oldVersion = Number(initial.workflow_version_id || 0)
+  const oldWorkflow = Number(initial.workflow_id || 0)
+  const isCurrent = () => generation === loadGeneration && workflowRequests.get(targetId) === request
   try {
-    const detail = await workflowApi.getVersionDetail(meta.workflowId, versionId)
-    const schema = (detail?.param_schema || []) as Array<Record<string, any>>
-    const defaults: Record<string, any> = {}
-    for (const spec of schema) {
-      const key = String(spec.key || '')
-      const kind = String(spec.type || '')
-      if (!key || ['image', 'video', 'audio', 'seed'].includes(kind) || key === 'prompt') continue
-      if (spec.default === null || spec.default === undefined || spec.default === '') continue
-      if (['text', 'textarea'].includes(kind) && !String(spec.default).trim()) continue
-      defaults[key] = spec.default
-    }
-    if (Object.keys(defaults).length) {
-      const n = (flowNodes.value as any[]).find((x) => x.id === targetId)
-      const existing = (n?.data?.canvas?.payload?.params as Record<string, any>) || {}
-      canvasApi.updatePayload(targetId, { params: { ...defaults, ...existing } }, { silent: true })
-    }
-  } catch {
-    /* 默认值拉取失败不阻断绑定；run_nodes 后端兜底 */
+    const [oldDetail, nextDetail] = await Promise.all([
+      oldWorkflow && oldVersion ? workflowApi.getVersionDetail(oldWorkflow, oldVersion) : Promise.resolve({ param_schema: [] }),
+      workflowApi.getVersionDetail(meta.workflowId, versionId),
+    ])
+    if (!isCurrent()) return
+    const schema = nextDetail.param_schema || []
+    const selectSettings = schema.some(spec => spec.options_from && !spec.options?.length)
+      ? await settingsApi.getSelectOptions() : {}
+    if (!isCurrent()) return
+    const nextSchema = schema.map(spec => ({
+      ...spec,
+      options: spec.options?.length ? spec.options : selectSettings[spec.options_from]?.options || [],
+      default: spec.default ?? selectSettings[spec.options_from]?.default_value,
+    })) as ParameterConfig[]
+    const inputEdges = () => flowEdges.value.filter(e => e.target === targetId)
+    const resourceIds = new Set(inputEdges().map(e => Number(findNode(e.source)?.data?.canvas.payload.resource_id)).filter(id => id > 0))
+    const types = new Map(await Promise.all([...resourceIds].map(async id => {
+      try { return [id, String((await resourceApi.get(id)).media_type)] as const }
+      catch { return [id, 'unavailable'] as const }
+    })))
+    if (!isCurrent()) return
+    const node = findNode(targetId)
+    const payload = node?.data?.canvas.payload
+    if (!payload || Number(payload.workflow_version_id || 0) !== oldVersion) return
+    const wires: InputWire[] = inputEdges().map(e => {
+      const source = findNode(e.source)?.data?.canvas.payload
+      const resourceId = Number(source?.resource_id)
+      return { id: e.id, source: e.source, sourceHandle: e.sourceHandle, port: e.targetHandle || 'in',
+        resourceId, mediaType: types.get(resourceId) }
+    }).sort((a, b) => (Number(a.id) || Infinity) - (Number(b.id) || Infinity))
+    const cache = { ...(payload.workflow_param_cache || {}) }
+    if (oldVersion) cache[oldVersion] = JSON.parse(JSON.stringify(payload.params || {}))
+    const migrated = switchWorkflowInputs((oldDetail.param_schema || []) as ParameterConfig[], nextSchema,
+      oldVersion, versionId, payload.params || {}, payload.prompt || '', wires, cache[versionId] || {})
+    const after = { workflow_version_id: versionId, workflow_name: meta.name,
+      workflow_version_no: meta.versionNo || nextDetail.version || null, workflow_id: meta.workflowId,
+      params: migrated.params, prompt: migrated.prompt, workflow_param_cache: cache }
+    const before = Object.fromEntries(Object.keys(after).map(key => [key, payload[key] ?? null]))
+    const changing = migrated.rewired.filter(w => wires.find(old => old.id === w.id)?.port !== w.port)
+    const add = changing.map(w => {
+      const old = wires.find(old => old.id === w.id)!
+      return { source: old.source, sourceHandle: old.sourceHandle || 'out', target: targetId, targetHandle: w.port }
+    })
+    replaceEdges(changing.map(w => w.id), add, '切换工作流', { id: targetId, before, after })
+  } catch (error: any) {
+    if (isCurrent()) loadError.value = '工作流输入读取失败，请重新选择工作流。' + (error?.response?.data?.message || '')
+  } finally {
+    if (workflowRequests.get(targetId) === request) workflowRequests.delete(targetId)
   }
 }
 
@@ -1321,6 +2015,10 @@ let offWs: (() => void) | undefined
 onMounted(() => {
   offWs = onWsEvent(event => {
     if (event.type === 'connection.restored') { void refreshTaskOutputs(); return }
+    if (event.type === 'canvas.timeline_render') {
+      timelineStore.handleRenderWsEvent(event.payload)
+      return
+    }
     if (event.type === 'task.canvas_outputs') {
       if (event.payload?.task_id === event.task_id) applyOutputReceipt(event.payload)
       return
@@ -1343,6 +2041,80 @@ onBeforeUnmount(() => { offWs?.() })
 /* ── 画布切换下拉 ──────────────────────────────────────── */
 
 const boardMenuOpen = ref(false)
+const boardSwitchBtn = ref<HTMLButtonElement | null>(null)
+const boardMenuPos = ref({ left: 12, top: 52 })
+function toggleBoardMenu() {
+  if (!boardMenuOpen.value && boardSwitchBtn.value) {
+    const rect = boardSwitchBtn.value.getBoundingClientRect()
+    boardMenuPos.value = {
+      left: Math.max(8, Math.min(Math.round(rect.left), window.innerWidth - 220)),
+      top: Math.round(rect.bottom + 6),
+    }
+  }
+  boardMenuOpen.value = !boardMenuOpen.value
+}
+const editingName = ref(false)
+const nameDraft = ref('')
+const nameError = ref('')
+const nameSaving = ref(false)
+const nameInput = ref<HTMLInputElement | null>(null)
+
+async function editBoardName() {
+  if (!board.value || loading.value || guardMobile()) return
+  boardMenuOpen.value = false
+  nameDraft.value = board.value.title
+  nameError.value = ''
+  editingName.value = true
+  await nextTick()
+  nameInput.value?.focus()
+  nameInput.value?.select()
+}
+
+function cancelBoardName() {
+  if (nameSaving.value) return
+  editingName.value = false
+  nameError.value = ''
+}
+
+async function saveBoardName() {
+  if (!board.value || nameSaving.value || guardMobile()) return
+  const title = nameDraft.value.trim()
+  if (!title || title.length > 128) {
+    nameError.value = '画布名称请输入 1–128 个字符'
+    return
+  }
+  const id = board.value.id
+  const generation = loadGeneration
+  nameSaving.value = true
+  nameError.value = ''
+  // Share the document save queue so renaming and autosaves use consecutive revisions.
+  saveFlight = flushSave().then(async () => {
+    if (generation !== loadGeneration || board.value?.id !== id) return
+    if (saveState.value !== 'saved') {
+      nameError.value = '请先处理画布保存问题，再保存名称'
+      return
+    }
+    if (title === board.value.title) { editingName.value = false; return }
+    try {
+      const baseVersion = lockVersion.value
+      const saved = await freeCanvasApi.patchBoard(id, { title, lock_version: baseVersion })
+      if (generation !== loadGeneration || board.value?.id !== id) return
+      if (!acceptBoardRevision(baseVersion, saved)) board.value = { ...board.value, title: saved.title }
+      boards.value = boards.value.map(item => item.id === id ? { ...item, title: saved.title } : item)
+      editingName.value = false
+    } catch (error: any) {
+      if (generation !== loadGeneration) return
+      if (error?.response?.status === 409) {
+        needsRemoteBase = true
+        nameError.value = '画布已更新，请重试保存名称'
+      } else {
+        nameError.value = error?.response?.data?.message || '名称保存失败，请重试'
+      }
+    }
+  })
+  try { await saveFlight } finally { nameSaving.value = false }
+}
+
 
 async function onBoardMenuPick(id: number) {
   boardMenuOpen.value = false
@@ -1400,53 +2172,668 @@ function clearLabelFilter() {
   labelFilterId.value = null
 }
 
-/* ── VC-F3b 移动端只读 ─────────────────────────────────── */
-
-const isMobileReadonly = ref(
-  /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
-    (navigator.maxTouchPoints > 1 && Math.min(window.screen.width, window.screen.height) < 768),
-)
+/* ── 移动端适配（平板开放完整编辑，手机端支持触控轻编辑） ──── */
+const { isMobile: isPhoneMode } = useDevice()
+const isMobileReadonly = ref(false)
 const mobileHint = ref('')
 
 function guardMobile(): boolean {
-  if (isMobileReadonly.value) {
-    mobileHint.value = '移动端仅支持查看：画布浏览/缩放/漫游，编辑请在桌面端进行'
-    return true
-  }
   return false
 }
 
 
 const nodeTypes = { content: ContentNode, generator: GeneratorNode, note: NoteNode }
+
+/* ── AI 助手上下文同步与前端画布命令桥接（Phase 4） ─────────── */
+function syncCanvasContextToAssistant() {
+  if (!board.value) {
+    assistantCtx.setCanvasSnapshot(null)
+    return
+  }
+  const toBrief = (n: FlowNode<CanvasNodeData>) => {
+    const c = n.data?.canvas
+    const p = (c?.payload || {}) as Record<string, any>
+    return {
+      id: Number(n.id),
+      kind: c?.kind || 'content',
+      label: String(p.title || p.filename || p.workflow_name || '').slice(0, 60) || undefined,
+      workflow_name: p.workflow_name ? String(p.workflow_name) : undefined,
+      prompt: String(p.prompt || p.text || p.params?.prompt || '').slice(0, 200) || undefined,
+      resource_id: p.resource_id ? Number(p.resource_id) : null,
+      status: p.status ? String(p.status) : undefined,
+      error: p.error ? String(p.error).slice(0, 160) : undefined,
+    }
+  }
+  const selected = getSelectedNodes.value as unknown as FlowNode<CanvasNodeData>[]
+  const failed = (flowNodes.value as FlowNode<CanvasNodeData>[]).filter((n) => {
+    const p = (n.data?.canvas?.payload || {}) as Record<string, any>
+    return p.status === 'failed' || Boolean(p.error)
+  })
+  assistantCtx.setCanvasSnapshot({
+    board_id: board.value.id,
+    board_name: board.value.title || '自由画布',
+    total_nodes: flowNodes.value.length,
+    total_edges: flowEdges.value.length,
+    selected_node_ids: selected.map((n) => Number(n.id)).filter((id) => Number.isFinite(id)),
+    selected_nodes: selected.slice(0, 8).map(toBrief),
+    failed_nodes: failed.slice(0, 5).map(toBrief),
+  })
+}
+
+let syncAssistantTimer: number | null = null
+function scheduleSyncCanvasContextToAssistant() {
+  if (syncAssistantTimer !== null) window.clearTimeout(syncAssistantTimer)
+  syncAssistantTimer = window.setTimeout(() => {
+    syncAssistantTimer = null
+    syncCanvasContextToAssistant()
+  }, 300)
+}
+watch([board, flowNodes, flowEdges, getSelectedNodes], scheduleSyncCanvasContextToAssistant, { deep: false })
+
+function handleAssistantCanvasOp(op: Record<string, unknown>) {
+  if (loading.value || guardMobile() || !board.value) return
+  const kind = String(op.op || '')
+  const label = String(op.label || 'Iris 画布编排')
+  const base = viewportCenter()
+
+  if (kind === 'add_assets') {
+    const assets = Array.isArray(op.assets) ? (op.assets as Array<Record<string, any>>) : []
+    if (!assets.length) return
+    const created = assets.map((a, idx) =>
+      newNode(
+        'content',
+        { resource_id: Number(a.resource_id), filename: a.filename || '', media_type: a.media_type || 'image', source: 'library' },
+        { x: base.x + idx * 260, y: base.y },
+      ),
+    )
+    addCanvasNodes(created, [], label)
+    return
+  }
+
+  if (kind === 'place_global_assets') {
+    const rawItems = Array.isArray(op.items) ? (op.items as Array<Record<string, any>>) : []
+    if (!rawItems.length) return
+    void globalAssetStore.loadAll()
+    const targetGenId = op.target_generator_node_id != null ? String(op.target_generator_node_id) : ''
+    const targetGen = targetGenId ? (findNode(targetGenId) as unknown as FlowNode<CanvasNodeData> | undefined) : undefined
+    const injectPrompt = op.inject_prompt !== false
+
+    if (targetGen && targetGen.data?.canvas?.kind === 'generator') {
+      const targetGenData = targetGen.data
+      void (async () => {
+        if (rawItems.some((i) => !globalAssetStore.items.value.some((a) => a.id === Number(i.asset_id)))) {
+          await globalAssetStore.loadAll()
+        }
+        if (injectPrompt) {
+          const snippets = rawItems.map((i) => String(i.prompt_snippet || '').trim()).filter(Boolean)
+          if (snippets.length) {
+            const prev = (targetGenData.canvas.payload || {}) as Record<string, any>
+            const curPrompt = String(prev.prompt || '').trim()
+            const joined = snippets.join(', ')
+            const nextPrompt = curPrompt ? `${curPrompt}, ${joined}` : joined
+            const prevPatch: Record<string, any> = { prompt: prev.prompt ?? '' }
+            const nextPatch: Record<string, any> = { prompt: nextPrompt }
+            if (prev.params && typeof prev.params === 'object') {
+              prevPatch.params = { ...prev.params }
+              nextPatch.params = { ...prev.params, prompt: nextPrompt }
+            }
+            recordPayload(targetGen.id, prevPatch, nextPatch, label)
+          }
+        }
+        for (const item of rawItems) {
+          if (item.resource_id) {
+            await attachGlobalAssetNodeToGenerator(
+              targetGen.id,
+              Number(item.asset_id),
+              item.variant_id != null ? Number(item.variant_id) : null,
+            )
+          }
+        }
+      })()
+      return
+    }
+
+    const withImg = rawItems.filter((i) => Number(i.resource_id) > 0)
+    if (!withImg.length) return
+    const created = withImg.map((it, idx) =>
+      newNode(
+        'content',
+        {
+          resource_id: Number(it.resource_id),
+          source: 'library',
+          media_type: 'image',
+          title: it.variant_name ? `${it.name} · ${it.variant_name}` : String(it.name || ''),
+          global_asset_id: Number(it.asset_id),
+          global_asset_variant_id: it.variant_id != null ? Number(it.variant_id) : null,
+          global_asset_name: String(it.name || ''),
+          global_asset_variant_name: String(it.variant_name || ''),
+          global_asset_kind: String(it.kind || 'character'),
+          global_asset_version: Number(it.version || 1),
+        },
+        { x: base.x + idx * 250, y: base.y },
+      ),
+    )
+    addCanvasNodes(created, [], label)
+    return
+  }
+
+  if (kind === 'upsert_nodes' || kind === 'build_pipeline') {
+    const rawNodes = Array.isArray(op.nodes) ? (op.nodes as Array<Record<string, any>>) : []
+    const rawEdges = Array.isArray(op.edges) ? (op.edges as Array<Record<string, any>>) : []
+    const keyToId = new Map<string, string>()
+    const createdNodes: FlowNode<CanvasNodeData>[] = []
+
+    rawNodes.forEach((item, idx) => {
+      const existingId = item.id !== undefined && item.id !== null ? String(item.id) : ''
+      const existing = existingId ? findNode(existingId) : undefined
+      if (existing && existing.data?.canvas) {
+        const prev = (existing.data.canvas.payload || {}) as Record<string, any>
+        const nextPatch: Record<string, any> = {}
+        const prevPatch: Record<string, any> = {}
+        if (typeof item.prompt === 'string') {
+          prevPatch.prompt = prev.prompt ?? ''
+          nextPatch.prompt = item.prompt
+          if (prev.params && typeof prev.params === 'object') {
+            prevPatch.params = { ...prev.params }
+            nextPatch.params = { ...prev.params, prompt: item.prompt }
+          }
+        }
+        if (typeof item.text === 'string') {
+          prevPatch.text = prev.text ?? ''
+          nextPatch.text = item.text
+        }
+        if (typeof item.title === 'string') {
+          prevPatch.title = prev.title ?? ''
+          nextPatch.title = item.title
+        }
+        if (item.params && typeof item.params === 'object') {
+          prevPatch.params = { ...(prev.params || {}) }
+          nextPatch.params = { ...(prev.params || {}), ...item.params }
+        }
+        if (Object.keys(nextPatch).length) {
+          recordPayload(existing.id, prevPatch, nextPatch, label)
+        }
+        if (item.client_key) keyToId.set(String(item.client_key), existing.id)
+        return
+      }
+      const nKind = (['content', 'generator', 'note'].includes(String(item.kind)) ? String(item.kind) : 'generator') as CanvasKind
+      const payload: Record<string, any> = {}
+      if (item.title) payload.title = String(item.title)
+      if (item.text) payload.text = String(item.text)
+      if (item.prompt) payload.prompt = String(item.prompt)
+      if (item.generation_type_code) payload.generation_type_code = String(item.generation_type_code)
+      if (item.params && typeof item.params === 'object') payload.params = { ...item.params }
+      if (item.prompt && nKind === 'generator') {
+        payload.params = { ...(payload.params || {}), prompt: String(item.prompt) }
+      }
+      const pos = {
+        x: typeof item.x === 'number' ? item.x : base.x + idx * 320,
+        y: typeof item.y === 'number' ? item.y : base.y,
+      }
+      const node = newNode(nKind, payload, pos)
+      createdNodes.push(node)
+      if (item.client_key) keyToId.set(String(item.client_key), node.id)
+    })
+
+    const connections: Connection[] = []
+    for (const e of rawEdges) {
+      const s = keyToId.get(String(e.source)) || String(e.source)
+      const t = keyToId.get(String(e.target)) || String(e.target)
+      if (s && t) {
+        connections.push({
+          source: s,
+          target: t,
+          sourceHandle: String(e.source_handle || 'out'),
+          targetHandle: String(e.target_handle || 'in'),
+        })
+      }
+    }
+    if (createdNodes.length) {
+      addCanvasNodes(createdNodes, connections, label)
+    } else if (connections.length) {
+      replaceEdges([], connections, label)
+    }
+    return
+  }
+
+  if (kind === 'connect_nodes') {
+    const rawEdges = Array.isArray(op.edges) ? (op.edges as Array<Record<string, any>>) : []
+    const connections: Connection[] = rawEdges
+      .filter((e) => e.source != null && e.target != null)
+      .map((e) => ({
+        source: String(e.source),
+        target: String(e.target),
+        sourceHandle: String(e.source_handle || 'out'),
+        targetHandle: String(e.target_handle || 'in'),
+      }))
+    if (connections.length) replaceEdges([], connections, label)
+    return
+  }
+
+  if (kind === 'layout_nodes') {
+    const modeMap: Record<string, LayoutAction> = {
+      align_left: 'left',
+      align_top: 'top',
+      distribute_h: 'spaceX',
+      distribute_v: 'spaceY',
+      auto_grid: 'spaceX',
+    }
+    const action = modeMap[String(op.mode || 'distribute_h')] || 'spaceX'
+    alignSelection(action)
+  }
+}
+
+const selectedNodeOrder = ref<string[]>([])
+watch(
+  getSelectedNodes,
+  (selected) => {
+    const byId = new Map(selected.map((n) => [n.id, n]))
+    const kept = selectedNodeOrder.value.filter((id) => byId.has(id))
+    const keptSet = new Set(kept)
+    const added = selected.filter((n) => !keptSet.has(n.id))
+    if (added.length > 1) {
+      added.sort((a, b) => ((a.position?.x ?? 0) - (b.position?.x ?? 0)) || ((a.position?.y ?? 0) - (b.position?.y ?? 0)))
+    }
+    selectedNodeOrder.value = [...kept, ...added.map((n) => n.id)]
+  },
+  { immediate: true },
+)
+
+const selectedMediaNodes = computed(() =>
+  (getSelectedNodes.value as unknown as FlowNode<CanvasNodeData>[]).filter((n) => {
+    const c = n.data?.canvas
+    const p = (c?.payload || {}) as Record<string, any>
+    return c?.kind === 'content' && Number(p.resource_id) > 0 && (p.media_type === 'image' || p.media_type === 'video' || !p.media_type)
+  }),
+)
+
+const selectedVideoNodes = computed(() => {
+  const byId = new Map(
+    (getSelectedNodes.value as unknown as FlowNode<CanvasNodeData>[]).map((n) => [n.id, n]),
+  )
+  return selectedNodeOrder.value
+    .map((id) => byId.get(id))
+    .filter((n): n is FlowNode<CanvasNodeData> => {
+      if (!n) return false
+      const c = n.data?.canvas
+      const p = (c?.payload || {}) as Record<string, any>
+      return c?.kind === 'content' && Number(p.resource_id) > 0 && p.media_type === 'video'
+    })
+})
+
+const connectSourceId = ref<string | null>(null)
+const mobileInspectorId = ref<string | null>(null)
+const mobileAddOpen = ref(false)
+const phoneMultiSelect = ref(false)
+const showMiniMap = ref(!isPhoneMode.value)
+
+const mobileInspectorNode = computed(() =>
+  mobileInspectorId.value
+    ? ((flowNodes.value.find((n) => n.id === mobileInspectorId.value) as unknown as FlowNode<CanvasNodeData>) || null)
+    : null,
+)
+
+function onCanvasNodeClick(ev: NodeMouseEvent) {
+  const clicked = ev.node
+  if (!clicked) return
+  if (connectSourceId.value) {
+    const src = connectSourceId.value
+    connectSourceId.value = null
+    if (src === clicked.id) return
+    replaceEdges([], [{ source: src, sourceHandle: 'out', target: clicked.id, targetHandle: 'in' }], '连接')
+    toast.success('已建立节点连线')
+    return
+  }
+  if (isPhoneMode.value && phoneMultiSelect.value) {
+    const currentlySelected = new Set(getSelectedNodes.value.map((n) => n.id))
+    if (currentlySelected.has(clicked.id)) {
+      currentlySelected.delete(clicked.id)
+    } else {
+      currentlySelected.add(clicked.id)
+    }
+    const nextNodes = flowNodes.value.flatMap((n) => (currentlySelected.has(n.id) ? findNode(n.id) ?? [] : []))
+    removeSelectedElements()
+    if (nextNodes.length) addSelectedNodes(nextNodes)
+  }
+}
+
+function openSingleSelectedInspector() {
+  const sel = getSelectedNodes.value
+  if (sel.length === 1) mobileInspectorId.value = sel[0].id
+}
+
+function attachSingleNodeToAssistant(node: FlowNode<CanvasNodeData>) {
+  const p = (node.data?.canvas?.payload || {}) as Record<string, any>
+  const rid = Number(p.resource_id)
+  if (!rid) return
+  const mtype = p.media_type === 'video' ? 'video' : 'image'
+  assistantCtx.addAttachment({
+    id: rid,
+    filename: String(p.title || p.filename || `${mtype === 'video' ? '视频' : '图片'} #${rid}`),
+    mediaType: mtype,
+  })
+  toast.success('已添加到小映附件')
+}
+
+const mergingVideos = ref(false)
+async function mergeSelectedVideos() {
+  if (mergingVideos.value || selectedVideoNodes.value.length < 2 || loading.value || guardMobile()) return
+  const nodes = selectedVideoNodes.value
+  const resourceIds = nodes.map((n) => Number((n.data?.canvas?.payload || {}).resource_id))
+  const labels = nodes.map((n, idx) => {
+    const p = (n.data?.canvas?.payload || {}) as Record<string, any>
+    return `${idx + 1}. ${String(p.title || p.filename || `视频 #${p.resource_id}`)}`
+  })
+  const previewOrder = labels.length <= 5 ? labels.join('\n') : `${labels.slice(0, 5).join('\n')}\n…等共 ${labels.length} 个`
+  const confirmed = await confirmDialog({
+    title: '合并视频',
+    message: `确认按选中顺序合并以下 ${resourceIds.length} 个视频？\n${previewOrder}`,
+    confirmText: '开始合并',
+  })
+  if (!confirmed) return
+
+  mergingVideos.value = true
+  try {
+    const merged = await resourceApi.mergeVideos(resourceIds)
+    const maxX = Math.max(...nodes.map((n) => n.position.x))
+    const avgY = nodes.reduce((sum, n) => sum + n.position.y, 0) / nodes.length
+    const [pos] = placeCanvasAssets(
+      1,
+      visibleCanvasRect(),
+      flowNodes.value.map((n) => n.position),
+      { x: maxX + 260, y: avgY },
+    )
+    addCanvasNodes(
+      [
+        newNode(
+          'content',
+          {
+            resource_id: merged.id,
+            source: 'library',
+            media_type: merged.media_type || 'video',
+            title: merged.filename,
+          },
+          pos,
+        ),
+      ],
+      [],
+      '合并视频',
+    )
+    toast.success(`合并完成：${merged.filename}`)
+  } catch (e: any) {
+    toast.error(e?.response?.data?.detail || e?.message || '合并视频失败')
+  } finally {
+    mergingVideos.value = false
+  }
+}
+
+/* ── 画布内置视频剪辑台（Phase 1） ──────────────────────── */
+
+const timelineStore = useTimelineStore()
+const timelineCompositor = new TimelineCompositor({
+  onDurationProbed: (rid, ms) => timelineStore.syncExactVideoDuration(rid, ms),
+})
+const compositorState = reactive({
+  currentTimeMs: 0,
+  playing: false,
+  durationMs: 0,
+  buffering: false,
+})
+const offCompositor = timelineCompositor.onUpdate((st) => {
+  compositorState.currentTimeMs = st.currentTimeMs
+  compositorState.playing = st.playing
+  compositorState.durationMs = st.durationMs
+  compositorState.buffering = st.buffering
+})
+
+watch(
+  () => board.value?.id ?? null,
+  (id) => {
+    void timelineStore.loadForBoard(id)
+  },
+  { immediate: true },
+)
+
+watch(
+  [() => timelineStore.timeline.value, () => timelineStore.aspectRatio.value],
+  ([tl, ar]) => {
+    timelineCompositor.setData(tl, ar)
+  },
+  { immediate: true },
+)
+
+watch(
+  [flowNodes, flowEdges, () => timelineStore.timeline.value],
+  () => {
+    timelineStore.syncCanvasReplacementCandidates({
+      nodes: (flowNodes.value as FlowNode<CanvasNodeData>[]).map((n) => ({
+        id: n.id,
+        kind: n.data?.canvas?.kind || 'content',
+        payload: (n.data?.canvas?.payload || {}) as Record<string, any>,
+      })),
+      edges: flowEdges.value.map((e) => ({ source: e.source, target: e.target })),
+    })
+  },
+  { immediate: true, deep: false },
+)
+
+const offRenderDone = timelineStore.onRenderCompleted((job) => {
+  if (job.export_options?.write_back_canvas && job.output_resource_id) {
+    insertRenderedVideoToCanvas(job.output_resource_id, job.id, job.export_options?.title)
+    toast.success('成片渲染完成，已自动入库并添加到自由画布')
+  } else if (job.output_resource_id) {
+    toast.success('成片渲染完成，可在导出窗口查看并下载 MP4')
+  }
+})
+
+const selectedEditorNodes = computed(() => {
+  const byId = new Map(
+    (getSelectedNodes.value as unknown as FlowNode<CanvasNodeData>[]).map((n) => [n.id, n]),
+  )
+  return selectedNodeOrder.value
+    .map((id) => byId.get(id))
+    .filter((n): n is FlowNode<CanvasNodeData> => {
+      if (!n) return false
+      const c = n.data?.canvas
+      const p = (c?.payload || {}) as Record<string, any>
+      return (
+        c?.kind === 'content' &&
+        Number(p.resource_id) > 0 &&
+        ['video', 'image', 'audio'].includes(String(p.media_type || 'image'))
+      )
+    })
+})
+
+async function addSelectedNodesToEditor() {
+  if (!selectedEditorNodes.value.length || loading.value || guardMobile()) return
+  const candidates: TimelineSourceNodeCandidate[] = selectedEditorNodes.value.map((n) => {
+    const p = (n.data?.canvas?.payload || {}) as Record<string, any>
+    const rid = Number(p.resource_id)
+    const rawType = String(p.media_type || 'image')
+    const mediaType: 'video' | 'image' | 'audio' =
+      rawType === 'video' ? 'video' : rawType === 'audio' ? 'audio' : 'image'
+    const pid = persistedNodeId(n.id)
+    return {
+      nodeId: n.id,
+      persistedNodeId: pid > 0 ? pid : null,
+      resourceId: rid,
+      mediaType,
+      title: String(p.title || p.filename || `${mediaType === 'video' ? '视频' : mediaType === 'audio' ? '音频' : '图片'} #${rid}`),
+    }
+  })
+  await timelineStore.addNodesToTimeline(candidates)
+}
+
+function locateTimelineClipByNodeId(nodeIdStr: string) {
+  const pid = persistedNodeId(nodeIdStr)
+  if (pid <= 0) return
+  const clip = timelineStore.timeline.value.video_clips.find((c) => c.source_node_id === pid)
+  if (clip) {
+    timelineStore.selectedClipId.value = clip.id
+    const placed = timelineStore.layout.value.find((p) => p.clip.id === clip.id)
+    if (placed) void timelineCompositor.seek(placed.startMs)
+  }
+  timelineStore.editorDockOpen.value = true
+}
+
+function locateCanvasNodeByPersistedId(targetId: number) {
+  timelineStore.editorFullscreen.value = false
+  const node = flowNodes.value.find((n) => persistedNodeId(n.id) === targetId)
+  if (!node) {
+    toast.warn('原画布节点已被删除（时间轴片段仍保留）')
+    return
+  }
+  const gn = findNode(node.id)
+  if (!gn) return
+  void setCenter(
+    gn.computedPosition.x + (gn.dimensions.width || 220) / 2,
+    gn.computedPosition.y + (gn.dimensions.height || 180) / 2,
+    { zoom: getViewport().zoom },
+  )
+  const el = vueFlowRef.value?.querySelector<HTMLElement>(`.vue-flow__node[data-id="${CSS.escape(node.id)}"]`)
+  el?.animate(
+    [
+      { outline: '3px solid var(--ws-primary)', outlineOffset: '5px', offset: 0 },
+      { outline: '3px solid var(--ws-primary)', outlineOffset: '5px', offset: 0.75 },
+      { outline: '3px solid transparent', outlineOffset: '5px', offset: 1 },
+    ],
+    { duration: 1800 },
+  )
+}
+
+function insertRenderedVideoToCanvas(resourceId: number, renderId: number, customTitle?: string) {
+  if (!board.value) return
+  if (flowNodes.value.some((n) => n.data?.canvas?.payload?.timeline_render_id === renderId)) return
+  const [pos] = placeCanvasAssets(
+    1,
+    visibleCanvasRect(),
+    flowNodes.value.map((n) => n.position),
+  )
+  addCanvasNodes(
+    [
+      newNode(
+        'content',
+        {
+          resource_id: resourceId,
+          source: 'run_output',
+          media_type: 'video',
+          title: `${customTitle || timelineStore.title.value} · 成片 #${renderId}`,
+          timeline_render_id: renderId,
+        },
+        pos,
+      ),
+    ],
+    [],
+    '插入剪辑成片',
+  )
+}
+
+function togglePreviewFromDock() {
+  timelineStore.editorFullscreen.value = true
+  void timelineCompositor.play()
+}
+
+function attachSelectionToAssistant() {
+  const items = selectedMediaNodes.value.map((n) => {
+    const p = (n.data?.canvas?.payload || {}) as Record<string, any>
+    const rid = Number(p.resource_id)
+    const mtype = p.media_type === 'video' ? 'video' : 'image'
+    return {
+      id: rid,
+      filename: String(p.title || p.filename || `${mtype === 'video' ? '视频' : '图片'} #${rid}`),
+      mediaType: mtype,
+    }
+  })
+  if (items.length) assistantCtx.addAttachments(items, true)
+}
+
+onMounted(() => {
+  assistantCtx.registerCanvasBridge(handleAssistantCanvasOp)
+  assistantCtx.registerTimelineBridge(timelineStore.applyAssistantTimelineOp)
+  void globalAssetStore.loadAll()
+})
+
+onBeforeUnmount(() => {
+  if (syncAssistantTimer !== null) window.clearTimeout(syncAssistantTimer)
+  if (checkpointTimer !== null) window.clearTimeout(checkpointTimer)
+  assistantCtx.registerCanvasBridge(null)
+  assistantCtx.registerTimelineBridge(null)
+  assistantCtx.setCanvasSnapshot(null)
+  offCompositor()
+  offRenderDone()
+  timelineCompositor.dispose()
+  void timelineStore.saveNow()
+})
 </script>
 
 <template>
-  <div ref="canvasRoot" class="fc v2-theme">
+  <div ref="canvasRoot" class="fc v2-theme" :class="{ 'dock-shifted': assistantCtx.canvasDockOpen, 'has-label-filter': labelFilterId != null }">
     <header class="bar">
-      <button class="back" type="button" :title="route.params.projectId ? '返回短剧项目' : '返回系统概览'" @click="route.params.projectId ? router.push({ name: 'v2-drama-projects' }) : router.push({ name: 'v2-home' })">‹ 返回</button>
+      <button class="back" type="button" title="返回系统概览" @click="router.push({ name: 'v2-home' })">‹ 返回</button>
       <div class="switch" @click.stop>
-        <button class="cur" type="button" :disabled="isMobileReadonly && !boards.length" @click="boardMenuOpen = !boardMenuOpen">
-          {{ board?.title || '自由画布' }} ▾
-        </button>
-        <div v-if="boardMenuOpen" class="menu" @mousedown.stop>
-          <button
-            v-for="b in boards"
-            :key="b.id"
-            type="button"
-            :class="{ on: board?.id === b.id }"
-            @click="onBoardMenuPick(b.id)"
-          >
-            {{ b.title }}
+        <form v-if="editingName" class="rename-form" aria-label="修改画布名称" @submit.prevent="saveBoardName" @keydown.stop @keydown.esc.prevent="cancelBoardName">
+          <input ref="nameInput" v-model="nameDraft" aria-label="画布名称" maxlength="128" :disabled="nameSaving" autocomplete="off" />
+          <button type="submit" :disabled="nameSaving || !nameDraft.trim()">{{ nameSaving ? '保存中…' : '保存名称' }}</button>
+          <button type="button" :disabled="nameSaving" @click="cancelBoardName">取消</button>
+        </form>
+        <template v-else>
+          <button ref="boardSwitchBtn" class="cur" type="button" :title="board?.title" :disabled="isMobileReadonly && !boards.length" @click="toggleBoardMenu">
+            {{ board?.title || '自由画布' }} ▾
           </button>
-          <button v-if="!isMobileReadonly" type="button" class="new" @click="onBoardCreate">＋ 新建画布</button>
+          <button v-if="board && !isMobileReadonly" type="button" class="rename" :disabled="loading" aria-label="修改画布名称" @click="editBoardName">改名</button>
+        </template>
+        <Teleport to="body">
+          <template v-if="boardMenuOpen">
+            <div class="board-menu-scrim" @click="boardMenuOpen = false" />
+            <div
+              class="menu board-menu-pop v2-theme"
+              :style="{ left: boardMenuPos.left + 'px', top: boardMenuPos.top + 'px' }"
+              @mousedown.stop
+              @click.stop
+            >
+              <button
+                v-for="b in boards"
+                :key="b.id"
+                type="button"
+                :class="{ on: board?.id === b.id }"
+                @click="onBoardMenuPick(b.id)"
+              >
+                <span>{{ b.title }}</span>
+                <small v-if="board?.id === b.id">当前</small>
+              </button>
+              <button v-if="board && isPhoneMode && !isMobileReadonly" type="button" class="rename-mob" @click="editBoardName">✎ 重命名当前画布</button>
+              <button v-if="!isMobileReadonly" type="button" class="new" @click="onBoardCreate">＋ 新建画布</button>
+            </div>
+          </template>
+        </Teleport>
+      </div>
+      <div v-if="!isMobileReadonly" class="edge-history" role="group" aria-label="变更历史" @click.stop>
+        <button type="button" aria-label="上一步（撤销）" :title="undo ? '上一步（撤销）：' + undo.edit.label : '上一步（撤销）'" :disabled="!undo || loading" @click="replay('undo')">↶ 上一步</button>
+        <button type="button" aria-label="下一步（重做）" :title="redo ? '下一步（重做）：' + redo.edit.label : '下一步（重做）'" :disabled="!redo || loading" @click="replay('redo')">↷ 下一步</button>
+        <button type="button" class="history-toggle" :class="{ on: historyPanelOpen }" :disabled="loading || (!undoList.length && !redoList.length)" @click="historyPanelOpen = !historyPanelOpen">
+          历史 ({{ undoList.length }}/{{ undoList.length + redoList.length }})
+        </button>
+        <div v-if="historyPanelOpen" class="history-popover" @mousedown.stop>
+          <div class="history-head">
+            <strong>画布变更历史</strong>
+            <button type="button" @click="historyPanelOpen = false">×</button>
+          </div>
+          <div v-if="!undoList.length && !redoList.length" class="history-empty">暂无操作记录</div>
+          <ul v-else class="history-list">
+            <li v-for="(item, idx) in redoList" :key="'r-' + idx" class="history-item is-redo" @click="replaySteps('redo', redoList.length - idx)">
+              <span class="h-tag redo">下一步</span>
+              <span class="h-label">{{ item.label }}</span>
+            </li>
+            <li class="history-current">● 当前画布状态</li>
+            <li v-for="(item, idx) in [...undoList].reverse()" :key="'u-' + idx" class="history-item is-undo" @click="replaySteps('undo', idx + 1)">
+              <span class="h-tag" :class="{ ai: item.label.startsWith('Iris') }">{{ item.label.startsWith('Iris') ? 'AI' : '上一步' }}</span>
+              <span class="h-label">{{ item.label }}</span>
+            </li>
+          </ul>
         </div>
       </div>
-      <div v-if="!isMobileReadonly" class="edge-history" role="group" aria-label="连线历史">
-        <button type="button" aria-label="撤销画布操作" :title="undo ? '撤销：' + undo.edit.label : '撤销画布操作'" :disabled="!undo || loading" @click="replay('undo')">↶ 撤销</button>
-        <button type="button" aria-label="重做画布操作" :title="redo ? '重做：' + redo.edit.label : '重做画布操作'" :disabled="!redo || loading" @click="replay('redo')">↷ 重做</button>
-      </div>
       <CanvasNodeSearch v-if="board && !loading" :key="board.id" :flow-id="FLOW_ID" :labels="labels"
-        :disabled="pickerOpen || !!assetPicker || showDrafts || labelPop.open || boardMenuOpen || paneMenu.open" />
+        :disabled="pickerOpen || !!assetPicker || showDrafts || labelPop.open || boardMenuOpen || editingName || paneMenu.open" />
       <div v-if="!isMobileReadonly" class="meta" role="status">
         {{ saveLabel }}<span v-if="draftSaved && saveState !== 'saved'"> · 草稿已保存在本机</span>
         <button v-if="saveState === 'error'" type="button" @click="retryPending">重试保存</button>
@@ -1457,6 +2844,7 @@ const nodeTypes = { content: ContentNode, generator: GeneratorNode, note: NoteNo
       </button>
     </header>
 
+    <p v-if="nameError" class="err-strip" role="alert">{{ nameError }}</p>
     <p v-if="draftProblem || loadError" class="err-strip">{{ draftProblem || loadError }}</p>
     <CanvasDraftPanel v-if="!isMobileReadonly && showDrafts" :conflicts="conflicts" :drafts="otherDrafts" @resolve="chooseConflicts" @restore="openOtherDraft" @close="showDrafts = false" />
     <div class="body">
@@ -1473,37 +2861,101 @@ const nodeTypes = { content: ContentNode, generator: GeneratorNode, note: NoteNo
         :min-zoom="0.2"
         :max-zoom="2"
         :connect-on-click="false"
+        :only-render-visible-elements="true"
         :nodes-draggable="!isMobileReadonly"
         :nodes-connectable="!isMobileReadonly"
         :disable-keyboard-a11y="isMobileReadonly"
         :delete-key-code="null"
-        :selection-key-code="boxSelect ? true : 'Shift'"
+        :selection-key-code="boxSelect ? true : ['Shift', 'Control', 'Meta']"
         :pan-on-drag="boxSelect ? [1] : true"
+        @node-click="onCanvasNodeClick"
         @node-context-menu="onNodeContextMenu"
         @pane-context-menu="onPaneContextMenu"
         @dragover.prevent
-        @drop.prevent
+        @drop.prevent="onCanvasDrop"
       >
         <Background :gap="24" color="#4a5257" />
-        <MiniMap pannable zoomable position="bottom-left" />
+        <MiniMap v-if="showMiniMap" pannable zoomable position="bottom-left" />
         <Controls position="bottom-right" :show-interactive="!isMobileReadonly" />
       </VueFlow>
+      <button
+        v-if="!loading && board && !isPhoneMode"
+        type="button"
+        class="minimap-toggle"
+        :class="{ 'is-open': showMiniMap }"
+        :title="showMiniMap ? '隐藏缩略小地图（大画布可提升流畅度）' : '显示缩略小地图'"
+        @click="showMiniMap = !showMiniMap"
+      >
+        {{ showMiniMap ? '隐藏小地图' : '小地图' }}
+      </button>
 
       <div v-if="!loading && selectedEdges.length && !isMobileReadonly" class="edge-selection">
         <span :title="edgeDetails">{{ selectedEdges.length === 1 ? edgeDetails : '已选 ' + selectedEdges.length + ' 条连线' }}</span>
         <button type="button" title="断开所选连线（Delete）" @click="disconnectSelection">断开连线</button>
       </div>
+      <div v-if="connectSourceId" class="connect-banner">
+        <span>正在建立连线：请点击画布中的目标节点</span>
+        <button type="button" @click="connectSourceId = null">取消</button>
+      </div>
       <div v-if="mobileHint" class="hint-strip">{{ mobileHint }}</div>
 
-      <div v-if="!loading && board" class="dock" :class="{ ro: isMobileReadonly }">
-        <template v-if="!isMobileReadonly">
-          <button type="button" :aria-pressed="boxSelect" title="切换框选；也可按住 Shift 拖动空白处" @click="boxSelect = !boxSelect">框选</button>
+      <div v-if="!loading && board && !timelineStore.editorDockOpen.value" class="dock">
+        <template v-if="isPhoneMode">
+          <button type="button" @click="mobileAddOpen = true">＋ 添加</button>
+          <button type="button" @click="globalAssetStore.mobileSheetOpen.value = true">🎭 角色/场景</button>
+          <button type="button" :aria-pressed="phoneMultiSelect" @click="phoneMultiSelect = !phoneMultiSelect">
+            {{ phoneMultiSelect ? '✓ 多选中' : '多选' }}
+          </button>
+          <button
+            v-if="getSelectedNodes.length === 1"
+            type="button"
+            @click="openSingleSelectedInspector"
+          >
+            ✎ 编辑节点
+          </button>
+          <button
+            type="button"
+            class="dock-editor-btn"
+            @click="timelineStore.editorDockOpen.value = true"
+          >
+            ✂ 剪辑<template v-if="timelineStore.timeline.value.video_clips.length"> ({{ timelineStore.timeline.value.video_clips.length }})</template>
+          </button>
+        </template>
+        <template v-else>
+          <button type="button" :aria-pressed="boxSelect" title="切换框选；也可按住 Ctrl 或 Shift 拖动空白处" @click="boxSelect = !boxSelect">框选</button>
           <button type="button" @click="assetPicker = { mode: 'insert' }">🗀 素材库</button>
+          <button
+            type="button"
+            :aria-pressed="globalAssetStore.drawerOpen.value"
+            title="打开全站角色库与场景道具库"
+            @click="globalAssetStore.drawerOpen.value = !globalAssetStore.drawerOpen.value"
+          >🎭 角色/场景</button>
           <button type="button" @click="createNode('generator', {}, viewportCenter())">✦ 新建生成节点</button>
           <button type="button" @click="createNode('note', { text: '' }, viewportCenter())">✎ 便签</button>
+          <button
+            type="button"
+            class="dock-editor-btn"
+            title="展开画布内视频剪辑时间轴"
+            @click="timelineStore.editorDockOpen.value = true"
+          >
+            ✂ 剪辑台<template v-if="timelineStore.timeline.value.video_clips.length"> ({{ timelineStore.timeline.value.video_clips.length }})</template>
+          </button>
         </template>
-        <span v-else class="ro-badge">移动端只读</span>
       </div>
+
+      <CanvasEditorDock
+        v-if="!loading && board && !isPhoneMode && timelineStore.editorDockOpen.value && !timelineStore.editorFullscreen.value"
+        :store="timelineStore"
+        :selected-canvas-count="selectedEditorNodes.length"
+        :playing="compositorState.playing"
+        :current-time-ms="compositorState.currentTimeMs"
+        @add-selected="addSelectedNodesToEditor"
+        @toggle-play="togglePreviewFromDock"
+        @expand-fullscreen="timelineStore.editorFullscreen.value = true"
+        @open-export="timelineStore.exportModalOpen.value = true"
+        @close-dock="timelineStore.editorDockOpen.value = false"
+        @locate-node="locateCanvasNodeByPersistedId"
+      />
 
       <!-- 空白区右键菜单（m04506-⑤）：按鼠标位置落节点 -->
       <template v-if="paneMenu.open">
@@ -1538,9 +2990,19 @@ const nodeTypes = { content: ContentNode, generator: GeneratorNode, note: NoteNo
         :selected-count="getSelectedNodes.length"
         :layout-reason="layoutReason"
         :generator-count="selectedGenerators.length"
+        :media-count="selectedMediaNodes.length"
+        :video-count="selectedVideoNodes.length"
+        :editor-clip-count="selectedEditorNodes.length"
+        :dock-open="timelineStore.editorDockOpen.value && !timelineStore.editorFullscreen.value"
+        :merging-videos="mergingVideos"
+        :is-phone="isPhoneMode"
         :running="runRunning"
         :copy-notice="copyNotice"
         @run="runSelection"
+        @attach-assistant="attachSelectionToAssistant"
+        @add-to-editor="addSelectedNodesToEditor"
+        @merge-videos="mergeSelectedVideos"
+        @edit-node="openSingleSelectedInspector"
         @labels="openLabels"
         @align="alignSelection"
         @duplicate="duplicateSelection()"
@@ -1572,6 +3034,99 @@ const nodeTypes = { content: ContentNode, generator: GeneratorNode, note: NoteNo
         @select="onLibraryPick"
         @close="assetPicker = null"
       />
+      <MobileNodeSheet
+        :open="!!mobileInspectorNode"
+        :node="mobileInspectorNode"
+        :edges="flowEdges"
+        :all-nodes="(flowNodes as any)"
+        @close="mobileInspectorId = null"
+        @attach-assistant="attachSingleNodeToAssistant"
+        @duplicate="duplicateSelection()"
+      />
+      <GlassDrawer :open="mobileAddOpen" title="添加画布节点" @close="mobileAddOpen = false">
+        <div class="mobile-add-list">
+          <button type="button" @click="mobileAddOpen = false; uploadInput?.click()">↑ 上传本地图片/视频</button>
+          <button type="button" @click="mobileAddOpen = false; assetPicker = { mode: 'insert' }">🗀 从素材库添加</button>
+          <button type="button" @click="mobileAddOpen = false; globalAssetStore.mobileSheetOpen.value = true">🎭 从角色/场景库添加</button>
+          <button type="button" @click="mobileAddOpen = false; createNode('generator', {}, viewportCenter())">✦ 新建生成节点</button>
+          <button type="button" @click="mobileAddOpen = false; createNode('note', { text: '' }, viewportCenter())">✎ 新建便签</button>
+        </div>
+      </GlassDrawer>
+
+      <CanvasEditorFullscreen
+        :open="!isPhoneMode && timelineStore.editorFullscreen.value"
+        :store="timelineStore"
+        :compositor="timelineCompositor"
+        :current-time-ms="compositorState.currentTimeMs"
+        :playing="compositorState.playing"
+        :buffering="compositorState.buffering"
+        :selected-canvas-count="selectedEditorNodes.length"
+        :has-episode="!!board?.episode_id"
+        @close="timelineCompositor.pause(); timelineStore.editorFullscreen.value = false"
+        @open-export="timelineStore.exportModalOpen.value = true"
+        @add-selected-from-canvas="addSelectedNodesToEditor"
+        @locate-node="locateCanvasNodeByPersistedId"
+      />
+
+      <ExportRenderModal
+        :open="timelineStore.exportModalOpen.value"
+        :store="timelineStore"
+        @close="timelineStore.exportModalOpen.value = false"
+        @insert-resource-to-canvas="(rid, renderId) => { insertRenderedVideoToCanvas(rid, renderId); timelineStore.exportModalOpen.value = false }"
+      />
+
+      <CanvasGlobalAssetDrawer
+        v-if="!loading && board && !isPhoneMode && !timelineStore.editorFullscreen.value"
+        :store="globalAssetStore"
+        :selected-generator-count="selectedGenerators.length"
+        @place-asset="(asset, variant) => void placeGlobalAssetOnCanvas(asset, variant)"
+      />
+
+      <MobileGlobalAssetSheet
+        :open="isPhoneMode && globalAssetStore.mobileSheetOpen.value"
+        :store="globalAssetStore"
+        :selected-generator-count="selectedGenerators.length"
+        @close="globalAssetStore.mobileSheetOpen.value = false"
+        @place-asset="(asset, variant) => void placeGlobalAssetOnCanvas(asset, variant)"
+      />
+
+      <GlobalAssetFormModal
+        :open="globalAssetStore.detailModalOpen.value"
+        :store="globalAssetStore"
+        :asset-id="globalAssetStore.detailAssetId.value"
+        :create-kind="globalAssetStore.detailCreateKind.value"
+        @close="globalAssetStore.detailModalOpen.value = false"
+        @place-on-canvas="(asset, variant) => void placeGlobalAssetOnCanvas(asset, variant || null)"
+      />
+
+      <CaptureGlobalAssetModal
+        :open="captureModal.open"
+        :store="globalAssetStore"
+        :resource-id="captureModal.resourceId"
+        :initial-prompt="captureModal.initialPrompt"
+        @close="captureModal.open = false"
+        @captured="() => {}"
+      />
+
+      <LegacyDramaImportModal
+        :open="globalAssetStore.legacyImportModalOpen.value"
+        :store="globalAssetStore"
+        @close="globalAssetStore.legacyImportModalOpen.value = false"
+      />
+
+      <MobileTimelineSheet
+        :open="isPhoneMode && timelineStore.editorDockOpen.value"
+        :store="timelineStore"
+        :compositor="timelineCompositor"
+        :current-time-ms="compositorState.currentTimeMs"
+        :playing="compositorState.playing"
+        :buffering="compositorState.buffering"
+        :selected-canvas-count="selectedEditorNodes.length"
+        @close="timelineStore.editorDockOpen.value = false"
+        @open-export="timelineStore.exportModalOpen.value = true"
+        @add-selected-from-canvas="addSelectedNodesToEditor"
+        @locate-node="locateCanvasNodeByPersistedId"
+      />
     </div>
 
     <input ref="uploadInput" type="file" accept="image/*,video/*,audio/*" multiple class="upload-hidden" @change="onUploadPick" />
@@ -1579,6 +3134,12 @@ const nodeTypes = { content: ContentNode, generator: GeneratorNode, note: NoteNo
 </template>
 
 <style scoped>
+.rename-form { display: flex; align-items: center; gap: 6px; }
+.rename-form input { width: min(260px, 35vw); padding: 6px 8px; color: var(--ws-text); background: var(--ws-surface); border: 1px solid var(--ws-primary); border-radius: 6px; }
+.rename, .rename-form button { padding: 5px 8px; color: var(--ws-text); background: var(--ws-surface); border: 1px solid var(--ws-border); border-radius: 6px; cursor: pointer; }
+.rename { margin-left: 6px; }
+.rename-form button:disabled { opacity: 0.5; cursor: default; }
+
 .fc {
   position: fixed;
   inset: 0;
@@ -1622,30 +3183,55 @@ const nodeTypes = { content: ContentNode, generator: GeneratorNode, note: NoteNo
   border-radius: 8px;
 }
 .menu {
-  position: absolute;
-  z-index: 60;
-  top: calc(100% + 6px);
-  left: 0;
-  min-width: 200px;
+  position: fixed;
+  z-index: 1080;
+  min-width: 210px;
+  max-width: min(320px, calc(100vw - 16px));
+  max-height: min(65vh, 420px);
+  overflow-y: auto;
   display: grid;
+  gap: 2px;
   padding: 6px;
   background: var(--ws-surface-strong);
   border: 1px solid var(--ws-border-strong);
   border-radius: 10px;
   box-shadow: 0 16px 44px rgba(0, 0, 0, 0.5);
 }
+.board-menu-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 1079;
+}
 .menu button {
-  padding: 7px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 10px;
   text-align: left;
   color: var(--ws-text);
-  font-size: 12px;
+  font-size: 13px;
   cursor: pointer;
   background: transparent;
   border: 0;
   border-radius: 7px;
 }
+.menu button.on {
+  background: color-mix(in srgb, var(--ws-primary) 16%, transparent);
+  color: var(--ws-primary);
+  font-weight: 600;
+}
+.menu button small {
+  font-size: 10px;
+  opacity: 0.85;
+}
 .menu button:hover {
   background: var(--ws-selected);
+}
+.menu .rename-mob {
+  border-top: 1px solid var(--ws-border);
+  border-radius: 0;
+  color: var(--ws-text-muted);
 }
 .menu .new {
   color: var(--ws-primary);
@@ -1865,18 +3451,42 @@ const nodeTypes = { content: ContentNode, generator: GeneratorNode, note: NoteNo
   border-color: var(--ws-primary);
   background: var(--ws-selected);
 }
+.dock button.dock-editor-btn {
+  color: var(--ws-primary);
+  border-color: color-mix(in srgb, var(--ws-primary) 45%, var(--ws-border));
+}
 .upload-hidden {
   display: none;
 }
 
 /* ── vue-flow dark 主题适配（三包 css 默认白底，需覆盖） ── */
-.fc :deep(.vue-flow__node.fc-dim) {
+.fc.has-label-filter :deep(.vue-flow__node.fc-dim) {
   opacity: 0.16;
   filter: grayscale(0.8);
-  transition: opacity 0.25s ease;
+  transition: opacity 0.2s ease;
 }
-.fc :deep(.vue-flow__node) {
-  transition: opacity 0.25s ease;
+.fc.has-label-filter :deep(.vue-flow__node) {
+  transition: opacity 0.2s ease;
+}
+.minimap-toggle {
+  position: absolute;
+  left: 16px;
+  bottom: 14px;
+  z-index: 35;
+  padding: 4px 10px;
+  font-size: 11px;
+  color: var(--ws-text-muted);
+  background: color-mix(in srgb, var(--ws-surface-strong) 90%, transparent);
+  border: 1px solid var(--ws-border);
+  border-radius: 8px;
+  cursor: pointer;
+}
+.minimap-toggle.is-open {
+  bottom: 174px;
+}
+.minimap-toggle:hover {
+  color: var(--ws-text);
+  border-color: var(--ws-border-strong);
 }
 .fc :deep(.vue-flow__selection),
 .fc :deep(.vue-flow__nodesselection-rect) {
@@ -1938,6 +3548,74 @@ const nodeTypes = { content: ContentNode, generator: GeneratorNode, note: NoteNo
   background: var(--ws-border-strong);
   border: 1.5px solid var(--ws-surface);
 }
+@media (pointer: coarse) {
+  .fc :deep(.vue-flow__handle)::after {
+    content: '';
+    position: absolute;
+    inset: -14px;
+  }
+}
+.connect-banner {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 45;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px;
+  background: var(--ws-surface-strong);
+  border: 1px solid var(--ws-primary);
+  border-radius: 999px;
+  font-size: 12px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+}
+.connect-banner button {
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--ws-border);
+  background: var(--ws-surface-soft);
+  color: var(--ws-text);
+  cursor: pointer;
+}
+.mobile-add-list {
+  display: grid;
+  gap: 10px;
+}
+.mobile-add-list button {
+  min-height: 48px;
+  padding: 0 16px;
+  text-align: left;
+  font-size: 14px;
+  color: var(--ws-text);
+  background: var(--ws-surface-soft);
+  border: 1px solid var(--ws-border);
+  border-radius: 12px;
+  cursor: pointer;
+}
+@media (max-width: 767px) {
+  .fc {
+    height: 100dvh;
+  }
+  .bar {
+    gap: 6px;
+    padding: 0 8px;
+    overflow-x: auto;
+  }
+  .bar .rename,
+  .bar .meta,
+  .bar .history-toggle,
+  .bar .reload {
+    display: none;
+  }
+  .dock {
+    bottom: calc(12px + var(--safe-bottom, 0px));
+  }
+  .filter-bar {
+    display: none;
+  }
+}
 .fc :deep(.vue-flow__handle:hover),
 .fc :deep(.vue-flow__handle-connecting) {
   background: var(--ws-primary);
@@ -1996,5 +3674,100 @@ const nodeTypes = { content: ContentNode, generator: GeneratorNode, note: NoteNo
 }
 .fc :deep(.vue-flow__edge:hover .vue-flow__edge-path) {
   stroke-width: 3;
+}
+.fc.dock-shifted {
+  padding-right: 376px;
+  transition: padding-right 0.18s ease;
+}
+.edge-history {
+  position: relative;
+}
+.history-toggle.on {
+  border-color: rgba(130, 177, 255, 0.55);
+  color: #a8cbff;
+}
+.history-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  width: 280px;
+  max-height: 360px;
+  overflow-y: auto;
+  padding: 10px;
+  border-radius: 12px;
+  background: rgba(24, 26, 32, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  z-index: 40;
+}
+.history-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+.history-head button {
+  background: none;
+  border: none;
+  color: inherit;
+  cursor: pointer;
+}
+.history-empty {
+  padding: 16px 0;
+  text-align: center;
+  font-size: 12px;
+  opacity: 0.65;
+}
+.history-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.history-current {
+  padding: 4px 8px;
+  font-size: 11px;
+  color: #82b1ff;
+  border-left: 2px solid #82b1ff;
+  background: rgba(130, 177, 255, 0.1);
+  border-radius: 4px;
+}
+.history-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.history-item:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+.history-item.is-redo {
+  opacity: 0.68;
+}
+.h-tag {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  background: rgba(255, 255, 255, 0.1);
+}
+.h-tag.redo {
+  background: rgba(130, 177, 255, 0.18);
+  color: #a8cbff;
+}
+.h-tag.ai {
+  background: rgba(167, 139, 250, 0.22);
+  color: #d8c8ff;
+}
+.h-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 </style>

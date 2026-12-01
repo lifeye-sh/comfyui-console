@@ -8,6 +8,13 @@ V2 媒体工作台使用石墨灰界面、统一线性 SVG 图标，以及摄影
 
 **本机入口**　[媒体工作台](http://localhost/v2) · [自由画布](http://localhost/v2/canvas) · [角色合成台](http://localhost/gallery/studio) · [图库任务中心](http://localhost/v2/tasks?source=gallery) · [Docker 部署](#快速部署docker-compose)
 
+## v0.4.0 · 全局资产库、视频时间轴与自由画布增强（2026-12-01）
+
+- **全站共享资产库**：自由画布新增全局「角色库 / 场景道具库」（数据库迁移 `0044_global_assets`），支持多造型/多状态变体、版本历史、AI 生图入库、老短剧资产一键导入及画布节点版本同步。
+- **`@` 引用自动图号与画布媒体混选**：生成节点支持 `@` 引用本画布图片、视频及全局资产造型，默认缩略图网格视图（可切换列表），按点击顺序自动连线并在提示词中生成 `图1是…，图2是…，图3是…的场景图`。
+- **自由画布视频编辑器与按帧输入**：支持时间轴多轨剪辑、转场、变速、冻结帧、字幕与后端 FFmpeg 合成导出（`0043_free_canvas_timelines`）；视频连入生成节点图片槽位时默认取尾帧，支持弹出选帧预览切换首帧或任意指定帧。
+- **AI 助手 Iris 与移动端适配**：内置悬浮球与全双工命令桥接，支持移动端自由画布工具栏、节点详情抽屉及响应式布局；默认访问路径收敛至媒体工作台与自由画布，短剧项目管理入口支持通过特性开关按需显隐。
+
 ## v0.3.0 · 自由画布（2026-11-24）
 
 - 在[自由画布](http://localhost/v2/canvas)中可按内容调整节点大小、手动拖动尺寸，并在断网时保留草稿。多标签页编辑同一字段时可选择保留的版本。
@@ -55,7 +62,7 @@ V2 媒体工作台使用石墨灰界面、统一线性 SVG 图标，以及摄影
 - 后端调度器在独立线程运行，登录和普通 API 请求不会被排队任务阻塞；管理员可在 V2“运行监控”查看心跳、节点与在途任务。
 - V2 默认仍由构建变量控制，部署时可选择只发布 V1、开放 V2，或按比例灰度开放。
 
-当前数据库迁移版本为 `0042_canvas_node_undo`。画布在撤销删除时复用原节点及连线的数据库 ID。
+当前数据库迁移版本为 `0044_global_assets`。画布在撤销删除时复用原节点及连线的数据库 ID，并支持自由画布时间轴渲染与全站共享资产库。
 
 ## 使用 AI 角色图库
 
@@ -413,6 +420,8 @@ COMFY_CONSOLE_ADMIN_PASSWORD=你的强密码
 
 管理员种子仅在账号不存在时创建；已有管理员不会因修改 `.env` 自动更换密码。
 
+登录后默认保持 30 天。更新令牌有效期配置后，重新登录即可获取新有效期的令牌，已签发令牌沿用其原到期时间。
+
 ## 配置小说转剧本 AI
 
 管理员登录 V2 后，进入“系统配置 → AI 模型配置”，添加一个 OpenAI 兼容服务，填写名称、API Base URL、模型名称和 API Key，并设为默认配置。保存后可先执行连接测试。
@@ -590,8 +599,8 @@ Windows PowerShell 使用 `Copy-Item .env.example .env.local`。生产回退时�
 | `COMFY_CONSOLE_STORAGE_PATH` | `./data/resources` | 素材存储目录 |
 | `COMFY_CONSOLE_SECRET_KEY` | 开发默认值 | JWT 签名密钥，生产必须修改 |
 | `COMFY_CONSOLE_ALGORITHM` | `HS256` | JWT 算法 |
-| `COMFY_CONSOLE_ACCESS_TOKEN_EXPIRE_MINUTES` | `60` | Access Token 有效期 |
-| `COMFY_CONSOLE_REFRESH_TOKEN_EXPIRE_MINUTES` | `10080` | Refresh Token 有效期，默认 7 天 |
+| `COMFY_CONSOLE_ACCESS_TOKEN_EXPIRE_MINUTES` | `43200` | 登录访问令牌有效期，默认 30 天 |
+| `COMFY_CONSOLE_REFRESH_TOKEN_EXPIRE_MINUTES` | `43200` | 刷新令牌有效期，默认 30 天 |
 | `COMFY_CONSOLE_ADMIN_USERNAME` | `admin` | 首次启动管理员用户名 |
 | `COMFY_CONSOLE_ADMIN_PASSWORD` | `admin123` | 首次启动管理员密码 |
 

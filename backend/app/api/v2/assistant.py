@@ -116,7 +116,7 @@ def list_messages(
     db: DBSession,
     limit: int = 50,
     offset: int = 0,
-) -> list[AssistantMessage]:
+) -> list[MessageOut]:
     _require_enabled()
     _own_conversation(db, conversation_id, user)
     stmt = (
@@ -126,7 +126,89 @@ def list_messages(
         .offset(offset)
         .limit(min(limit, 200))
     )
-    return list(db.execute(stmt).scalars().all())
+    rows = list(db.execute(stmt).scalars().all())
+    action_ids: set[int] = set()
+    plan_ids: set[int] = set()
+    for r in rows:
+        if r.role != "assistant" or not isinstance(r.meta_json, dict):
+            continue
+        for t in r.meta_json.get("trace") or []:
+            if not isinstance(t, dict):
+                continue
+            if t.get("action_id"):
+                action_ids.add(int(t["action_id"]))
+            if t.get("plan_id"):
+                plan_ids.add(int(t["plan_id"]))
+
+    actions_map = (
+        {a.id: a for a in db.query(AssistantAction).filter(AssistantAction.id.in_(action_ids)).all()}
+        if action_ids
+        else {}
+    )
+    plans_map = (
+        {p.id: p for p in db.query(AssistantPlanRun).filter(AssistantPlanRun.id.in_(plan_ids)).all()}
+        if plan_ids
+        else {}
+    )
+
+    from app.assistant import plans as plans_svc
+
+    out: list[MessageOut] = []
+    for r in rows:
+        meta = dict(r.meta_json or {})
+        if r.role == "assistant":
+            msg_actions: list[dict[str, Any]] = []
+            msg_plans: list[dict[str, Any]] = []
+            seen_a: set[int] = set()
+            seen_p: set[int] = set()
+            for t in meta.get("trace") or []:
+                if not isinstance(t, dict):
+                    continue
+                aid = t.get("action_id")
+                if aid and int(aid) not in seen_a and int(aid) in actions_map:
+                    seen_a.add(int(aid))
+                    a = actions_map[int(aid)]
+                    msg_actions.append(
+                        {
+                            "action_id": a.id,
+                            "type": a.action_type,
+                            "payload": a.payload,
+                            "status": a.status,
+                            "result": a.result,
+                            "expires_at": a.expires_at.isoformat() if a.expires_at else None,
+                        }
+                    )
+                pid = t.get("plan_id")
+                if pid and int(pid) not in seen_p and int(pid) in plans_map:
+                    seen_p.add(int(pid))
+                    p = plans_map[int(pid)]
+                    try:
+                        steps_view = plans_svc.run_steps_view(db, p.id)
+                    except Exception:  # noqa: BLE001
+                        steps_view = []
+                    msg_plans.append(
+                        {
+                            "plan_id": p.id,
+                            "goal": p.goal,
+                            "status": p.status,
+                            "failure_policy": p.failure_policy,
+                            "steps": steps_view,
+                        }
+                    )
+            if msg_actions:
+                meta["actions"] = msg_actions
+            if msg_plans:
+                meta["plans"] = msg_plans
+        out.append(
+            MessageOut(
+                id=r.id,
+                role=r.role,
+                content=r.content,
+                meta=meta,
+                created_at=r.created_at,
+            )
+        )
+    return out
 
 
 def _require_enabled() -> None:
@@ -146,7 +228,22 @@ def _own_conversation(db: DBSession, conversation_id: int, user: User) -> Assist
 class MessageTurnIn(BaseModel):
     content: str = Field(min_length=1, max_length=4000)
     context_page: str = Field(default="", max_length=200)
+    workspace_context: dict[str, Any] = Field(default_factory=dict)
+    attachments: list[Any] = Field(default_factory=list)
     stream: bool = True
+
+
+def _extract_attachment_ids(attachments: list[Any]) -> list[int]:
+    ids: list[int] = []
+    for item in attachments[:10]:
+        raw = item.get("resource_id") if isinstance(item, dict) else item
+        try:
+            val = int(raw)
+            if val > 0:
+                ids.append(val)
+        except (TypeError, ValueError):
+            continue
+    return ids
 
 
 class TurnOut(BaseModel):
@@ -175,94 +272,135 @@ def _sse_event(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-def _stream_turn(
-    conversation: AssistantConversation,
+async def _stream_turn(
+    conversation_id: int,
     content: str,
     context_page: str,
-    user: CurrentUser,
-    db: DBSession,
-) -> Generator[str, None, None]:
-    """SSE 生成器：meta → token（分段模拟）→ tool* → done / error。
-
-    B 期工具为同步执行，token 按最终回答整段/切分下发；
-    C 期接流式 completions 时改为真实增量。
-    """
+    workspace_context: dict[str, Any],
+    attachment_ids: list[int],
+    user_id: int,
+):
+    """真流式异步 SSE 生成器：单线程执行 run_turn_stream 并经 asyncio.Queue 实时推送事件。"""
+    import asyncio
+    import threading
+    from app.db import SessionLocal
+    from app.assistant import plans as plans_svc
     from app.assistant.service import (
         AssistantConfigurationError,
         AssistantRateLimitError,
         hourly_usage,
-        run_turn,
+        run_turn_stream,
     )
     from app.short_drama.ai_service import AIConfigurationError, AIResponseError
 
-    yield _sse_event("meta", {"conversation_id": conversation.id, "model": "assistant", "turns_used": hourly_usage(db, user.id)})
-    try:
-        message_row, trace = run_turn(db, user, conversation, content, context_page)
-        db.commit()
-        db.refresh(message_row)
-    except AssistantRateLimitError as exc:
-        db.rollback()
-        used = hourly_usage(db, user.id)
-        yield _sse_event(
-            "error",
-            {"code": "limit_reached", "message": str(exc), "turns_used": used, "limit": settings.assistant_rate_limit_per_hour},
-        )
-        return
-    except (AssistantConfigurationError, AIConfigurationError) as exc:
-        db.rollback()
-        yield _sse_event("error", {"code": "provider_unavailable", "message": str(exc)})
-        return
-    except (AIResponseError, Exception) as exc:  # noqa: BLE001 — SSE 内折叠
-        db.rollback()
-        yield _sse_event("error", {"code": "assistant_failed", "message": f"助手处理失败：{exc}"})
-        return
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[str | None] = asyncio.Queue()
 
-    trace_events = build_trace_events(trace)
-    for item in trace_events:
-        if item.get("status") == "action" and item.get("action_id"):
-            # 两阶段确认：action 事件带 action_id/confirm 信息（docs/v4 §5.4）
-            action_row = db.get(AssistantAction, item["action_id"])
-            if action_row is not None and action_row.status == "pending":
-                yield _sse_event(
-                    "action",
-                    {
-                        "action_id": action_row.id,
-                        "type": action_row.action_type,
-                        "payload": action_row.payload,
-                        "status": action_row.status,
-                        "expires_at": action_row.expires_at.isoformat() if action_row.expires_at else None,
-                    },
+    def emit(event: str, data: dict[str, Any]) -> None:
+        loop.call_soon_threadsafe(queue.put_nowait, _sse_event(event, data))
+
+    def worker() -> None:
+        db = SessionLocal()
+        try:
+            user = db.get(User, user_id)
+            conversation = db.get(AssistantConversation, conversation_id)
+            if user is None or conversation is None:
+                emit("error", {"code": "not_found", "message": "会话不存在"})
+                return
+            emit("meta", {"conversation_id": conversation.id, "model": "assistant", "turns_used": hourly_usage(db, user.id)})
+            message_row: AssistantMessage | None = None
+            trace: list[dict[str, Any]] = []
+            try:
+                for ev_type, ev_val in run_turn_stream(
+                    db,
+                    user,
+                    conversation,
+                    content,
+                    context_page=context_page,
+                    workspace_context=workspace_context,
+                    attachments=attachment_ids,
+                ):
+                    if ev_type == "tool":
+                        emit(
+                            "tool",
+                            {
+                                "name": ev_val.get("name"),
+                                "status": ev_val.get("status"),
+                                "summary": ev_val.get("summary"),
+                                "elapsed_ms": ev_val.get("elapsed_ms"),
+                            },
+                        )
+                    elif ev_type == "canvas_op":
+                        emit("canvas_op", ev_val)
+                    elif ev_type == "timeline_op":
+                        emit("timeline_op", ev_val)
+                    elif ev_type == "action":
+                        action_row = db.get(AssistantAction, int(ev_val))
+                        if action_row is not None and action_row.status == "pending":
+                            emit(
+                                "action",
+                                {
+                                    "action_id": action_row.id,
+                                    "type": action_row.action_type,
+                                    "payload": action_row.payload,
+                                    "status": action_row.status,
+                                    "expires_at": action_row.expires_at.isoformat() if action_row.expires_at else None,
+                                },
+                            )
+                    elif ev_type == "plan":
+                        plan_row = db.get(AssistantPlanRun, int(ev_val))
+                        if plan_row is not None:
+                            try:
+                                steps_view = plans_svc.run_steps_view(db, plan_row.id)
+                            except Exception:  # noqa: BLE001
+                                steps_view = []
+                            emit(
+                                "plan",
+                                {
+                                    "plan_id": plan_row.id,
+                                    "goal": plan_row.goal,
+                                    "status": plan_row.status,
+                                    "failure_policy": plan_row.failure_policy,
+                                    "steps": steps_view,
+                                },
+                            )
+                    elif ev_type == "token":
+                        emit("token", {"delta": ev_val})
+                    elif ev_type == "done":
+                        message_row, trace = ev_val
+                db.commit()
+                if message_row is not None:
+                    db.refresh(message_row)
+            except AssistantRateLimitError as exc:
+                db.rollback()
+                used = hourly_usage(db, user.id)
+                emit(
+                    "error",
+                    {"code": "limit_reached", "message": str(exc), "turns_used": used, "limit": settings.assistant_rate_limit_per_hour},
                 )
-            continue
-        if item.get("status") == "plan" and item.get("plan_id"):
-            # 计划单：plan 事件带计划卡数据（docs/v4 §5.4/§3.5）
-            from app.assistant import plans as plans_svc
+                return
+            except (AssistantConfigurationError, AIConfigurationError) as exc:
+                db.rollback()
+                emit("error", {"code": "provider_unavailable", "message": str(exc)})
+                return
+            except (AIResponseError, Exception) as exc:  # noqa: BLE001 — SSE 内折叠
+                db.rollback()
+                emit("error", {"code": "assistant_failed", "message": f"助手处理失败：{exc}"})
+                return
 
-            plan_row = db.get(AssistantPlanRun, item["plan_id"])
-            if plan_row is not None:
-                try:
-                    steps_view = plans_svc.run_steps_view(db, plan_row.id)
-                except Exception:  # noqa: BLE001 — 台账读取失败不阻断 SSE
-                    steps_view = []
-                yield _sse_event(
-                    "plan",
-                    {
-                        "plan_id": plan_row.id,
-                        "goal": plan_row.goal,
-                        "status": plan_row.status,
-                        "failure_policy": plan_row.failure_policy,
-                        "steps": steps_view,
-                    },
-                )
-            continue
-        yield _sse_event("tool", item)
+            if message_row is not None:
+                payload = {"message": MessageOut.model_validate(message_row).model_dump(mode="json"), "trace": trace}
+                emit("done", {"finish_reason": "stop", "payload": payload})
+        finally:
+            db.close()
+            loop.call_soon_threadsafe(queue.put_nowait, None)
 
-    text = message_row.content
-    for chunk in _chunk_text(text):
-        yield _sse_event("token", {"delta": chunk})
-
-    payload = {"message": MessageOut.model_validate(message_row).model_dump(mode="json"), "trace": trace}
-    yield _sse_event("done", {"finish_reason": "stop", "payload": payload})
+    threading.Thread(target=worker, daemon=True).start()
+    while True:
+        chunk = await queue.get()
+        if chunk is None:
+            break
+        yield chunk
 
 
 def build_trace_events(trace: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -301,14 +439,23 @@ def post_message(
     - 否则一次性 JSON 返回 TurnOut（供测试与非流式调用）。
     """
     conversation, content = _prepare_turn(conversation_id, body, user, db)
+    attachment_ids = _extract_attachment_ids(body.attachments)
     wants_stream = body.stream or "text/event-stream" in (request.headers.get("accept") or "")
     if wants_stream:
+        db.commit()  # 提前提交 _prepare_turn 中更新的会话标题，供独立流式线程读取
         return StreamingResponse(
-            _stream_turn(conversation, content, body.context_page, user, db),
+            _stream_turn(
+                conversation.id,
+                content,
+                body.context_page,
+                body.workspace_context,
+                attachment_ids,
+                user.id,
+            ),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
-    return _run_turn_json(conversation, content, body.context_page, user, db)
+    return _run_turn_json(conversation, content, body.context_page, user, db, body.workspace_context, attachment_ids)
 
 
 def _run_turn_json(
@@ -317,6 +464,8 @@ def _run_turn_json(
     context_page: str,
     user: CurrentUser,
     db: DBSession,
+    workspace_context: dict[str, Any] | None = None,
+    attachment_ids: list[int] | None = None,
 ) -> TurnOut:
     from app.assistant.service import (
         AssistantConfigurationError,
@@ -326,7 +475,15 @@ def _run_turn_json(
     from app.short_drama.ai_service import AIConfigurationError, AIResponseError
 
     try:
-        message_row, trace = run_turn(db, user, conversation, content, context_page)
+        message_row, trace = run_turn(
+            db,
+            user,
+            conversation,
+            content,
+            context_page,
+            workspace_context=workspace_context,
+            attachments=attachment_ids,
+        )
         db.commit()
         db.refresh(message_row)
     except AssistantRateLimitError as exc:

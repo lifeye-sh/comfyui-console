@@ -1,15 +1,23 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, ref, watch } from 'vue'
 import { Handle, Position, useVueFlow, type Connection } from '@vue-flow/core'
-import { resourceApi } from '@/api/modules'
-import { useResourceThumbs } from '@/v2/features/assets/useResourceThumbs'
 import { CANVAS_API_KEY } from './context'
 import { resolveMediaSlots, type InputWire, type Slot } from './mediaSlots'
+import { getResourceMetaCached, getThumbObjectUrlCached } from './canvasResourceCache'
+import VideoFramePickerModal, { type VideoFrameOverride } from './VideoFramePickerModal.vue'
 
-const props = defineProps<{ nodeId: string; schema: Record<string, any>[]; version: number | null; params: Record<string, any>; loading: boolean; unavailable: boolean }>()
+const props = defineProps<{
+  nodeId: string
+  schema: Record<string, any>[]
+  version: number | null
+  params: Record<string, any>
+  frameOverrides?: Record<string, VideoFrameOverride>
+  loading: boolean
+  unavailable: boolean
+}>()
 const api = inject(CANVAS_API_KEY)!
 const { edges, findNode, updateNodeInternals } = useVueFlow()
-const { thumbs, load: loadThumbs, clear: clearThumbs } = useResourceThumbs()
+const thumbs = ref<Record<number, string>>({})
 const knownTypes = ref<Record<number, string>>({})
 const inputs = computed<InputWire[]>(() => {
   const result: InputWire[] = []
@@ -30,7 +38,7 @@ watch(() => [...new Set(inputs.value.filter(w => !w.mediaType && w.resourceId > 
   onCleanup(() => { active = false })
   if (!missing) return
   const found = await Promise.all(missing.split(',').map(async id => {
-    try { return [id, (await resourceApi.get(Number(id))).media_type] }
+    try { return [id, (await getResourceMetaCached(Number(id))).media_type] }
     catch { return [id, 'unavailable'] }
   }))
   if (active) knownTypes.value = { ...knownTypes.value, ...Object.fromEntries(found) }
@@ -38,10 +46,18 @@ watch(() => [...new Set(inputs.value.filter(w => !w.mediaType && w.resourceId > 
 
 const resolved = computed(() => resolveMediaSlots(props.schema, Number(props.version), inputs.value, props.params))
 const slots = computed(() => resolved.value.slots)
-const previewItems = computed(() => slots.value.flatMap(s => s.values.map(id => ({ id, media_type: s.spec.type }))))
-watch(() => previewItems.value.map(i => i.id + ':' + i.media_type).join(','), () => {
-  clearThumbs()
-  void loadThumbs(previewItems.value)
+const previewItems = computed(() => slots.value.flatMap(s => s.values.map(id => ({ id, media_type: s.tailSourceIds.has(id) ? 'video' : s.spec.type }))))
+watch(() => previewItems.value.map(i => i.id + ':' + i.media_type).join(','), async (_, __, onCleanup) => {
+  let active = true
+  onCleanup(() => { active = false })
+  const missingIds = [...new Set(previewItems.value.filter(i => (i.media_type === 'image' || i.media_type === 'video') && !thumbs.value[i.id]).map(i => i.id))]
+  if (!missingIds.length) return
+  await Promise.all(missingIds.map(async (id) => {
+    try {
+      const url = await getThumbObjectUrlCached(id)
+      if (active) thumbs.value = { ...thumbs.value, [id]: url }
+    } catch { /* 缩略图可选 */ }
+  }))
 }, { immediate: true })
 watch(() => slots.value.map(s => s.port).concat(resolved.value.orphanPorts).join(','), async () => {
   await nextTick()
@@ -69,9 +85,61 @@ function swap() {
 function accepts(slot: Slot, connection: Connection) {
   const source = findNode(connection.source)?.data?.canvas
   const kind = source?.payload.media_type || knownTypes.value[Number(source?.payload.resource_id)]
-  return source?.kind === 'content' && Number(source.payload.resource_id) > 0 && (!kind || kind === slot.spec.type)
+  return source?.kind === 'content' && Number(source.payload.resource_id) > 0 && (!kind || kind === slot.spec.type || (slot.spec.type === 'image' && kind === 'video'))
 }
 const typeLabel = { image: '图片', video: '视频', audio: '音频' } as const
+
+const framePicker = ref<{
+  open: boolean
+  port: string
+  slotLabel: string
+  resourceId: number | null
+  mode: 'tail' | 'first' | 'time'
+  timeMs: number
+}>({
+  open: false,
+  port: '',
+  slotLabel: '',
+  resourceId: null,
+  mode: 'tail',
+  timeMs: 0,
+})
+
+function overrideKey(port: string, resourceId: number) {
+  return `${port}:${resourceId}`
+}
+
+function frameBadgeLabel(port: string, resourceId: number): string {
+  const cfg = props.frameOverrides?.[overrideKey(port, resourceId)]
+  if (cfg?.mode === 'first') return '首帧'
+  if (cfg?.mode === 'time') return `${(Number(cfg.time_ms || 0) / 1000).toFixed(1)}s帧`
+  return '尾帧'
+}
+
+function openFramePicker(slot: Slot, resourceId: number) {
+  if (api.readOnly) return
+  const cfg = props.frameOverrides?.[overrideKey(slot.port, resourceId)]
+  framePicker.value = {
+    open: true,
+    port: slot.port,
+    slotLabel: slot.spec.label || slot.spec.key,
+    resourceId,
+    mode: cfg?.mode || 'tail',
+    timeMs: Number(cfg?.time_ms || 0),
+  }
+}
+
+function onFramePickerConfirm(cfg: VideoFrameOverride) {
+  if (!framePicker.value.resourceId || !framePicker.value.port) return
+  const key = overrideKey(framePicker.value.port, framePicker.value.resourceId)
+  const next = { ...(props.frameOverrides || {}) }
+  if (cfg.mode === 'tail') {
+    delete next[key]
+  } else {
+    next[key] = cfg
+  }
+  api.updatePayload(props.nodeId, { video_frame_overrides: next })
+}
 </script>
 
 <template>
@@ -85,8 +153,19 @@ const typeLabel = { image: '图片', video: '视频', audio: '音频' } as const
         <span class="slot-name">{{ s.spec.label || s.spec.key }}</span>
         <span v-if="!s.values.length" class="slot-empty">接入{{ typeLabel[s.spec.type] }}</span>
         <span v-else class="sources">
-          <span v-for="(id, i) in s.values" :key="i" class="source" :title="'素材 #' + id">
+          <span v-for="(id, i) in s.values" :key="i" class="source" :title="s.tailSourceIds.has(id) ? '视频素材 #' + id + ' · 点击可切换首帧/尾帧/指定帧' : '素材 #' + id">
             <img v-if="thumbs[id]" :src="thumbs[id]" alt="" />#{{ id }}
+            <button
+              v-if="s.tailSourceIds.has(id)"
+              type="button"
+              class="tail-chip nodrag"
+              :disabled="api.readOnly"
+              title="点击选择使用首帧、尾帧或某一帧"
+              @mousedown.stop
+              @click.stop="openFramePicker(s, id)"
+            >
+              🎬 {{ frameBadgeLabel(s.port, id) }}<template v-if="!api.readOnly"> ▾</template>
+            </button>
           </span>
           <small v-if="!s.explicit">{{ s.wires.length ? '自动匹配' : '已存参数' }}</small>
         </span>
@@ -101,6 +180,15 @@ const typeLabel = { image: '图片', video: '视频', audio: '音频' } as const
       交换{{ framePair[0].spec.label || framePair[0].spec.key }}与{{ framePair[1].spec.label || framePair[1].spec.key }}
     </button>
   </section>
+  <VideoFramePickerModal
+    :open="framePicker.open"
+    :resource-id="framePicker.resourceId"
+    :slot-label="framePicker.slotLabel"
+    :initial-mode="framePicker.mode"
+    :initial-time-ms="framePicker.timeMs"
+    @close="framePicker.open = false"
+    @confirm="onFramePickerConfirm"
+  />
 </template>
 
 <style scoped>
@@ -112,6 +200,8 @@ const typeLabel = { image: '图片', video: '视频', audio: '音频' } as const
 .sources, .source { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 3px; }
 .source img { width: 25px; height: 22px; object-fit: contain; }
 .source, .slot-empty, .sources small { color: var(--ws-text-muted); font-size: 10px; }
+.tail-chip { font-style: normal; padding: 1px 5px; border-radius: 999px; font-size: 9px; font-weight: 700; color: #fde68a; background: color-mix(in srgb, #f59e0b 20%, transparent); border: 1px solid color-mix(in srgb, #f59e0b 45%, transparent); cursor: pointer; }
+.tail-chip:hover:not(:disabled) { background: #f59e0b; color: #111827; }
 .swap { justify-self: end; padding: 3px 6px; background: var(--ws-surface-soft); border: 1px solid var(--ws-border); border-radius: 4px; color: var(--ws-text); font-size: 10px; cursor: pointer; }
 .slot-error { color: var(--ws-danger); }
 </style>

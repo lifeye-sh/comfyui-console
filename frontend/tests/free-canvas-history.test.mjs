@@ -153,3 +153,33 @@ test('group moves, connections and resizing share a timeline across save, reload
     delete globalThis.sessionStorage
   }
 })
+
+
+test('workflow change replays parameters and ports together across saved history', () => {
+  const saved = new Map()
+  globalThis.sessionStorage = { getItem: k => saved.get(k), setItem: (k,v) => saved.set(k,v) }
+  const nodes=ref([node('1','source'),node('2','generator')])
+  const before={workflow_version_id:10,params:{steps:28}}
+  const after={workflow_version_id:20,params:{steps:28,guidance:4}}
+  nodes.value[1].data.canvas.payload={...nodes.value[1].data.canvas.payload,...before}
+  const edges=ref([{id:'old',source:'1',target:'2',sourceHandle:'out',targetHandle:'wf:10:0'}])
+  const scope=effectScope()
+  let count=1
+  const setup=()=>useCanvasHistory(()=>1,()=>nodes.value,()=>edges.value,
+    (remove,add)=>{edges.value=[...edges.value.filter(e=>!remove.includes(e.id)),...add.map(e=>({...e,id:String(++count)}))]},
+    ()=>{},()=>{},n=>n.id,
+    (id,patch)=>Object.assign(nodes.value.find(n=>n.id===id).data.canvas.payload,patch))
+  try {
+    let history=scope.run(setup)
+    assert.equal(history.replaceEdges(['old'],[{source:'1',target:'2',sourceHandle:'out',targetHandle:'wf:20:2'}],
+      '切换工作流',{id:'2',before,after}),true)
+    assert.equal(nodes.value[1].data.canvas.payload.workflow_version_id,20)
+    history=scope.run(setup)
+    assert.equal(history.replay('undo'),true)
+    assert.equal(edges.value[0].targetHandle,'wf:10:0')
+    assert.deepEqual(nodes.value[1].data.canvas.payload.params,{steps:28})
+    assert.equal(history.replay('redo'),true)
+    assert.equal(edges.value[0].targetHandle,'wf:20:2')
+    assert.equal(nodes.value[1].data.canvas.payload.workflow_version_id,20)
+  } finally {scope.stop();delete globalThis.sessionStorage}
+})

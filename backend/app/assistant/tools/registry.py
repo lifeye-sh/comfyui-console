@@ -8,12 +8,13 @@
 from __future__ import annotations
 
 import logging
+from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from sqlalchemy.orm import Session
 
-from app.assistant.tools import danger, generation, query
+from app.assistant.tools import canvas, danger, generation, global_assets, query, timeline
 
 logger = logging.getLogger(__name__)
 
@@ -194,6 +195,51 @@ L0_TOOLS: dict[str, ToolSpec] = {
             "required": ["type_id"],
         },
     ),
+    "get_canvas_state": ToolSpec(
+        name="get_canvas_state",
+        description="读取自由画布当前节点、连线、提示词与失败报错（用于画布顾问分析、排障或编排前侦察）。",
+        handler=canvas.get_canvas_state,
+        args_schema={
+            "type": "object",
+            "properties": {"board_id": {"type": "integer", "description": "可选，不传则读取最近更新的画布"}},
+        },
+    ),
+    "get_timeline_state": ToolSpec(
+        name="get_timeline_state",
+        description="读取当前自由画布激活剪辑时间轴的所有视频/图片片段、起止时间、转场、变速倒放、音轨、字幕与渲染状态。",
+        handler=timeline.get_timeline_state,
+        args_schema={
+            "type": "object",
+            "properties": {
+                "board_id": {"type": "integer", "description": "可选，不传读最近画布"},
+                "timeline_id": {"type": "integer", "description": "可选，不传读默认时间轴"},
+            },
+        },
+    ),
+    "list_global_assets": ToolSpec(
+        name="list_global_assets",
+        description="检索全站共享的角色库与场景道具库（支持按 character/scene_prop/scene/prop、关键词 q 或标签 tag 筛选）。",
+        handler=global_assets.list_global_assets,
+        args_schema={
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["character", "scene_prop", "scene", "prop"]},
+                "q": {"type": "string", "description": "名称、别名或描述关键词"},
+                "tag": {"type": "string", "description": "标签筛选"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 30},
+            },
+        },
+    ),
+    "get_global_asset": ToolSpec(
+        name="get_global_asset",
+        description="查看全站资产库中指定角色/场景/道具的完整档案、造型变体与历史版本。",
+        handler=global_assets.get_global_asset,
+        args_schema={
+            "type": "object",
+            "properties": {"asset_id": {"type": "integer"}},
+            "required": ["asset_id"],
+        },
+    ),
 }
 
 
@@ -224,6 +270,231 @@ L1_TOOLS: dict[str, ToolSpec] = {
                 "workflow_version_id": {"type": "integer", "description": "显式工作流版本，可省"},
             },
             "required": ["code"],
+        },
+    ),
+    "canvas_add_assets": ToolSpec(
+        name="canvas_add_assets",
+        description="在当前自由画布添加素材库图片/视频节点（前端桥接直接生效，支持 Ctrl+Z 撤销）。",
+        handler=canvas.canvas_add_assets,
+        args_schema={
+            "type": "object",
+            "properties": {
+                "board_id": {"type": "integer"},
+                "resource_ids": {"type": "array", "items": {"type": "integer"}},
+            },
+            "required": ["resource_ids"],
+        },
+    ),
+    "canvas_upsert_nodes": ToolSpec(
+        name="canvas_upsert_nodes",
+        description="在当前自由画布新增或修改节点（如润色选中节点的提示词、新建便签或生成节点；前端桥接直接生效且可撤销）。",
+        handler=canvas.canvas_upsert_nodes,
+        args_schema={
+            "type": "object",
+            "properties": {
+                "board_id": {"type": "integer"},
+                "label": {"type": "string", "description": "本次变更在历史记录中显示的标题"},
+                "nodes": {"type": "array", "items": {"type": "object"}},
+            },
+            "required": ["nodes"],
+        },
+    ),
+    "canvas_connect_nodes": ToolSpec(
+        name="canvas_connect_nodes",
+        description="在当前自由画布建立节点连线（前端桥接直接生效且可撤销）。",
+        handler=canvas.canvas_connect_nodes,
+        args_schema={
+            "type": "object",
+            "properties": {
+                "board_id": {"type": "integer"},
+                "edges": {"type": "array", "items": {"type": "object"}},
+            },
+            "required": ["edges"],
+        },
+    ),
+    "canvas_layout_nodes": ToolSpec(
+        name="canvas_layout_nodes",
+        description="整理当前自由画布节点排版（align_left/align_top/distribute_h/distribute_v/auto_grid；前端桥接可撤销）。",
+        handler=canvas.canvas_layout_nodes,
+        args_schema={
+            "type": "object",
+            "properties": {
+                "board_id": {"type": "integer"},
+                "mode": {"type": "string", "enum": ["align_left", "align_top", "distribute_h", "distribute_v", "auto_grid"]},
+                "node_ids": {"type": "array", "items": {"type": "integer"}},
+            },
+        },
+    ),
+    "canvas_build_pipeline": ToolSpec(
+        name="canvas_build_pipeline",
+        description="在当前自由画布一键铺设多步子图（如文生图→图生视频多个节点及连线，作为单条可撤销历史记录）。",
+        handler=canvas.canvas_build_pipeline,
+        args_schema={
+            "type": "object",
+            "properties": {
+                "board_id": {"type": "integer"},
+                "label": {"type": "string"},
+                "nodes": {"type": "array", "items": {"type": "object"}},
+                "edges": {"type": "array", "items": {"type": "object"}},
+            },
+            "required": ["nodes"],
+        },
+    ),
+    "upsert_global_asset": ToolSpec(
+        name="upsert_global_asset",
+        description="在全站共享角色库或场景道具库创建或更新条目（支持设定外貌/场景提示词、主参考图及追加造型变体）。",
+        handler=global_assets.upsert_global_asset,
+        args_schema={
+            "type": "object",
+            "properties": {
+                "asset_id": {"type": "integer", "description": "传入则更新已有资产；省略则新建"},
+                "kind": {"type": "string", "enum": ["character", "scene", "prop"]},
+                "name": {"type": "string"},
+                "aliases": {"type": "array", "items": {"type": "string"}},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "prompt_snippet": {"type": "string"},
+                "negative_prompt": {"type": "string"},
+                "primary_resource_id": {"type": "integer"},
+                "reference_resource_ids": {"type": "array", "items": {"type": "integer"}},
+                "variant_name": {"type": "string", "description": "可选，同步追加的造型/状态变体名称"},
+                "variant_prompt": {"type": "string"},
+                "variant_resource_id": {"type": "integer"},
+            },
+        },
+    ),
+    "canvas_place_global_assets": ToolSpec(
+        name="canvas_place_global_assets",
+        description="把全站角色/场景/道具投放至当前自由画布；若指定 target_generator_node_id，会自动连入空闲参考图槽位并注入提示词（支持撤销）。",
+        handler=global_assets.canvas_place_global_assets,
+        args_schema={
+            "type": "object",
+            "properties": {
+                "board_id": {"type": "integer"},
+                "asset_ids": {"type": "array", "items": {"type": "integer"}, "description": "简化写法：资产 ID 列表"},
+                "asset_items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "asset_id": {"type": "integer"},
+                            "variant_id": {"type": "integer"},
+                        },
+                        "required": ["asset_id"],
+                    },
+                },
+                "target_generator_node_id": {"type": "integer", "description": "可选，目标生成节点 ID"},
+                "inject_prompt": {"type": "boolean", "default": True},
+            },
+        },
+    ),
+    "canvas_run_nodes": ToolSpec(
+        name="canvas_run_nodes",
+        description="运行自由画布中的生成节点（消耗算力，会产出确认卡等待用户批准）。",
+        handler=canvas.canvas_run_nodes,
+        args_schema={
+            "type": "object",
+            "properties": {
+                "board_id": {"type": "integer"},
+                "node_ids": {"type": "array", "items": {"type": "integer"}},
+            },
+            "required": ["board_id", "node_ids"],
+        },
+    ),
+    "canvas_delete_nodes": ToolSpec(
+        name="canvas_delete_nodes",
+        description="删除自由画布中的指定节点（破坏性操作，会产出确认卡等待用户批准）。",
+        handler=canvas.canvas_delete_nodes,
+        args_schema={
+            "type": "object",
+            "properties": {
+                "board_id": {"type": "integer"},
+                "node_ids": {"type": "array", "items": {"type": "integer"}},
+            },
+            "required": ["board_id", "node_ids"],
+        },
+    ),
+    "timeline_add_clips": ToolSpec(
+        name="timeline_add_clips",
+        description="将画布媒体节点或素材库资源加入时间轴主画面轨或音轨（前端桥接执行，支持 Ctrl+Z 撤销）。",
+        handler=timeline.timeline_add_clips,
+        args_schema={
+            "type": "object",
+            "properties": {
+                "board_id": {"type": "integer"},
+                "node_ids": {"type": "array", "items": {"type": "integer"}, "description": "画布内容节点 ID 列表"},
+                "resource_ids": {"type": "array", "items": {"type": "integer"}, "description": "素材库资源 ID 列表"},
+                "insert_index": {"type": "integer", "description": "可选插入位置（0 起）"},
+                "audio_role": {"type": "string", "enum": ["bgm", "voice", "sfx"]},
+                "start_ms": {"type": "integer", "description": "音频入轨起点毫秒"},
+                "label": {"type": "string"},
+            },
+        },
+    ),
+    "timeline_edit_clips": ToolSpec(
+        name="timeline_edit_clips",
+        description="批量编排时间轴片段：排序(reorder)、裁剪(trim)、分割(split)、删除(remove)、改效果(update: clip_id 或 '*' 批量加转场/变速/倒放/定格/静音/调色/运镜)、画幅设置(set_settings)。前端桥接可撤销。",
+        handler=timeline.timeline_edit_clips,
+        args_schema={
+            "type": "object",
+            "properties": {
+                "board_id": {"type": "integer"},
+                "label": {"type": "string"},
+                "operations": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": "操作对象数组，如 {action:'update', clip_id:'*', transition_out:{type:'crossfade', duration_ms:500}} 或 {action:'reorder', clip_ids:[...]}",
+                },
+            },
+            "required": ["operations"],
+        },
+    ),
+    "timeline_upsert_subtitles": ToolSpec(
+        name="timeline_upsert_subtitles",
+        description="新增、替换或按多行台词自动均分对齐时间轴字幕条（前端桥接执行，支持 Ctrl+Z 撤销）。",
+        handler=timeline.timeline_upsert_subtitles,
+        args_schema={
+            "type": "object",
+            "properties": {
+                "board_id": {"type": "integer"},
+                "label": {"type": "string"},
+                "mode": {"type": "string", "enum": ["upsert", "replace", "append"]},
+                "auto_text": {"type": "string", "description": "多行或整段台词文本，按字数比例铺满时间轴"},
+                "start_ms": {"type": "integer"},
+                "end_ms": {"type": "integer"},
+                "subtitles": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": "精确时间字幕条：{id?, text, start_ms, end_ms, style?}",
+                },
+            },
+        },
+    ),
+    "timeline_clear": ToolSpec(
+        name="timeline_clear",
+        description="清空时间轴主画面/音轨/字幕（破坏性操作，必须生成确认卡等待用户批准）。",
+        handler=timeline.timeline_clear,
+        args_schema={
+            "type": "object",
+            "properties": {
+                "board_id": {"type": "integer"},
+                "timeline_id": {"type": "integer"},
+                "scope": {"type": "string", "enum": ["all", "video", "audio", "subtitles"]},
+            },
+        },
+    ),
+    "timeline_start_render": ToolSpec(
+        name="timeline_start_render",
+        description="提交时间轴后台 FFmpeg 渲染导出 MP4（高开销操作，必须生成确认卡等待用户批准）。",
+        handler=timeline.timeline_start_render,
+        args_schema={
+            "type": "object",
+            "properties": {
+                "board_id": {"type": "integer"},
+                "timeline_id": {"type": "integer"},
+                "resolution_preset": {"type": "string", "enum": ["720p", "1080p", "source"]},
+                "fps": {"type": "integer", "enum": [24, 30]},
+                "write_back_canvas": {"type": "boolean"},
+            },
         },
     ),
 }
@@ -271,17 +542,23 @@ def _plan_tool_placeholder(db: Session, user: Any, args: dict) -> dict:  # noqa:
     return {"ok": False, "code": "plan_unavailable", "message": "计划功能上下文缺失"}
 
 
-_plan_tool_handler: Callable[[Session, Any, dict], dict] | None = None
+_plan_tool_handler_var: ContextVar[Callable[[Session, Any, dict], dict] | None] = ContextVar(
+    "assistant_plan_tool_handler", default=None
+)
 
 
-def set_plan_handler(handler: Callable[[Session, Any, dict], dict]) -> None:
-    """service.run_turn 启动时注入带会话上下文的 plan handler。"""
-    global _plan_tool_handler
-    _plan_tool_handler = handler
+def set_plan_handler(handler: Callable[[Session, Any, dict], dict]) -> Token:
+    """service.run_turn 启动时注入带会话上下文的 plan handler（按请求/协程隔离）。"""
+    return _plan_tool_handler_var.set(handler)
+
+
+def reset_plan_handler(token: Token) -> None:
+    """清理当前上下文的 plan handler，防止泄漏。"""
+    _plan_tool_handler_var.reset(token)
 
 
 def _effective_plan_handler() -> Callable[[Session, Any, dict], dict]:
-    return _plan_tool_handler or _plan_tool_placeholder
+    return _plan_tool_handler_var.get() or _plan_tool_placeholder
 
 
 L2_TOOLS: dict[str, ToolSpec] = {

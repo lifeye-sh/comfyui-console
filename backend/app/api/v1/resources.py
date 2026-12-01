@@ -163,12 +163,23 @@ def generation_info(rid: int, user: CurrentUser, db: DBSession) -> dict:
     }
 
 
+def _can_read_resource(db: DBSession, r: Resource | None, user) -> bool:
+    if not r:
+        return False
+    if r.owner_id == getattr(user, "id", None) or getattr(user, "role", None) == "admin":
+        return True
+    from app.services.global_asset_service import is_resource_shared_in_global_assets
+
+    return is_resource_shared_in_global_assets(db, r.id)
+
+
 @router.get("/{rid}/file")
 def get_file(rid: int, user: CurrentUser, db: DBSession):
     r = resource_service.get(db, rid)
-    # 允许访问软删除资源（回收站预览）；owner 校验仍保留
-    if not r or r.owner_id != user.id and user.role != "admin":
+    # 允许访问软删除资源（回收站预览）及全站共享资产库引用的资源
+    if not _can_read_resource(db, r, user):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "资源不存在")
+    assert r is not None
     storage = get_storage()
     if not storage.exists(r.storage_key):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "资源文件不存在")
@@ -182,9 +193,10 @@ def get_file(rid: int, user: CurrentUser, db: DBSession):
 @router.get("/{rid}/thumb")
 def get_thumb(rid: int, user: CurrentUser, db: DBSession):
     r = resource_service.get(db, rid)
-    # 允许访问软删除资源（回收站预览）；owner 校验仍保留
-    if not r or r.owner_id != user.id and user.role != "admin":
+    # 允许访问软删除资源（回收站预览）及全站共享资产库引用的资源
+    if not _can_read_resource(db, r, user):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "资源不存在")
+    assert r is not None
     if not resource_service.ensure_thumbnail(db, r):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "缩略图不存在")
     storage = get_storage()
@@ -199,8 +211,9 @@ def get_thumb(rid: int, user: CurrentUser, db: DBSession):
 def get_grid_thumb(rid: int, user: CurrentUser, db: DBSession):
     """列表网格专用小缩略图（384px）：比 /thumb（≤1024px）小 ~5 倍，列表页批量加载用。"""
     r = resource_service.get(db, rid)
-    if not r or r.owner_id != user.id and user.role != "admin":
+    if not _can_read_resource(db, r, user):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "资源不存在")
+    assert r is not None
     if not resource_service.ensure_thumbnail(db, r):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "缩略图不存在")
     storage = get_storage()
@@ -242,7 +255,7 @@ def move(rid: int, body: ResourceMoveIn, user: CurrentUser, db: DBSession) -> di
 @router.get("/{rid}", response_model=ResourceOut)
 def get_one(rid: int, user: CurrentUser, db: DBSession) -> ResourceOut:
     r = resource_service.get(db, rid)
-    if not r or r.deleted_at or (r.owner_id is not None and r.owner_id != getattr(user, "id", None)):
+    if not r or r.deleted_at or not _can_read_resource(db, r, user):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "资源不存在")
     resource_service.ensure_media_metadata(db, r)
     return ResourceOut.model_validate(r)

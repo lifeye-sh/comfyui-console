@@ -1,6 +1,9 @@
 // 自由画布上下文：节点组件 ↔ 主视图（FreeCanvasView）的注入契约。
 import type { InjectionKey } from 'vue'
 import type { Connection } from '@vue-flow/core'
+import type { GlobalAssetItem } from '@/api/modules'
+import type { AttachGlobalAssetResult, MentionAttachItem } from './global-assets/mentionPrompt'
+import type { NodeAssetSyncStatus } from './global-assets/useGlobalAssetStore'
 
 export type CanvasKind = 'content' | 'generator' | 'note'
 
@@ -16,6 +19,13 @@ export type CanvasNodeData = {
 /** 节点组件回调主视图的唯一通道（避免组件直接依赖 Pinia/axios）。 */
 export interface CanvasApi {
   readonly readOnly: boolean
+  readonly isPhoneMode: boolean
+  readonly connectSourceId: string | null
+  selectionRank(nodeId: string): number | null
+  timelineRanks(nodeId: string): number[]
+  locateTimelineClipByNode(nodeId: string): void
+  openMobileInspector(nodeId: string): void
+  startTapConnect(nodeId: string): void
   updatePayload(nodeId: string, patch: Record<string, any>, opts?: { silent?: boolean }): void
   resizeNode(nodeId: string, size: { width: number | null; height: number | null },
     move?: { before: { x: number; y: number }; after: { x: number; y: number } }): void
@@ -25,8 +35,21 @@ export interface CanvasApi {
   replaceInputEdges(removeIds: string[], connections: Connection[], label: string): boolean
   runNode(nodeId: string): void
   removeNode(nodeId: string): void
-  /** 视频尾帧图（m05771-1）：截取该视频 content 节点的最后一帧为新图片节点。 */
+  /** 视频首帧/尾帧图：截取该视频 content 节点的首帧或最后一帧为新图片节点。 */
+  extractFirstFrame(nodeId: string): void
   extractTailFrame(nodeId: string): void
+  getGlobalAssetSync(payload: Record<string, any>): NodeAssetSyncStatus | null
+  syncNodeGlobalAsset(nodeId: string): void
+  openGlobalAssetDetail(assetId: number): void
+  openCaptureGlobalAsset(resourceId: number, initialPrompt?: string): void
+  readonly globalAssets: GlobalAssetItem[]
+  readonly globalAssetThumbs: Record<number, string>
+  attachGlobalAssetToGenerator(generatorNodeId: string, assetId: number, variantId?: number | null): Promise<AttachGlobalAssetResult[]> | Promise<void> | void
+  attachGlobalAssetsToGenerator(
+    generatorNodeId: string,
+    items: MentionAttachItem[],
+    opts?: { wire?: boolean },
+  ): Promise<AttachGlobalAssetResult[]>
   /** 只读快照：项目标签列表（LabelPopover 渲染用） */
   labels: { id: number; name: string; color: string }[]
 }

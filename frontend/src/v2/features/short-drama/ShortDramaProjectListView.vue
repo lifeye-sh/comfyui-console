@@ -6,6 +6,7 @@ import GlassCard from '@/v2/components/GlassCard.vue'
 import GlassPanel from '@/v2/components/GlassPanel.vue'
 import StatusBadge from '@/v2/components/StatusBadge.vue'
 import V2Button from '@/v2/components/V2Button.vue'
+import { confirmDialog } from '@/v2/composables/useFeedback'
 
 const router = useRouter()
 const items = ref<ShortDramaProjectSummary[]>([])
@@ -57,7 +58,7 @@ function search() {
 }
 
 async function remove(item: ShortDramaProjectSummary) {
-  if (!window.confirm(`确定删除“${item.name}”吗？项目可以从已删除列表恢复。`)) return
+  if (!(await confirmDialog({ title: '删除项目', message: `确定删除“${item.name}”吗？项目可以从已删除列表恢复。`, confirmText: '删除', tone: 'danger' }))) return
   try { await shortDramaApi.deleteProject(item.id); await load() }
   catch (event: any) { error.value = event.response?.data?.message || '删除失败' }
 }

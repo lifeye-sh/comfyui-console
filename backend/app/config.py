@@ -87,8 +87,8 @@ class Settings(BaseSettings):
     # 认证
     secret_key: str = "change-me-in-production-please-use-a-long-random-secret-key"
     algorithm: str = "HS256"
-    access_token_expire_minutes: int = 60
-    refresh_token_expire_minutes: int = 60 * 24 * 7
+    access_token_expire_minutes: int = 60 * 24 * 30
+    refresh_token_expire_minutes: int = 60 * 24 * 30
 
     # CORS
     cors_origins: list[str] = [

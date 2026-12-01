@@ -46,4 +46,7 @@
   white-space: break-spaces;
   tab-size: 4;
 }
-@media (max-width: 820px) { .v2-grid--2, .v2-grid--3 { grid-template-columns: 1fr; } }
+@media (max-width: 767px) { .v2-grid--2, .v2-grid--3 { grid-template-columns: 1fr; } }
+@media (hover: none) and (pointer: coarse) {
+  .v2-theme button, .v2-theme select { touch-action: manipulation; }
+}

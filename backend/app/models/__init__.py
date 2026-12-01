@@ -18,6 +18,13 @@ from app.models.free_canvas import (
     FreeCanvasLabel,
     FreeCanvasNode,
     FreeCanvasNodeLabel,
+    FreeCanvasTimeline,
+    FreeCanvasTimelineRender,
+)
+from app.models.global_assets import (
+    GlobalAsset,
+    GlobalAssetVariant,
+    GlobalAssetVersion,
 )
 from app.models.production import (
     Batch,
@@ -189,4 +196,9 @@ __all__ = [
     "FreeCanvasEdge",
     "FreeCanvasLabel",
     "FreeCanvasNodeLabel",
+    "FreeCanvasTimeline",
+    "FreeCanvasTimelineRender",
+    "GlobalAsset",
+    "GlobalAssetVariant",
+    "GlobalAssetVersion",
 ]

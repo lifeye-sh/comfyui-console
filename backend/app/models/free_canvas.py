@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import CheckConstraint, ForeignKey, Index, Integer, JSON, String, and_
+from sqlalchemy import Boolean, CheckConstraint, ForeignKey, Index, Integer, JSON, String, Text, and_
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, TimestampMixin
@@ -117,6 +117,56 @@ class FreeCanvasLabel(Base, TimestampMixin):
     nodes: Mapped[List["FreeCanvasNode"]] = relationship(
         secondary="free_canvas_node_labels", back_populates="labels"
     )
+
+
+class FreeCanvasTimeline(Base, TimestampMixin):
+    """画布内剪辑工程（时间轴版本）：一张画布可有多个版本（粗剪/精剪/竖屏）。
+
+    timeline_json 是非破坏性剪辑描述（主画面轨 / 音频轨 / 字幕轨），只引用 resource_id，
+    与画布节点弱耦合（source_node_id 仅用于定位与替换提示）。
+    """
+
+    __tablename__ = "free_canvas_timelines"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    board_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("free_canvas_boards.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    title: Mapped[str] = mapped_column(String(128), nullable=False, default="主时间轴")
+    is_default: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    aspect_ratio: Mapped[str] = mapped_column(String(16), nullable=False, default="16:9")
+    fps: Mapped[int] = mapped_column(Integer, nullable=False, default=30)
+    resolution_preset: Mapped[str] = mapped_column(String(16), nullable=False, default="1080p")
+    timeline_json: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    duration_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    lock_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    deleted_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
+
+
+class FreeCanvasTimelineRender(Base, TimestampMixin):
+    """时间轴导出渲染任务：提交时快照 timeline_json，后台 FFmpeg 渲染，产物入素材库。"""
+
+    __tablename__ = "free_canvas_timeline_renders"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    timeline_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("free_canvas_timelines.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    board_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("free_canvas_boards.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    user_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("users.id"), nullable=True)
+    # queued | running | completed | failed | cancelled
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="queued")
+    progress: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    export_options: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    snapshot_json: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    output_resource_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("resources.id", ondelete="SET NULL"), nullable=True
+    )
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    started_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
+    finished_at: Mapped[Optional[datetime]] = mapped_column(nullable=True)
 
 
 class FreeCanvasNodeLabel(Base, TimestampMixin):

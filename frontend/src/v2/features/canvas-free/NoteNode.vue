@@ -45,6 +45,7 @@ function onInput(ev: Event) {
 <style scoped>
 .note-node {
   box-sizing: border-box;
+  contain: layout style;
   display: flex;
   flex-direction: column;
   width: 170px;

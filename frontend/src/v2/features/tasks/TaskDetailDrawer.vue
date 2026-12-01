@@ -9,6 +9,7 @@ import V2Field from '@/v2/components/V2Field.vue'
 import { formatDate, statusMeta, type GenerationTypeItem, type TaskEvent, type TaskItem, type TaskOutput } from './model'
 import { useTaskOutputThumbs } from './useTaskOutputThumbs'
 import TaskInputMedia from './TaskInputMedia.vue'
+import { toast } from '@/v2/composables/useFeedback'
 import './task-output-thumbnails.css'
 const props=defineProps<{open:boolean;task:TaskItem|null}>();const emit=defineEmits<{close:[];changed:[]}>()
 const detail=ref<TaskItem|null>(null);const events=ref<TaskEvent[]>([]);const outputs=ref<TaskOutput[]>([]);const types=ref<GenerationTypeItem[]>([]);const maintainedOptions=ref<Record<string,{options:Array<{label:string;value:any}>}>>({});const draft=ref<Record<string,any>>({});const loading=ref(false);const executing=ref(false);const preview=ref<TaskOutput|null>(null);const previewOutputs=ref<TaskOutput[]>([]);let draftReady=false;let saveTimer:ReturnType<typeof setTimeout>|null=null
@@ -31,12 +32,12 @@ watch([()=>props.open,()=>props.task?.id],([open],[wasOpen])=>{if(open)void load
 watch(draft,()=>{if(!draftReady)return;if(saveTimer)clearTimeout(saveTimer);saveTimer=setTimeout(saveDraft,200)},{deep:true})
 onMounted(()=>window.addEventListener('beforeunload',saveDraft));onUnmounted(()=>{window.removeEventListener('beforeunload',saveDraft);if(saveTimer)clearTimeout(saveTimer)})
 function parameterSpec(key:string){return taskSchema.value.find(v=>v.key===key)} function label(key:string){return parameterSpec(key)?.label||key} function parameterOptions(key:string){const spec=parameterSpec(key);return spec?.options||maintainedOptions.value[spec?.options_from||'']?.options||[]} function resourceOutput(value:unknown,key:string):TaskOutput|null{const id=Number(typeof value==='object'&&value?Object.values(value as object)[0]:value);if(!id)return null;const type=(taskSchema.value.find(v=>v.key===key)?.type||'image') as TaskOutput['media_type'];return{id,filename:`${label(key)} #${id}`,media_type:type,mime:type==='image'?'image/*':type==='video'?'video/*':'audio/*'}}
-async function execute(){if(!detail.value)return;executing.value=true;try{const created=await taskApi.execute(detail.value.id,draft.value);sessionStorage.removeItem(storageKey(detail.value.id));globalThis.alert(`已创建新任务 #${created.id}`);emit('changed');emit('close')}catch(e:any){globalThis.alert(e.response?.data?.detail||'执行失败')}finally{executing.value=false}}
+async function execute(){if(!detail.value)return;executing.value=true;try{const created=await taskApi.execute(detail.value.id,draft.value);sessionStorage.removeItem(storageKey(detail.value.id));toast.success(`已创建新任务 #${created.id}`);emit('changed');emit('close')}catch(e:any){toast.error(e.response?.data?.detail||'执行失败')}finally{executing.value=false}}
 const savingPromptKey=ref<string|null>(null)
 async function savePromptToLib(key:string){
   if(!detail.value)return
   const text=String(draft.value[key]||'').trim()
-  if(!text){globalThis.alert('提示词内容为空');return}
+  if(!text){toast.warn('提示词内容为空');return}
   const isNegative=key.toLowerCase().includes('negative')
   savingPromptKey.value=key
   try{
@@ -48,8 +49,8 @@ async function savePromptToLib(key:string){
     if(!cat)cat=await promptApi.createCategory(categoryName) as any
     const name=text.slice(0,20)+(text.length>20?'…':'')
     await promptApi.create({name,content:isNegative?'':text,negative_content:isNegative?text:'',category_id:cat.id,remark:`从任务 #${detail.value.id} 添加`,tags:[]})
-    globalThis.alert(`已存入提示词库「${categoryName}」`)
-  }catch(e:any){globalThis.alert(typeof e==='string'?e:(e?.response?.data?.detail?String(e.response.data.detail):e?.message?String(e.message):'保存失败'))}
+    toast.success(`已存入提示词库「${categoryName}」`)
+  }catch(e:any){toast.error(typeof e==='string'?e:(e?.response?.data?.detail?String(e.response.data.detail):e?.message?String(e.message):'保存失败'))}
   finally{savingPromptKey.value=null}
 }
 </script>

@@ -8,6 +8,7 @@ import StatusBadge from '@/v2/components/StatusBadge.vue'
 import V2Button from '@/v2/components/V2Button.vue'
 import type { ResourceItem } from '@/v2/features/assets/model'
 import type { TaskOutput } from '@/v2/features/tasks/model'
+import { confirmDialog } from '@/v2/composables/useFeedback'
 
 type ViewMode='cards'|'table'|'board';type MediaField='first_frame_resource_id'|'last_frame_resource_id'|'pose_resource_id'|'reference_video_resource_id'|'reference_audio_resource_id'|'reference_resource_ids'
 const route=useRoute();const router=useRouter();const projectId=computed(()=>Number(route.params.id));const data=ref<Storyboard|null>(null);const world=ref<WorldOverview>({characters:[],locations:[],props:[],relationships:[]})
@@ -30,7 +31,7 @@ function body(){if(!draft.value)return{};const keys=['purpose','visual_descripti
 async function save(){if(!draft.value)return;working.value=true;try{const item=await shortDramaApi.updateShot(projectId.value,draft.value.id,{...body(),lock_version:draft.value.lock_version});notice.value='镜头已保存';dirty.value=false;await load();editShot(item)}catch(event:any){error.value=message(event,'镜头保存失败')}finally{working.value=false}}
 async function copy(shot:DramaShot){await shortDramaApi.copyShot(projectId.value,shot.id);await load()}
 async function split(shot:DramaShot){await shortDramaApi.splitShot(projectId.value,shot.id,.5);await load()}
-async function remove(shot:DramaShot){if(!window.confirm(`删除镜头 ${shot.shot_no}？`))return;await shortDramaApi.deleteShot(projectId.value,shot.id);selectedShotId.value=null;draft.value=null;await load()}
+async function remove(shot:DramaShot){if(!(await confirmDialog({title:'删除镜头',message:`删除镜头 ${shot.shot_no}？`,confirmText:'删除',tone:'danger'})))return;await shortDramaApi.deleteShot(projectId.value,shot.id);selectedShotId.value=null;draft.value=null;await load()}
 function toggle(id:number){const next=new Set(selected.value);next.has(id)?next.delete(id):next.add(id);selected.value=next}
 async function merge(){if(selected.value.size<2)return;await shortDramaApi.mergeShots(projectId.value,[...selected.value]);selected.value=new Set();await load()}
 async function bulk(status?:'draft'|'ready'){if(!selected.value.size)return;const durationText=status?null:window.prompt('统一时长（秒）','3');if(!status&&!durationText)return;await shortDramaApi.bulkPatchShots(projectId.value,{shot_ids:[...selected.value],...(status?{status}:{duration:Number(durationText)})});selected.value=new Set();await load()}

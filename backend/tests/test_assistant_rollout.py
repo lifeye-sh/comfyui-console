@@ -68,11 +68,11 @@ def test_enabled_l0_registers_only_l0_tools(monkeypatch):
         assert "draft_plan" not in names  # L2 编排不可见
         assert "cancel_tasks" not in names  # L3 高危不可见
         assert "get_workspace_overview" in names
-        # admin l0 = L0 全量(16) + admin_only 只读(5) = 21
-        assert len(names) == 21
-        # 普通用户 l0 = L0 去掉 admin_only 2 个 = 14
+        # admin l0 = L0 全量(20，含 get_canvas_state 与全局资产只读工具) + admin_only 只读(5) = 25
+        assert len(names) == 25
+        # 普通用户 l0 = L0 去掉 admin_only 2 个 = 18
         user_specs = registry.tool_specs_for_role("user", tools_level="l0")
-        assert len({s.name for s in user_specs}) == 14
+        assert len({s.name for s in user_specs}) == 18
     finally:
         _set(False, "l1")
 

@@ -16,15 +16,13 @@ const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
 const collapsed = ref(localStorage.getItem('v2-sidebar-collapsed') === 'true')
-const expanded = ref(new Set(['drama', 'creation', 'creation-image', 'tasks', 'assets']))
+const expanded = ref(new Set(['creation', 'creation-image', 'tasks', 'assets']))
 const generationMenu = ref<Partial<GenerationMenu>>({})
 const mobileGenerationOpen = ref(false)
+const mobileMoreOpen = ref(false)
 const profileOpen = ref(false)
-const dramaWorkspace = computed(() =>
-  /^\/v2\/drama\/projects\/\d+\/episodes\/\d+\/(script|manifest|spatial|director|quality)$/.test(route.path)
-  || /^\/v2\/drama\/projects\/\d+\/(assets|storyboard|production)$/.test(route.path)
-  || /^\/v2\/canvas(\/\d+)?$/.test(route.path),
-)
+const isCanvasRoute = computed(() => /^\/v2\/canvas(\/\d+)?$/.test(route.path))
+const dramaWorkspace = computed(() => isCanvasRoute.value)
 
 const menu = computed(() => filterV2Menu(buildV2Menu(generationMenu.value), auth.user?.role))
 const generationItems = computed(() => menu.value.find((item) => item.key === 'creation')?.children || [])
@@ -93,43 +91,95 @@ function logout() { disconnectWs(); auth.logout(); router.push('/login') }
       <header class="topbar">
         <div><small>COMFYUI CONSOLE / V2</small><strong>{{ currentLabel }}</strong></div>
         <div class="top-actions">
-          <V2Button variant="ghost" @click="router.push('/v2/design-system')">组件规范</V2Button>
-          <V2Button variant="ghost" @click="backToV1">切换旧版</V2Button>
           <button class="avatar-button" :aria-expanded="profileOpen" aria-label="打开用户菜单" @click="profileOpen = !profileOpen">{{ auth.user?.username?.slice(0, 1)?.toUpperCase() || 'U' }}</button>
-          <div v-if="profileOpen" class="profile-menu"><strong>{{ auth.user?.username }}</strong><small>{{ auth.user?.role === 'admin' ? '管理员' : '普通用户' }}</small><button @click="logout">退出登录</button></div>
+          <div v-if="profileOpen" class="profile-menu">
+            <strong>{{ auth.user?.username }}</strong>
+            <small>{{ auth.user?.role === 'admin' ? '管理员' : '普通用户' }}</small>
+            <button @click="router.push('/v2/design-system'); profileOpen = false">组件规范</button>
+            <button @click="backToV1">切换旧版</button>
+            <button @click="logout">退出登录</button>
+          </div>
         </div>
       </header>
       <main class="content"><RouterView /></main>
     </section>
 
-    <header class="mobile-header"><div><small>COMFY CONSOLE V2</small><strong>{{ currentLabel }}</strong></div><button class="avatar-button" @click="profileOpen = !profileOpen">{{ auth.user?.username?.slice(0, 1)?.toUpperCase() || 'U' }}</button></header>
+    <header class="mobile-header"><div><small>COMFY CONSOLE V2</small><strong>{{ currentLabel }}</strong></div><button class="avatar-button" aria-label="打开更多菜单" @click="mobileMoreOpen = true">{{ auth.user?.username?.slice(0, 1)?.toUpperCase() || 'U' }}</button></header>
     <nav class="mobile-tabs" aria-label="移动端主导航">
       <button :class="{ active: route.path === '/v2' }" @click="router.push('/v2')"><span><StudioIcon name="overview"/></span>概览</button>
-      <button @click="mobileGenerationOpen = true"><span><StudioIcon name="creation"/></span>生成</button>
-      <button :class="{ active: route.path.startsWith('/v2/tasks') }" @click="router.push('/v2/tasks')"><span><StudioIcon name="tasks"/></span>任务</button>
+      <button :class="{ active: route.path.startsWith('/v2/generate') || isCanvasRoute }" @click="mobileGenerationOpen = true"><span><StudioIcon name="creation"/></span>创作</button>
+      <button :class="{ active: route.path.startsWith('/v2/tasks') || route.path.startsWith('/v2/batches') }" @click="router.push('/v2/tasks')"><span><StudioIcon name="tasks"/></span>任务</button>
       <button :class="{ active: route.path.startsWith('/v2/assets') }" @click="router.push('/v2/assets')"><span><StudioIcon name="assets"/></span>素材</button>
-      <button :class="{ active: profileOpen }" @click="profileOpen = !profileOpen"><span><StudioIcon name="circle"/></span>我的</button>
+      <button :class="{ active: mobileMoreOpen }" @click="mobileMoreOpen = true"><span><StudioIcon name="circle"/></span>更多</button>
     </nav>
-    <div v-if="profileOpen" class="mobile-profile"><strong>{{ auth.user?.username }}</strong><span>{{ auth.user?.role === 'admin' ? '管理员' : '普通用户' }}</span><button @click="router.push('/v2/design-system'); profileOpen = false">组件规范</button><button @click="backToV1">切换旧版</button><button @click="logout">退出登录</button></div>
-    <GlassDrawer :open="mobileGenerationOpen" title="选择生成类型" @close="mobileGenerationOpen = false">
-      <div class="generation-list"><section v-for="group in generationItems" :key="group.key"><h3>{{ group.label }}</h3><button v-for="item in group.children||[]" :key="item.key" :disabled="!item.to" @click="navigate(item); mobileGenerationOpen = false"><span><StudioIcon :name="navIcon(group.key)"/></span><div><strong>{{ item.label }}</strong><small>创建新的生成任务</small></div><b><StudioIcon name="chevron"/></b></button></section></div>
+    <GlassDrawer :open="mobileGenerationOpen" title="创作与生成" @close="mobileGenerationOpen = false">
+      <div class="generation-list">
+        <section v-for="group in generationItems" :key="group.key">
+          <template v-if="group.children?.length">
+            <h3>{{ group.label }}</h3>
+            <button v-for="item in group.children" :key="item.key" :disabled="!item.to" @click="navigate(item); mobileGenerationOpen = false">
+              <span><StudioIcon :name="navIcon(group.key)"/></span>
+              <div><strong>{{ item.label }}</strong><small>创建新的生成任务</small></div>
+              <b><StudioIcon name="chevron"/></b>
+            </button>
+          </template>
+          <button v-else-if="group.to" @click="navigate(group); mobileGenerationOpen = false">
+            <span><StudioIcon :name="navIcon(group.key)"/></span>
+            <div><strong>{{ group.label }}</strong><small>进入{{ group.label }}工作台</small></div>
+            <b><StudioIcon name="chevron"/></b>
+          </button>
+        </section>
+      </div>
     </GlassDrawer>
-    <AssistantOrb v-if="isAIAssistantEnabled() && !dramaWorkspace" />
+    <GlassDrawer :open="mobileMoreOpen" title="更多功能" @close="mobileMoreOpen = false">
+      <div class="more-drawer">
+        <div class="more-user">
+          <div>
+            <strong>{{ auth.user?.username }}</strong>
+            <small>{{ auth.user?.role === 'admin' ? '管理员' : '普通用户' }}</small>
+          </div>
+          <V2Button variant="ghost" @click="logout">退出登录</V2Button>
+        </div>
+        <section v-for="section in menu.filter(m => m.children?.length && m.key !== 'creation')" :key="section.key" class="more-section">
+          <h3>{{ section.label }}</h3>
+          <div class="more-grid">
+            <button
+              v-for="item in section.children"
+              :key="item.key"
+              type="button"
+              :class="{ active: item.to === route.path }"
+              @click="navigate(item); mobileMoreOpen = false"
+            >
+              <span>{{ item.label }}</span>
+            </button>
+          </div>
+        </section>
+        <section class="more-section">
+          <h3>外观与版本</h3>
+          <div class="more-grid">
+            <button type="button" @click="router.push('/v2/design-system'); mobileMoreOpen = false"><span>组件规范</span></button>
+            <button type="button" @click="backToV1"><span>切换旧版 (V1)</span></button>
+          </div>
+        </section>
+      </div>
+    </GlassDrawer>
+    <AssistantOrb v-if="isAIAssistantEnabled() && (!dramaWorkspace || isCanvasRoute)" />
   </div>
 </template>
 
 <style scoped>
-.v2-app { min-height:100vh; position:relative; overflow-x:hidden; background:var(--v2-bg); }
+.v2-app { min-height:100dvh; position:relative; overflow-x:hidden; background:var(--v2-bg); }
 .ambient { position:fixed; width:520px; height:520px; border-radius:50%; filter:blur(15px); pointer-events:none; opacity:.22; }.ambient-one { left:-180px; bottom:-220px; background:var(--ws-surface-soft); }.ambient-two { right:-180px; top:-220px; background:var(--ws-surface-soft); }
-.desktop-sidebar { position:fixed; inset:0 auto 0 0; z-index:20; width:var(--v2-sidebar-width); display:flex; flex-direction:column; background:rgba(11,25,48,.76); border-right:1px solid var(--v2-border); backdrop-filter:blur(var(--v2-blur)); transition:width .2s ease; }
+.desktop-sidebar { position:fixed; inset:0 auto 0 0; z-index:20; width:var(--v2-sidebar-width); display:flex; flex-direction:column; background:var(--ws-sidebar); border-right:1px solid var(--v2-border); backdrop-filter:blur(var(--v2-blur)); transition:width .2s ease; }
 .brand { height:var(--v2-topbar-height); padding:0 20px; display:flex; align-items:center; gap:12px; border-bottom:1px solid var(--v2-border); overflow:hidden; }.brand-mark { width:38px; min-width:38px; height:38px; display:grid; place-items:center; font-weight:800; background:var(--ws-surface-soft); border-radius:12px; box-shadow:0 8px 22px rgba(101,119,245,.35); }.brand-copy { display:grid; white-space:nowrap; }.brand-copy strong { font-size:14px; }.brand-copy small,.topbar small,.mobile-header small { color:var(--v2-text-subtle); font-size:10px; letter-spacing:.1em; }
 .side-nav { flex:1; overflow:auto; padding:14px 10px; }.nav-section { margin-bottom:3px; }.nav-item { width:100%; min-height:44px; padding:0 12px; display:flex; align-items:center; gap:12px; color:var(--v2-text-muted); background:transparent; border:1px solid transparent; border-radius:12px; cursor:pointer; text-align:left; }.nav-item:hover,.nav-item.active { color:var(--v2-text); background:var(--v2-surface-soft); border-color:var(--v2-border); }.nav-icon { width:24px; min-width:24px; text-align:center; font-size:18px; }.nav-label { flex:1; white-space:nowrap; }.nav-caret { transition:transform .2s; }.nav-caret.open { transform:rotate(180deg); }.nav-children { margin:3px 0 8px 48px; display:grid; gap:2px; }.nav-children button { min-height:34px; padding:0 10px; color:var(--v2-text-subtle); background:transparent; border:0; border-radius:8px; cursor:pointer; text-align:left; }.nav-children button:hover,.nav-children button.active { color:var(--v2-text); background:var(--v2-surface-soft); }.nav-children button:disabled { cursor:default; }.sidebar-foot { padding:10px; border-top:1px solid var(--v2-border); }
-.app-stage { min-height:100vh; margin-left:var(--v2-sidebar-width); position:relative; transition:margin .2s ease; }.topbar { height:var(--v2-topbar-height); padding:0 24px; display:flex; align-items:center; justify-content:space-between; gap:16px; background:rgba(7,17,31,.58); border-bottom:1px solid var(--v2-border); backdrop-filter:blur(var(--v2-blur)); position:sticky; top:0; z-index:15; }.topbar > div:first-child { display:grid; gap:4px; }.top-actions { display:flex; align-items:center; gap:8px; position:relative; }.avatar-button { width:40px; height:40px; color:var(--ws-text); font-weight:700; background:var(--ws-surface-soft); border:1px solid color-mix(in srgb, var(--ws-border) 20%, transparent); border-radius:12px; cursor:pointer; }.profile-menu { position:absolute; top:50px; right:0; width:190px; padding:16px; display:grid; gap:7px; background:var(--v2-surface-strong); border:1px solid var(--v2-border); border-radius:14px; box-shadow:var(--v2-shadow); backdrop-filter:blur(var(--v2-blur)); }.profile-menu small { color:var(--v2-text-muted); }.profile-menu button,.mobile-profile button { padding:9px 0; color:var(--v2-text-muted); background:transparent; border:0; border-top:1px solid var(--v2-border); cursor:pointer; text-align:left; }.content { padding:clamp(18px,3vw,36px); position:relative; z-index:1; }
+.app-stage { min-height:100dvh; margin-left:var(--v2-sidebar-width); position:relative; transition:margin .2s ease; }.topbar { height:var(--v2-topbar-height); padding:0 24px; display:flex; align-items:center; justify-content:space-between; gap:16px; background:color-mix(in srgb, var(--ws-sidebar) 90%, transparent); border-bottom:1px solid var(--v2-border); backdrop-filter:blur(var(--v2-blur)); position:sticky; top:0; z-index:15; }.topbar > div:first-child { display:grid; gap:4px; }.top-actions { display:flex; align-items:center; gap:8px; position:relative; }.avatar-button { width:40px; height:40px; color:var(--ws-text); font-weight:700; background:var(--ws-surface-soft); border:1px solid color-mix(in srgb, var(--ws-border) 60%, transparent); border-radius:12px; cursor:pointer; }.profile-menu { position:absolute; top:50px; right:0; width:196px; padding:16px; display:grid; gap:7px; background:var(--v2-surface-strong); border:1px solid var(--v2-border); border-radius:14px; box-shadow:var(--v2-shadow); backdrop-filter:blur(var(--v2-blur)); z-index:40; }.profile-menu small { color:var(--v2-text-muted); }.profile-menu button { padding:9px 0; color:var(--v2-text-muted); background:transparent; border:0; border-top:1px solid var(--v2-border); cursor:pointer; text-align:left; }.profile-menu button:hover { color:var(--v2-text); }.content { padding:clamp(18px,3vw,36px); position:relative; z-index:1; }
 .sidebar-collapsed .desktop-sidebar { width:var(--v2-sidebar-collapsed); }.sidebar-collapsed .app-stage { margin-left:var(--v2-sidebar-collapsed); }.sidebar-collapsed .brand-copy,.sidebar-collapsed .nav-label,.sidebar-collapsed .nav-caret { display:none; }.sidebar-collapsed .brand { padding:0 22px; }.sidebar-collapsed .nav-item { justify-content:center; padding:0; }.sidebar-collapsed .sidebar-foot .nav-icon { transform:rotate(180deg); }
-.mobile-header,.mobile-tabs,.mobile-profile { display:none; }.category-button{display:flex!important;align-items:center;gap:7px!important;color:var(--v2-text-muted)!important}.category-button span{width:18px}.category-button i{margin-left:auto;font-style:normal}.nav-grandchildren{margin:0 0 5px 19px;padding-left:10px;display:grid;border-left:1px solid var(--v2-border)}.nav-grandchildren button{min-height:31px!important}.generation-list { display:grid; gap:16px; }.generation-list section{display:grid;gap:8px}.generation-list h3{margin:0;color:var(--v2-text-muted);font-size:13px}.generation-list button { min-height:68px; padding:12px 14px; display:flex; align-items:center; gap:14px; color:var(--v2-text); background:var(--v2-surface-soft); border:1px solid var(--v2-border); border-radius:14px; cursor:pointer; text-align:left; }.generation-list button > span { width:36px; height:36px; display:grid; place-items:center; background:color-mix(in srgb, var(--ws-surface-soft) 13%, transparent); border-radius:10px; }.generation-list button div { flex:1; display:grid; gap:4px; }.generation-list small { color:var(--v2-text-muted); }
+.mobile-header,.mobile-tabs { display:none; }.category-button{display:flex!important;align-items:center;gap:7px!important;color:var(--v2-text-muted)!important}.category-button span{width:18px}.category-button i{margin-left:auto;font-style:normal}.nav-grandchildren{margin:0 0 5px 19px;padding-left:10px;display:grid;border-left:1px solid var(--v2-border)}.nav-grandchildren button{min-height:31px!important}.generation-list { display:grid; gap:16px; }.generation-list section{display:grid;gap:8px}.generation-list h3{margin:0;color:var(--v2-text-muted);font-size:13px}.generation-list button { min-height:64px; padding:12px 14px; display:flex; align-items:center; gap:14px; color:var(--v2-text); background:var(--v2-surface-soft); border:1px solid var(--v2-border); border-radius:14px; cursor:pointer; text-align:left; }.generation-list button > span { width:36px; height:36px; display:grid; place-items:center; background:color-mix(in srgb, var(--ws-selected) 35%, transparent); border-radius:10px; }.generation-list button div { flex:1; display:grid; gap:4px; }.generation-list small { color:var(--v2-text-muted); }
+.more-drawer { display:grid; gap:18px; }.more-user { display:flex; align-items:center; justify-content:space-between; padding:12px 14px; background:var(--v2-surface-soft); border:1px solid var(--v2-border); border-radius:14px; }.more-user div { display:grid; gap:3px; }.more-user small { color:var(--v2-text-muted); font-size:12px; }.more-section { display:grid; gap:8px; }.more-section h3 { margin:0; font-size:12px; color:var(--v2-text-muted); }.more-grid { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:8px; }.more-grid button { min-height:46px; padding:10px 12px; color:var(--v2-text); background:var(--v2-surface-soft); border:1px solid var(--v2-border); border-radius:12px; cursor:pointer; text-align:left; font-size:13px; }.more-grid button.active { border-color:var(--ws-primary); background:var(--ws-selected); color:var(--ws-primary); }
 .drama-workspace>.desktop-sidebar,.drama-workspace>.app-stage>.topbar{display:none}.drama-workspace>.app-stage{margin-left:0}.drama-workspace>.app-stage>.content{padding:0}
-@media (max-width: 760px) {
-  .desktop-sidebar,.topbar { display:none; }.app-stage { margin:0; padding-top:64px; padding-bottom:76px; }.content { padding:16px 14px 24px; }.mobile-header { position:fixed; inset:0 0 auto 0; z-index:30; height:64px; padding:0 14px; display:flex; align-items:center; justify-content:space-between; background:rgba(7,17,31,.82); border-bottom:1px solid var(--v2-border); backdrop-filter:blur(var(--v2-blur)); }.mobile-header > div { display:grid; gap:3px; }.mobile-tabs { position:fixed; inset:auto 8px 8px; z-index:30; height:64px; padding:6px; display:grid; grid-template-columns:repeat(5,1fr); background:var(--ws-surface-soft); border:1px solid var(--v2-border); border-radius:14px; box-shadow:var(--v2-shadow); backdrop-filter:blur(var(--v2-blur)); }.mobile-tabs button { display:grid; place-items:center; gap:1px; color:var(--v2-text-subtle); font-size:10px; background:transparent; border:0; border-radius:12px; cursor:pointer; }.mobile-tabs button span { font-size:18px; }.mobile-tabs button.active { color:var(--v2-text); background:color-mix(in srgb, var(--ws-selected) 14%, transparent); }.mobile-profile { position:fixed; right:14px; bottom:82px; z-index:35; width:210px; padding:16px; display:grid; gap:8px; background:var(--v2-surface-strong); border:1px solid var(--v2-border); border-radius:16px; box-shadow:var(--v2-shadow); backdrop-filter:blur(var(--v2-blur)); }.mobile-profile span { color:var(--v2-text-muted); font-size:12px; }
+@media (max-width: 767px) {
+  .desktop-sidebar,.topbar { display:none; }.app-stage { margin:0; padding-top:calc(60px + var(--safe-top, 0px)); padding-bottom:calc(74px + var(--safe-bottom, 0px)); }.content { padding:14px 14px 22px; }.mobile-header { position:fixed; inset:0 0 auto 0; z-index:30; height:calc(60px + var(--safe-top, 0px)); padding:var(--safe-top, 0px) 14px 0; display:flex; align-items:center; justify-content:space-between; background:color-mix(in srgb, var(--ws-sidebar) 94%, transparent); border-bottom:1px solid var(--v2-border); backdrop-filter:blur(var(--v2-blur)); }.mobile-header > div { display:grid; gap:2px; }.mobile-tabs { position:fixed; inset:auto 8px calc(8px + var(--safe-bottom, 0px)); z-index:30; height:60px; padding:5px; display:grid; grid-template-columns:repeat(5,1fr); background:color-mix(in srgb, var(--ws-surface-strong) 94%, transparent); border:1px solid var(--v2-border-strong); border-radius:14px; box-shadow:var(--v2-shadow); backdrop-filter:blur(var(--v2-blur)); }.mobile-tabs button { display:grid; place-items:center; gap:1px; color:var(--v2-text-subtle); font-size:10px; background:transparent; border:0; border-radius:10px; cursor:pointer; }.mobile-tabs button span { font-size:18px; }.mobile-tabs button.active { color:var(--ws-primary); background:var(--ws-selected); }
   .drama-workspace>.app-stage{padding:0}.drama-workspace>.mobile-header,.drama-workspace>.mobile-tabs{display:none}.drama-workspace>.app-stage>.content{padding:0}
 }
 </style>

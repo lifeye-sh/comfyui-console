@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+import httpx
 from sqlalchemy.orm import Session
 
 from app.comfy.client import ComfyUIClient
@@ -47,6 +48,14 @@ async def probe_node(node: Node) -> dict:
         await client.aclose()
 
 
+def probe_error_message(error: Exception) -> str:
+    if isinstance(error, (httpx.TimeoutException, TimeoutError)):
+        return "连接或响应超时，请检查后端到 ComfyUI 节点的网络及服务状态"
+    if isinstance(error, httpx.ConnectError):
+        return "无法连接 ComfyUI 节点，请检查地址、端口及防火墙"
+    return str(error).strip() or error.__class__.__name__
+
+
 def mark_seen(db: Session, node: Node, status: str = "online") -> None:
     node.status = status
     now = datetime.now(timezone.utc)
@@ -61,6 +70,6 @@ def mark_seen(db: Session, node: Node, status: str = "online") -> None:
 def mark_probe_failed(db: Session, node: Node, error: str, offline_after: int = 3) -> None:
     node.last_probe_at = datetime.now(timezone.utc)
     node.consecutive_failures = (node.consecutive_failures or 0) + 1
-    node.health_error = error[:500]
+    node.health_error = (error.strip() or "节点探测失败，未返回详细原因")[:500]
     node.status = "offline" if node.consecutive_failures >= offline_after else "degraded"
     db.commit()
