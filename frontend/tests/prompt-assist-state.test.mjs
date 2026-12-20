@@ -3,6 +3,7 @@ import test from 'node:test'
 
 import {
   buildPromptAssistPayload,
+  computePopoverPosition,
   inferPromptAssistMode,
   isVideoPromptMode,
   supportsH3Windowing,
@@ -54,4 +55,35 @@ test('buildPromptAssistPayload returns undefined when disabled and defaults vide
     seconds: 8,
     prompt_key: 'prompt',
   })
+})
+
+test('computePopoverPosition uses bottom sheet on mobile and clamps desktop popovers inside viewport', () => {
+  const mobile = computePopoverPosition(
+    { left: 120, right: 154, top: 200, bottom: 232 },
+    { width: 296, height: 240 },
+    { width: 390, height: 844 },
+  )
+  assert.deepEqual(mobile, { mobile: true, left: 0, top: 0, placement: 'sheet' })
+
+  // Desktop left-side button: must clamp left to pad (8px) instead of overflowing negative x
+  const desktopLeft = computePopoverPosition(
+    { left: 110, right: 138, top: 180, bottom: 206 },
+    { width: 296, height: 240 },
+    { width: 1280, height: 800 },
+  )
+  assert.equal(desktopLeft.mobile, false)
+  assert.equal(desktopLeft.left, 8)
+  assert.equal(desktopLeft.top, 212)
+  assert.equal(desktopLeft.placement, 'bottom')
+
+  // Desktop bottom-right button: must flip upward when insufficient space below
+  const desktopBottom = computePopoverPosition(
+    { left: 1200, right: 1228, top: 680, bottom: 706 },
+    { width: 296, height: 240 },
+    { width: 1280, height: 800 },
+  )
+  assert.equal(desktopBottom.mobile, false)
+  assert.equal(desktopBottom.left, 932)
+  assert.equal(desktopBottom.top, 434)
+  assert.equal(desktopBottom.placement, 'top')
 })

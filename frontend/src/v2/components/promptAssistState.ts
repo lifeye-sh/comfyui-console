@@ -146,6 +146,47 @@ export function videoStyleShortLabel(style: VideoPromptStyle): string {
   return VIDEO_STYLE_OPTIONS.find((item) => item.value === style)?.short || 'H3'
 }
 
+export interface PopoverRect {
+  left: number
+  right: number
+  top: number
+  bottom: number
+}
+
+export interface PopoverPlacement {
+  mobile: boolean
+  left: number
+  top: number
+  placement: 'sheet' | 'bottom' | 'top'
+}
+
+export const MOBILE_BREAKPOINT_PX = 767
+
+export function computePopoverPosition(
+  anchor: PopoverRect,
+  pop: { width: number; height: number },
+  viewport: { width: number; height: number },
+  opts: { pad?: number; gap?: number } = {},
+): PopoverPlacement {
+  if (viewport.width <= MOBILE_BREAKPOINT_PX) {
+    return { mobile: true, left: 0, top: 0, placement: 'sheet' }
+  }
+  const pad = opts.pad ?? 8
+  const gap = opts.gap ?? 6
+  const maxLeft = Math.max(pad, viewport.width - pop.width - pad)
+  const preferredLeft = anchor.right - pop.width
+  const left = Math.max(pad, Math.min(preferredLeft, maxLeft))
+
+  const spaceBelow = viewport.height - anchor.bottom - pad
+  const spaceAbove = anchor.top - pad
+  const flipUp = spaceBelow < pop.height + gap && spaceAbove > spaceBelow
+  const rawTop = flipUp ? anchor.top - pop.height - gap : anchor.bottom + gap
+  const maxTop = Math.max(pad, viewport.height - pop.height - pad)
+  const top = Math.max(pad, Math.min(rawTop, maxTop))
+
+  return { mobile: false, left, top, placement: flipUp ? 'top' : 'bottom' }
+}
+
 export function buildPromptAssistPayload(
   prefs: Pick<PromptAssistPrefs, 'autoEnabled' | 'providerId' | 'language' | 'videoStyle' | 'useImages'>,
   opts: {

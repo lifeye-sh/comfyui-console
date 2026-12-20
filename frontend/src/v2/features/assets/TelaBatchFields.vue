@@ -638,7 +638,10 @@ async function onMaskSaved(blob: Blob) {
 }
 .textarea-actions {
   display: flex;
+  align-items: center;
   justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 .core-grid {
   display: grid;
@@ -667,6 +670,9 @@ async function onMaskSaved(blob: Blob) {
   .station-row,
   .core-grid {
     grid-template-columns: 1fr;
+  }
+  .textarea-actions {
+    justify-content: flex-start;
   }
 }
 </style>

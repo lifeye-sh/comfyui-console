@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { http } from '@/api/client'
 import {
   buildPromptAssistPayload,
+  computePopoverPosition,
   ensurePromptAssistModels,
   inferPromptAssistMode,
   isVideoPromptMode,
@@ -73,9 +74,13 @@ const emit = defineEmits<{
 }>()
 
 const rootEl = ref<HTMLElement | null>(null)
+const gearBtnEl = ref<HTMLButtonElement | null>(null)
+const popEl = ref<HTMLElement | null>(null)
 const dialogEl = ref<HTMLDialogElement | null>(null)
 const editorEl = ref<HTMLTextAreaElement | null>(null)
 const settingsOpen = ref(false)
+const popMobile = ref(false)
+const popPos = ref({ left: 0, top: 0 })
 const customMode = ref('t2i')
 
 const effectiveAuto = computed({
@@ -209,25 +214,71 @@ watch(
   },
 )
 
-function onOutsidePointerDown(e: PointerEvent) {
-  if (settingsOpen.value && e.target instanceof Node && !rootEl.value?.contains(e.target)) {
+function updatePopPosition() {
+  if (!settingsOpen.value) return
+  const vw = window.innerWidth
+  const vh = window.innerHeight
+  const rect = gearBtnEl.value?.getBoundingClientRect()
+  const anchor = rect
+    ? { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom }
+    : { left: vw / 2, right: vw / 2, top: vh / 2, bottom: vh / 2 }
+  const width = popEl.value?.offsetWidth || Math.min(288, vw - 16)
+  const height = popEl.value?.offsetHeight || 260
+  const placed = computePopoverPosition(anchor, { width, height }, { width: vw, height: vh })
+  popMobile.value = placed.mobile
+  popPos.value = { left: placed.left, top: placed.top }
+}
+
+function onPopKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && settingsOpen.value) {
+    e.preventDefault()
+    e.stopPropagation()
     settingsOpen.value = false
   }
 }
 
+function onPopScroll(e: Event) {
+  if (!settingsOpen.value || popMobile.value) return
+  if (e.target instanceof Node && popEl.value?.contains(e.target)) return
+  updatePopPosition()
+}
+
+watch(settingsOpen, async (open) => {
+  if (open) {
+    popMobile.value = window.innerWidth <= 767
+    window.addEventListener('resize', updatePopPosition)
+    window.addEventListener('keydown', onPopKeydown, true)
+    window.addEventListener('scroll', onPopScroll, true)
+    await nextTick()
+    updatePopPosition()
+    requestAnimationFrame(() => updatePopPosition())
+  } else {
+    window.removeEventListener('resize', updatePopPosition)
+    window.removeEventListener('keydown', onPopKeydown, true)
+    window.removeEventListener('scroll', onPopScroll, true)
+  }
+})
+
 onMounted(() => {
-  document.addEventListener('pointerdown', onOutsidePointerDown)
   if (effectiveAuto.value && !models.value.length) void loadModels()
 })
 
 onBeforeUnmount(() => {
-  document.removeEventListener('pointerdown', onOutsidePointerDown)
+  window.removeEventListener('resize', updatePopPosition)
+  window.removeEventListener('keydown', onPopKeydown, true)
+  window.removeEventListener('scroll', onPopScroll, true)
   controller.abort()
 })
 
 function toggleSettings() {
   settingsOpen.value = !settingsOpen.value
   if (settingsOpen.value) void loadModels()
+}
+
+function onDialogClick(e: MouseEvent) {
+  if (!busy.value && e.target === dialogEl.value) {
+    dialogEl.value?.close()
+  }
 }
 
 function setProvider(val: number) {
@@ -330,75 +381,101 @@ function restoreUndo() {
 
     <div v-if="!manualOnly" class="pa-gear-wrap">
       <button
+        ref="gearBtnEl"
         type="button"
         class="pa-gear-btn"
         :class="{ on: settingsOpen }"
         :disabled="disabled"
         title="配置 AI 写词模型、语言与视频风格"
         aria-label="AI 写词设置"
+        :aria-expanded="settingsOpen"
         @click="toggleSettings"
       >
         ⚙
       </button>
-
-      <div v-if="settingsOpen" class="pa-pop">
-        <div class="pa-pop-head">
-          <strong>AI 写词设置</strong>
-          <button type="button" @click="settingsOpen = false">×</button>
-        </div>
-
-        <label class="pa-pop-field">
-          <span>写词模型</span>
-          <select
-            :value="sharedPromptAssistPrefs.providerId"
-            @change="setProvider(Number(($event.target as HTMLSelectElement).value))"
-          >
-            <option :value="0">默认启用模型</option>
-            <option v-for="m in models" :key="m.id" :value="m.id">{{ m.name }} · {{ m.model }}</option>
-          </select>
-        </label>
-
-        <div class="pa-pop-field">
-          <span>输出语言</span>
-          <div class="pa-pills">
-            <button
-              v-for="lang in (['中文', 'English'] as PromptAssistLanguage[])"
-              :key="lang"
-              type="button"
-              :class="{ on: sharedPromptAssistPrefs.language === lang }"
-              @click="setLanguage(lang)"
-            >
-              {{ lang }}
-            </button>
-          </div>
-        </div>
-
-        <div v-if="isVideo" class="pa-pop-field">
-          <span>视频提示词风格</span>
-          <div class="pa-pills">
-            <button
-              v-for="opt in VIDEO_STYLE_OPTIONS"
-              :key="opt.value"
-              type="button"
-              :class="{ on: sharedPromptAssistPrefs.videoStyle === opt.value }"
-              :title="opt.desc"
-              @click="setVideoStyle(opt.value)"
-            >
-              {{ opt.short }}
-            </button>
-          </div>
-        </div>
-
-        <label class="pa-pop-check">
-          <input
-            type="checkbox"
-            :checked="sharedPromptAssistPrefs.useImages"
-            @change="setUseImages(($event.target as HTMLInputElement).checked)"
-          />
-          <span>有参考图时自动看图写词</span>
-        </label>
-      </div>
     </div>
+
+    <Teleport to="body">
+      <div
+        v-if="settingsOpen"
+        class="pa-pop-layer v2-theme"
+        :class="{ mobile: popMobile }"
+        @mousedown.stop
+        @pointerdown.stop
+        @click.stop
+      >
+        <div class="pa-pop-scrim" @click="settingsOpen = false" />
+        <div
+          ref="popEl"
+          class="pa-pop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="AI 写词设置"
+          :style="popMobile ? undefined : { left: `${popPos.left}px`, top: `${popPos.top}px` }"
+        >
+          <div v-if="popMobile" class="pa-sheet-handle" />
+          <div class="pa-pop-head">
+            <strong>AI 写词设置</strong>
+            <button type="button" class="pa-pop-close" aria-label="关闭设置" @click="settingsOpen = false">×</button>
+          </div>
+
+          <label class="pa-pop-field">
+            <span>写词模型</span>
+            <select
+              :value="sharedPromptAssistPrefs.providerId"
+              @change="setProvider(Number(($event.target as HTMLSelectElement).value))"
+            >
+              <option :value="0">默认启用模型</option>
+              <option v-for="m in models" :key="m.id" :value="m.id">{{ m.name }} · {{ m.model }}</option>
+            </select>
+          </label>
+
+          <div class="pa-pop-field">
+            <span>输出语言</span>
+            <div class="pa-pills pa-pills-lang">
+              <button
+                v-for="lang in (['中文', 'English'] as PromptAssistLanguage[])"
+                :key="lang"
+                type="button"
+                :class="{ on: sharedPromptAssistPrefs.language === lang }"
+                @click="setLanguage(lang)"
+              >
+                {{ lang }}
+              </button>
+            </div>
+          </div>
+
+          <div v-if="isVideo" class="pa-pop-field">
+            <span>视频提示词风格</span>
+            <div class="pa-pills pa-pills-style">
+              <button
+                v-for="opt in VIDEO_STYLE_OPTIONS"
+                :key="opt.value"
+                type="button"
+                :class="{ on: sharedPromptAssistPrefs.videoStyle === opt.value }"
+                :title="opt.desc"
+                @click="setVideoStyle(opt.value)"
+              >
+                {{ opt.short }}
+              </button>
+            </div>
+          </div>
+
+          <label class="pa-pop-check">
+            <input
+              type="checkbox"
+              :checked="sharedPromptAssistPrefs.useImages"
+              @change="setUseImages(($event.target as HTMLInputElement).checked)"
+            />
+            <span>有参考图时自动看图写词</span>
+          </label>
+
+          <button v-if="popMobile" type="button" class="pa-pop-done" @click="settingsOpen = false">
+            完成
+          </button>
+        </div>
+      </div>
+    </Teleport>
 
     <button
       v-if="undo && String(modelValue || '') === undo.after"
@@ -426,15 +503,17 @@ function restoreUndo() {
         aria-label="AI 写词 / 扩写"
         @keydown.stop
         @pointerdown.stop
-        @click.stop
+        @click.stop="onDialogClick"
         @cancel="busy && $event.preventDefault()"
       >
-        <header>
+        <div class="pa-dialog-handle" />
+        <header class="pa-dialog-head">
           <strong>✦ AI 提示词写词 / 扩写</strong>
-          <button type="button" :disabled="busy" @click="dialogEl?.close()">关闭</button>
+          <button type="button" class="pa-dialog-close" :disabled="busy" @click="dialogEl?.close()">关闭</button>
         </header>
 
-        <fieldset :disabled="busy || loading">
+        <div class="pa-dialog-body">
+          <fieldset :disabled="busy || loading">
           <div class="row">
             <select
               :value="sharedPromptAssistPrefs.providerId"
@@ -532,7 +611,7 @@ function restoreUndo() {
             {{ busy ? '撰写中…' : (result ? '重新' : '') + (withImages ? '看图写词' : '扩写提示词') }}
           </button>
 
-          <div v-if="generated && windowMode && (expected > 1 || segments.length > 1)" class="row">
+          <div v-if="generated && windowMode && (expected > 1 || segments.length > 1)" class="row seg-row">
             <small>实际 {{ segments.length }} / 目标 {{ expected }} 段</small>
             <button
               v-for="(part, index) in segments.slice(0, 40)"
@@ -563,9 +642,10 @@ function restoreUndo() {
           >
             采用到提示词
           </button>
-        </fieldset>
+          </fieldset>
 
-        <p v-if="error" class="err-msg" role="alert">{{ error }}</p>
+          <p v-if="error" class="err-msg" role="alert">{{ error }}</p>
+        </div>
       </dialog>
     </Teleport>
   </div>
@@ -598,7 +678,14 @@ function restoreUndo() {
   background: color-mix(in srgb, var(--ws-primary) 12%, var(--ws-surface-soft));
 }
 .pa-check input {
+  width: 14px;
+  height: 14px;
+  min-height: 0;
+  padding: 0;
   margin: 0;
+  flex-shrink: 0;
+  border: 0;
+  background: transparent;
   accent-color: var(--ws-primary);
   cursor: pointer;
 }
@@ -644,62 +731,96 @@ function restoreUndo() {
   cursor: default;
 }
 
+.pa-pop-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 10200;
+}
+.pa-pop-scrim {
+  position: fixed;
+  inset: 0;
+  background: transparent;
+}
+.pa-pop-layer.mobile .pa-pop-scrim {
+  background: rgba(1, 6, 15, .58);
+  backdrop-filter: blur(4px);
+}
 .pa-pop {
-  position: absolute;
-  top: calc(100% + 6px);
-  right: 0;
-  z-index: 90;
-  width: min(272px, 84vw);
-  padding: 11px;
+  position: fixed;
+  width: min(296px, calc(100vw - 16px));
+  max-height: calc(100dvh - 16px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 12px;
   display: grid;
-  gap: 10px;
+  gap: 11px;
   background: var(--ws-surface-strong);
   border: 1px solid var(--ws-border-strong);
-  border-radius: 11px;
-  box-shadow: 0 14px 36px rgba(0, 0, 0, .55);
+  border-radius: 12px;
+  box-shadow: 0 16px 42px rgba(0, 0, 0, .58);
   color: var(--ws-text);
+  box-sizing: border-box;
+}
+.pa-sheet-handle {
+  width: 40px;
+  height: 4px;
+  margin: 0 auto 2px;
+  border-radius: 999px;
+  background: var(--ws-border-strong);
 }
 .pa-pop-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 12.5px;
+  gap: 8px;
+  font-size: 13px;
 }
-.pa-pop-head button {
-  border: 0;
-  background: transparent;
+.pa-pop-close {
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--ws-border);
+  border-radius: 8px;
+  background: var(--ws-surface-soft);
   color: var(--ws-text-muted);
-  font-size: 15px;
+  font-size: 16px;
+  line-height: 1;
   cursor: pointer;
 }
 .pa-pop-field {
   display: grid;
-  gap: 5px;
-  font-size: 11.5px;
+  gap: 6px;
+  font-size: 12px;
   color: var(--ws-text-muted);
+  min-width: 0;
 }
 .pa-pop-field select {
   width: 100%;
-  padding: 6px 8px;
-  border-radius: 7px;
+  max-width: 100%;
+  min-width: 0;
+  min-height: 34px;
+  padding: 6px 10px;
+  border-radius: 8px;
   border: 1px solid var(--ws-border);
   background: var(--ws-surface-soft);
   color: var(--ws-text);
-  font-size: 12px;
+  font-size: 12.5px;
+  text-overflow: ellipsis;
 }
 .pa-pills {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 6px;
 }
 .pa-pills button {
-  height: 26px;
-  padding: 0 8px;
+  min-height: 28px;
+  padding: 0 10px;
   border-radius: 7px;
   border: 1px solid var(--ws-border);
   background: var(--ws-surface-soft);
   color: var(--ws-text-muted);
-  font-size: 11px;
+  font-size: 11.5px;
   cursor: pointer;
 }
 .pa-pills button.on {
@@ -711,30 +832,132 @@ function restoreUndo() {
 .pa-pop-check {
   display: flex;
   align-items: center;
-  gap: 6px;
-  font-size: 11.5px;
+  gap: 8px;
+  font-size: 12px;
   color: var(--ws-text);
   cursor: pointer;
 }
-.pa-pop-check input { accent-color: var(--ws-primary); }
+.pa-pop-check input {
+  width: 15px;
+  height: 15px;
+  min-height: 0;
+  padding: 0;
+  margin: 0;
+  flex-shrink: 0;
+  accent-color: var(--ws-primary);
+}
+.pa-pop-done {
+  width: 100%;
+  min-height: 42px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--ws-primary);
+  color: var(--ws-on-primary);
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.pa-pop-layer.mobile .pa-pop {
+  inset: auto 0 0 0;
+  left: 0 !important;
+  top: auto !important;
+  width: 100%;
+  max-width: 100vw;
+  max-height: 82dvh;
+  padding: 10px 16px calc(18px + env(safe-area-inset-bottom, 0px));
+  gap: 14px;
+  border-left: 0;
+  border-right: 0;
+  border-bottom: 0;
+  border-radius: 18px 18px 0 0;
+  box-shadow: 0 -18px 44px rgba(0, 0, 0, .55);
+}
+.pa-pop-layer.mobile .pa-pop-head {
+  font-size: 15px;
+}
+.pa-pop-layer.mobile .pa-pop-close {
+  width: 34px;
+  height: 34px;
+  font-size: 18px;
+}
+.pa-pop-layer.mobile .pa-pop-field {
+  font-size: 13px;
+}
+.pa-pop-layer.mobile .pa-pop-field select {
+  min-height: 42px;
+  font-size: 14px;
+}
+.pa-pop-layer.mobile .pa-pills-lang {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.pa-pop-layer.mobile .pa-pills-style {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.pa-pop-layer.mobile .pa-pills button {
+  min-height: 38px;
+  font-size: 13px;
+}
+.pa-pop-layer.mobile .pa-pop-check {
+  min-height: 42px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--ws-border);
+  background: var(--ws-surface-soft);
+  font-size: 13px;
+}
+.pa-pop-layer.mobile .pa-pop-check input {
+  width: 18px;
+  height: 18px;
+}
 
 /* Dialog Modal */
 .pa-dialog {
-  width: min(680px, 94vw);
+  width: min(680px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
   max-height: 88dvh;
   background: var(--ws-surface);
   color: var(--ws-text);
   border: 1px solid var(--ws-border-strong);
   border-radius: 16px;
-  padding: 18px;
+  padding: 0;
   font-size: 13.5px;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+.pa-dialog[open] {
+  display: flex;
+  flex-direction: column;
 }
 .pa-dialog::backdrop { background: rgba(0, 0, 0, .62); backdrop-filter: blur(4px); }
-.pa-dialog header {
+.pa-dialog-handle {
+  display: none;
+  width: 40px;
+  height: 4px;
+  margin: 10px auto 0;
+  border-radius: 999px;
+  background: var(--ws-border-strong);
+  flex-shrink: 0;
+}
+.pa-dialog-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 14px;
+  gap: 10px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--ws-border);
+  flex-shrink: 0;
+}
+.pa-dialog-body {
+  padding: 14px 18px 18px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  flex: 1;
+  min-height: 0;
 }
 .pa-dialog fieldset {
   display: grid;
@@ -749,6 +972,7 @@ function restoreUndo() {
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
+  min-width: 0;
 }
 .pa-dialog select,
 .pa-dialog textarea,
@@ -760,11 +984,17 @@ function restoreUndo() {
   background: var(--ws-surface-soft);
   font: inherit;
   min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.pa-dialog select {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .pa-dialog button { cursor: pointer; }
 .pa-dialog button:disabled { opacity: .5; cursor: default; }
-.pa-dialog .row > select:first-child { flex: 1; }
-.inline-lbl { display: flex; align-items: center; gap: 8px; flex: 1; font-size: 12.5px; color: var(--ws-text-muted); }
+.pa-dialog .row > select:first-child { flex: 1 1 220px; }
+.inline-lbl { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; font-size: 12.5px; color: var(--ws-text-muted); }
 .inline-lbl select { flex: 1; }
 .style-box {
   padding: 10px;
@@ -776,7 +1006,7 @@ function restoreUndo() {
 }
 .style-head { display: grid; gap: 2px; }
 .style-head span { font-size: 12px; font-weight: 600; }
-.style-head small { font-size: 11px; color: var(--ws-text-muted); }
+.style-head small { font-size: 11px; color: var(--ws-text-muted); line-height: 1.45; }
 .style-pills { display: flex; flex-wrap: wrap; gap: 6px; }
 .style-pills button { font-size: 12px; padding: 5px 10px; }
 .style-pills button.on {
@@ -800,7 +1030,15 @@ function restoreUndo() {
   gap: 6px;
   font-size: 12px;
 }
-.img-check input { accent-color: var(--ws-primary); }
+.img-check input {
+  width: 15px;
+  height: 15px;
+  min-height: 0;
+  padding: 0;
+  margin: 0;
+  flex-shrink: 0;
+  accent-color: var(--ws-primary);
+}
 .img-chip {
   padding: 2px 7px;
   border-radius: 999px;
@@ -808,7 +1046,7 @@ function restoreUndo() {
   background: var(--ws-selected);
   color: var(--ws-primary);
 }
-.field-blk { display: grid; gap: 6px; font-size: 12.5px; color: var(--ws-text-muted); }
+.field-blk { display: grid; gap: 6px; font-size: 12.5px; color: var(--ws-text-muted); min-width: 0; }
 .pa-dialog textarea {
   display: block;
   width: 100%;
@@ -825,4 +1063,101 @@ function restoreUndo() {
 .hint, .plan small { color: var(--ws-text-muted); font-size: 11.5px; line-height: 1.5; }
 .pa-dialog [role="alert"] { color: var(--ws-warning); font-size: 12px; }
 .err-msg { margin: 8px 0 0; color: var(--ws-danger); font-size: 12.5px; }
+
+@media (max-width: 767px) {
+  .pa-bar:not(.compact) {
+    gap: 6px;
+  }
+  .pa-bar:not(.compact) .pa-check {
+    min-height: 32px;
+    padding: 4px 10px;
+    font-size: 12px;
+  }
+  .pa-bar:not(.compact) .pa-gear-btn,
+  .pa-bar:not(.compact) .pa-btn {
+    min-height: 32px;
+    height: auto;
+    padding: 4px 10px;
+    font-size: 12px;
+  }
+  .pa-bar:not(.compact) .pa-gear-btn {
+    min-width: 34px;
+    padding: 4px 8px;
+  }
+
+  .pa-dialog {
+    width: 100%;
+    max-width: 100%;
+    max-height: 92dvh;
+    margin: auto 0 0 0;
+    border-radius: 18px 18px 0 0;
+    border-left: 0;
+    border-right: 0;
+    border-bottom: 0;
+  }
+  .pa-dialog-handle {
+    display: block;
+  }
+  .pa-dialog-head {
+    padding: 10px 14px 12px;
+    font-size: 15px;
+  }
+  .pa-dialog-close {
+    min-height: 34px;
+    padding: 4px 12px;
+    font-size: 13px;
+  }
+  .pa-dialog-body {
+    padding: 12px 14px calc(20px + env(safe-area-inset-bottom, 0px));
+  }
+  .pa-dialog .row:not(.seg-row) {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .pa-dialog .row:not(.seg-row) > select,
+  .pa-dialog .row:not(.seg-row) > select:first-child {
+    flex: none;
+    width: 100%;
+    min-height: 40px;
+    font-size: 14px;
+  }
+  .inline-lbl {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 5px;
+  }
+  .inline-lbl select {
+    width: 100%;
+    min-height: 40px;
+    font-size: 14px;
+  }
+  .style-pills {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px;
+  }
+  .style-pills button {
+    min-height: 38px;
+    padding: 6px 8px;
+    font-size: 12.5px;
+    text-align: center;
+  }
+  .pa-dialog textarea {
+    font-size: 16px;
+  }
+  .pa-dialog .primary {
+    min-height: 44px;
+    font-size: 14.5px;
+  }
+  .img-check {
+    padding: 8px 10px;
+    border-radius: 9px;
+    background: var(--ws-bg-elevated);
+    border: 1px solid var(--ws-border);
+  }
+  .img-check input {
+    width: 18px;
+    height: 18px;
+  }
+}
 </style>

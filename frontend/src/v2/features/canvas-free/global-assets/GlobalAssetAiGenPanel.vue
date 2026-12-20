@@ -379,7 +379,7 @@ onUnmounted(stopPoll)
         </label>
       </div>
 
-      <label class="f-col">
+      <div class="f-col">
         <span>生成提示词</span>
         <textarea v-model="promptText" rows="3" />
         <PromptAssistBar
@@ -391,7 +391,7 @@ onUnmounted(stopPoll)
           :disabled="submitting"
           @apply="promptText = $event"
         />
-      </label>
+      </div>
 
       <div class="ag-refs">
         <div class="refs-top">
