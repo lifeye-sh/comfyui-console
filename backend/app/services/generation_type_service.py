@@ -334,9 +334,15 @@ BUILTIN_TYPES = [
     ("image", "i2i_2", "双图生图", 12),
     ("image", "i2i_3", "三图生图", 13),
     ("image", "mixed", "混合生图", 14),
+    ("image", "ref_image", "参考图生图", 15),
+    ("image", "image_inpaint", "图片局部重绘", 16),
+    ("video", "video_inpaint", "视频局部重绘", 28),
+    ("video", "viggle_edit", "Viggle 视频编辑", 29),
+    ("video", "last_frame", "尾帧引导视频", 30),
     ("video", "t2v", "文生视频", 20),
     ("video", "i2v", "图生视频", 21),
     ("video", "start_end", "批量首尾帧", 22),
+    ("video", "multiref", "多参考视频", 27),
     ("video", "reference", "视频参考", 23),
     ("video", "digital_human", "数字人", 24),
     ("video", "motion_transfer", "动作迁移", 25),
@@ -665,9 +671,33 @@ def save_select_options(db: Session, key: str, options: list[dict], default_valu
 
 def menu_tree(db: Session) -> dict:
     """输出菜单结构，options_from 的参数自动填充 settings 里的选项。"""
+    from app.models import GenerationTypeConfigVersion
+    from app.services.generation_type_config_service import build_default_config, build_runtime_workflows
+    from app.services.tela_service import MODES as TELA_MODES
+
+    tela_image_modes = {"ref_image", "image_inpaint", "i2v", "last_frame", "start_end", "multiref"}
+    tela_video_modes = {"multiref", "video_inpaint", "person_replace", "viggle_edit"}
+
+    def _has_param(workflows: list[dict], media: str, single_only: bool = False) -> bool:
+        for wf in workflows:
+            for param in wf.get("parameters") or []:
+                if not isinstance(param, dict):
+                    continue
+                if param.get("type") == media and (not single_only or not param.get("multiple")):
+                    return True
+        return False
+
     select_options = get_all_select_options(db)
     out: dict[str, list[dict]] = {}
     for t in list_types(db, enabled_only=True):
+        version = (
+            db.get(GenerationTypeConfigVersion, t.published_config_version_id)
+            if t.published_config_version_id
+            else None
+        )
+        config = version.config if version else build_default_config(db, t)
+        runtime_workflows = build_runtime_workflows(db, t, config)
+
         param_schema: list = []
         if t.default_workflow_id:
             wf = db.get(Workflow, t.default_workflow_id)
@@ -703,6 +733,14 @@ def menu_tree(db: Session) -> dict:
             "param_schema": resolved,
             "size_options": select_options.get(f"{t.media_type}_size", []),
             "size_default": get_select_default(db, f"{t.media_type}_size"),
+            "workflow_count": len(runtime_workflows),
+            "has_image_workflow": _has_param(runtime_workflows, "image"),
+            "has_single_image_workflow": _has_param(runtime_workflows, "image", single_only=True),
+            "has_video_workflow": _has_param(runtime_workflows, "video"),
+            "has_single_video_workflow": _has_param(runtime_workflows, "video", single_only=True),
+            "tela_mode": t.code if t.code in TELA_MODES else None,
+            "tela_supports_image": t.code in tela_image_modes,
+            "tela_supports_video": t.code in tela_video_modes,
         })
     return out
 

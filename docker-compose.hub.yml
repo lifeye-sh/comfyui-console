@@ -1,0 +1,78 @@
+services:
+  db:
+    image: postgres:18-alpine
+    ports:
+      - "5433:5432"
+    environment:
+      - POSTGRES_USER=comfy
+      - POSTGRES_PASSWORD=comfy
+      - POSTGRES_DB=comfyui_console
+    volumes:
+      - pg-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U comfy -d comfyui_console"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 20s
+    restart: unless-stopped
+
+  pose-gallery:
+    build: ./apps/pose-gallery
+    volumes:
+      - ${POSE_GALLERY_ASSETS:-../ai-pose-gallery-zh}/data:/usr/share/nginx/html/gallery/data:ro
+      - ${POSE_GALLERY_ASSETS:-../ai-pose-gallery-zh}/img:/usr/share/nginx/html/gallery/img:ro
+      - ${POSE_GALLERY_ASSETS:-../ai-pose-gallery-zh}/thumbs:/usr/share/nginx/html/gallery/thumbs:ro
+    restart: unless-stopped
+
+  updater:
+    image: ${COMFY_UPDATER_IMAGE:-cloners/comfyui-console-updater:latest}
+    build:
+      context: ./updater
+      dockerfile: Dockerfile
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./backend/data:/app/data
+    environment:
+      - COMFY_CONSOLE_DATA_DIR=/app/data
+      - COMFY_CONSOLE_UPDATER_TOKEN=${COMFY_UPDATER_TOKEN:-comfy-updater-token-change-me}
+      - COMFY_CONSOLE_BACKEND_HEALTH_URL=http://backend:8000/health
+      - COMFY_CONSOLE_FRONTEND_HEALTH_URL=http://frontend:80/
+    restart: unless-stopped
+
+  backend:
+    image: ${COMFY_BACKEND_IMAGE:-cloners/comfyui-console-backend}:${COMFY_VERSION:-latest}
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend/data:/app/data
+      - ./backend/.env:/app/.env:ro
+    environment:
+      - COMFY_CONSOLE_DATABASE_URL=postgresql+psycopg://comfy:comfy@db:5432/comfyui_console
+      - COMFY_CONSOLE_STORAGE_PATH=./data/resources
+      - COMFY_CONSOLE_UPDATER_URL=http://updater:9100
+      - COMFY_CONSOLE_UPDATER_TOKEN=${COMFY_UPDATER_TOKEN:-comfy-updater-token-change-me}
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  frontend:
+    image: ${COMFY_FRONTEND_IMAGE:-cloners/comfyui-console-frontend}:${COMFY_VERSION:-latest}
+    ports:
+      - "80:80"
+    depends_on:
+      - backend
+      - pose-gallery
+    restart: unless-stopped
+
+volumes:
+  pg-data:
+
+networks:
+  default:
+    name: comfyui-console-net
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${COMFY_DOCKER_SUBNET:-10.88.100.0/24}

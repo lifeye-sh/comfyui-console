@@ -94,6 +94,7 @@ class Dispatcher:
         self._node_probe_interval_seconds = max(1.0, node_probe_interval_seconds)
         self._orphan_timeout_seconds = max(30.0, orphan_timeout_seconds)
         self._clients: dict[int, ComfyUIClient] = {}
+        self._tela_jobs: dict[int, asyncio.Task[None]] = {}
         self._gemini_jobs: dict[int, tuple[int, asyncio.Task[None]]] = {}
         self._gemini_recovery_done = False
         self._thread: threading.Thread | None = None
@@ -181,6 +182,8 @@ class Dispatcher:
                 await asyncio.sleep(1.0)
         finally:
             jobs = [job for _, job in self._gemini_jobs.values() if not job.done()]
+            jobs.extend(self._tela_jobs.values())
+            self._tela_jobs.clear()
             for job in jobs:
                 job.cancel()
             if jobs:
@@ -206,6 +209,8 @@ class Dispatcher:
         db = self._session_factory()
         try:
             now = datetime.now(timezone.utc)
+            from app.queue.tela import schedule
+            schedule(self, db)
             await self._submit_gemini_pending(db)
             if not self._last_probe_at or (now - self._last_probe_at).total_seconds() >= self._node_probe_interval_seconds:
                 await self._probe_nodes(db)
@@ -301,7 +306,7 @@ class Dispatcher:
         """Submit only ComfyUI tasks; Gemini has its own independent lane."""
         for _ in range(self._max_submissions_per_tick):
             t = next((task for task in db.query(Task).filter(Task.status == "PENDING").order_by(Task.priority.desc(), Task.id).all()
-                      if (task.params or {}).get("__execution_provider") != "gemini_image"), None)
+                      if (task.params or {}).get("__execution_provider") not in ("gemini_image", "tela")), None)
             if not t:
                 return
             node = self._pick_node(db, t)
@@ -349,6 +354,17 @@ class Dispatcher:
                 references.append((await asyncio.to_thread(get_storage().read, resource.storage_key), resource.mime or "image/png"))
                 if not db.query(TaskResource.id).filter(TaskResource.task_id == t.id, TaskResource.resource_id == resource.id, TaskResource.role == "input").first():
                     db.add(TaskResource(task_id=t.id, resource_id=resource.id, role="input", slot_key="reference_resource_ids"))
+            from app.services.prompt_assist_service import apply_task_prompt_assist, has_pending_prompt_assist
+            if has_pending_prompt_assist(t.params):
+                await self._publish(t.id, "progress", 12, {"stage": "prompt_assist", "mode": "edit" if references else "generate"}, owner_id=t.user_id)
+                await asyncio.to_thread(
+                    apply_task_prompt_assist,
+                    db,
+                    t,
+                    execution_provider="gemini_image",
+                    image_ids=reference_ids,
+                    prompt_key="prompt",
+                )
             await self._publish(t.id, "progress", 20, {"mode": "edit" if references else "generate"}, owner_id=t.user_id)
             generated = await image_provider_service.generate(
                 config,
@@ -453,6 +469,16 @@ class Dispatcher:
             wv = db.get(WorkflowVersion, t.workflow_version_id)
             if not wv:
                 raise RuntimeError("工作流版本不存在")
+            from app.services.prompt_assist_service import apply_task_prompt_assist, has_pending_prompt_assist
+            if has_pending_prompt_assist(t.params):
+                await self._publish(t.id, "status", 2, {"status": "RUNNING", "stage": "prompt_assist"}, owner_id=t.user_id)
+                await asyncio.to_thread(
+                    apply_task_prompt_assist,
+                    db,
+                    t,
+                    execution_provider="comfyui",
+                    param_schema=wv.param_schema,
+                )
             prompt = build_prompt(wv.api_json, wv.param_schema, t.params)
             prompt = await self._upload_inputs(db, client, prompt, wv.param_schema, t)
             client_id = f"console-node{node.id}-task{t.id}"
@@ -651,7 +677,7 @@ class Dispatcher:
     async def _finalize_completed(self, db: Session) -> None:
         in_flight = (
             db.query(Task)
-            .filter(Task.status.in_(["QUEUED", "RUNNING"]))
+            .filter(Task.status.in_(["QUEUED", "RUNNING"]), Task.node_id.is_not(None))
             .order_by(Task.id)
             .limit(self._max_finalizations_per_tick)
             .all()
@@ -912,14 +938,15 @@ class Dispatcher:
         db.add(TaskResource(task_id=t.id, resource_id=r.id, role="output"))
 
     async def _save_output(self, db: Session, t: Task, client: ComfyUIClient, item: dict, media_type: str, ext_key: str) -> None:
-        from app.models import Resource
-        from app.services.resource_service import build_image_thumbnail, infer_media_type, probe_media_metadata, thumbnail_storage_key
-        from app.services.resource_folder_service import ensure_task_result_folder
-
         fname = item.get("filename", "output")
         subfolder = item.get("subfolder", "")
         type_ = item.get("type", "output")
         data = await client.get_view_bytes(fname, subfolder=subfolder, type_=type_)
+        self._archive_output(db, t, fname, media_type, data)
+
+    def _archive_output(self, db: Session, t: Task, fname: str, media_type: str, data: bytes) -> None:
+        from app.services.resource_service import build_image_thumbnail, infer_media_type, probe_media_metadata, thumbnail_storage_key
+        from app.services.resource_folder_service import ensure_task_result_folder
         import hashlib, os
         sha = hashlib.sha256(data).hexdigest()
         existing = (

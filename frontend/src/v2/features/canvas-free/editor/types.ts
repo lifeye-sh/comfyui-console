@@ -6,6 +6,8 @@ import type {
   TimelineJson,
   TimelineKenBurns,
   TimelineKenBurnsPreset,
+  TimelineMosaicMode,
+  TimelineOverlayKind,
   TimelineSubtitleStyle,
   TimelineTransition,
   TimelineTransitionType,
@@ -43,6 +45,17 @@ export const COLOR_PRESET_LABELS: Record<TimelineColorPreset, { label: string; b
   cool: { label: '冷赛博', brightness: 0, contrast: 1.08, saturation: 1.08, tint: 'rgba(60, 160, 255, 0.14)' },
   vintage: { label: '复古胶片', brightness: 0.02, contrast: 0.92, saturation: 0.72, tint: 'rgba(210, 170, 100, 0.14)' },
   bw: { label: '黑白影调', brightness: 0, contrast: 1.15, saturation: 0 },
+}
+
+export const OVERLAY_KIND_LABELS: Record<TimelineOverlayKind, string> = {
+  sticker: '贴图',
+  text: '文字',
+  mosaic: '局部马赛克',
+}
+
+export const MOSAIC_MODE_LABELS: Record<TimelineMosaicMode, string> = {
+  pixelate: '像素马赛克',
+  blur: '高斯模糊',
 }
 
 export function defaultTransition(): TimelineTransition {
@@ -84,6 +97,7 @@ export function emptyTimelineJson(): TimelineJson {
     video_clips: [],
     audio_tracks: [],
     subtitle_clips: [],
+    overlay_clips: [],
   }
 }
 
@@ -91,9 +105,27 @@ export function cloneTimelineJson(t: TimelineJson): TimelineJson {
   return JSON.parse(JSON.stringify(t))
 }
 
-export function genClipId(prefix: 'vc' | 'ac' | 'at' | 'sc' = 'vc'): string {
+export function genClipId(prefix: 'vc' | 'ac' | 'at' | 'sc' | 'ov' = 'vc'): string {
   const rand = Math.random().toString(36).slice(2, 8)
   return `${prefix}_${Date.now().toString(36)}_${rand}`
+}
+
+export function clampOverlayRect(rect: { x: number; y: number; w: number; h: number }): {
+  x: number
+  y: number
+  w: number
+  h: number
+} {
+  const w = Math.max(0.04, Math.min(1, Number(rect.w) || 0.25))
+  const h = Math.max(0.04, Math.min(1, Number(rect.h) || 0.18))
+  const x = Math.max(0, Math.min(1 - w, Number(rect.x) || 0))
+  const y = Math.max(0, Math.min(1 - h, Number(rect.y) || 0))
+  return {
+    x: Math.round(x * 10000) / 10000,
+    y: Math.round(y * 10000) / 10000,
+    w: Math.round(w * 10000) / 10000,
+    h: Math.round(h * 10000) / 10000,
+  }
 }
 
 export function videoClipDurationMs(clip: TimelineVideoClip): number {

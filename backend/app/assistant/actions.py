@@ -165,7 +165,7 @@ def _execute_generation(db: Session, action: AssistantAction) -> dict:
         count=int(draft_args.get("count") or 1),
         name=str(draft_args.get("name") or ""),
         execution=draft_args.get("execution"),
-        workflow_version_id=draft_args.get("workflow_version_id"),
+        workflow_version_id=draft_args.get("workflow_version_id") or (payload.get("result") or {}).get("workflow_version_id"),
     )
     if not body.code:
         raise ActionError("提案缺少生成类型")

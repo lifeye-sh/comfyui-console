@@ -164,6 +164,86 @@ def centered_crop_box(width: int, height: int, aspect_ratio: str) -> tuple[int, 
     return 0, top, width, top + crop_height
 
 
+MAX_RESIZE_DIM = 8192
+MAX_SCALE_PERCENT = 800.0
+RESIZE_MODES = {"scale", "width", "height", "max_edge", "exact"}
+
+
+def _encode_static_image(image, source_format: str) -> tuple[bytes, int, int, str, str]:
+    """Encode a PIL image to PNG/JPEG/WEBP bytes preserving transparency where supported."""
+    output_format = source_format if source_format in {"JPEG", "PNG", "WEBP"} else "PNG"
+    extension = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp"}[output_format]
+    mime = {"JPEG": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp"}[output_format]
+    encoded = image
+    if output_format == "JPEG" and encoded.mode not in {"RGB", "L"}:
+        encoded = encoded.convert("RGB")
+    output = io.BytesIO()
+    save_options: dict[str, object] = {"format": output_format}
+    if output_format == "JPEG":
+        save_options.update(quality=95, optimize=True)
+    elif output_format == "PNG":
+        save_options.update(optimize=True)
+    else:
+        save_options.update(quality=95, method=6)
+    encoded.save(output, **save_options)
+    return output.getvalue(), encoded.width, encoded.height, extension, mime
+
+
+def _save_derived_image_resource(
+    db: Session,
+    source: Resource,
+    data: bytes,
+    width: int,
+    height: int,
+    extension: str,
+    mime: str,
+    suffix: str,
+    meta: dict,
+) -> Resource:
+    """Persist a derived image bytes payload alongside its source resource."""
+    storage = get_storage()
+    sha = _sha256(data)
+    stem = os.path.splitext(os.path.basename(source.filename))[0][:180]
+    filename = f"{stem}_{suffix}{extension}"
+    key = f"resources/{datetime.now(timezone.utc):%Y-%m}/{sha[:16]}/{filename}"
+    thumb_key = thumbnail_storage_key(key)
+    saved_keys: list[str] = []
+    try:
+        storage.save_bytes(data, key)
+        saved_keys.append(key)
+        thumb_data, _, _ = build_image_thumbnail(data)
+        storage.save_bytes(thumb_data, thumb_key)
+        saved_keys.append(thumb_key)
+        derived = Resource(
+            owner_id=source.owner_id,
+            folder_id=source.folder_id,
+            media_type="image",
+            direction="output",
+            filename=filename,
+            mime=mime,
+            size=len(data),
+            sha256=sha,
+            storage_key=key,
+            thumb_key=thumb_key,
+            width=width,
+            height=height,
+            visibility=source.visibility,
+            meta=meta,
+        )
+        db.add(derived)
+        db.commit()
+        db.refresh(derived)
+        return derived
+    except Exception:
+        db.rollback()
+        for saved_key in saved_keys:
+            try:
+                storage.delete(saved_key)
+            except Exception:  # noqa: BLE001
+                pass
+        raise
+
+
 def build_cropped_image(
     source: object, aspect_ratio: str
 ) -> tuple[bytes, int, int, str, str, tuple[int, int, int, int]]:
@@ -177,21 +257,8 @@ def build_cropped_image(
         image = ImageOps.exif_transpose(opened)
         box = centered_crop_box(image.width, image.height, aspect_ratio)
         cropped = image.crop(box)
-        output_format = source_format if source_format in {"JPEG", "PNG", "WEBP"} else "PNG"
-        extension = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp"}[output_format]
-        mime = {"JPEG": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp"}[output_format]
-        if output_format == "JPEG" and cropped.mode not in {"RGB", "L"}:
-            cropped = cropped.convert("RGB")
-        output = io.BytesIO()
-        save_options: dict[str, object] = {"format": output_format}
-        if output_format == "JPEG":
-            save_options.update(quality=95, optimize=True)
-        elif output_format == "PNG":
-            save_options.update(optimize=True)
-        else:
-            save_options.update(quality=95, method=6)
-        cropped.save(output, **save_options)
-        return output.getvalue(), cropped.width, cropped.height, extension, mime, box
+        data, w, h, ext, mime = _encode_static_image(cropped, source_format)
+        return data, w, h, ext, mime, box
 
 
 def crop_image_resource(db: Session, resource: Resource, aspect_ratio: str) -> Resource:
@@ -205,47 +272,158 @@ def crop_image_resource(db: Session, resource: Resource, aspect_ratio: str) -> R
     data, width, height, extension, mime, box = build_cropped_image(
         storage.abs_path(resource.storage_key), aspect_ratio
     )
-    sha = _sha256(data)
-    stem = os.path.splitext(os.path.basename(resource.filename))[0][:180]
     ratio_label = aspect_ratio.replace(":", "x")
-    filename = f"{stem}_crop_{ratio_label}{extension}"
-    key = f"resources/{datetime.now(timezone.utc):%Y-%m}/{sha[:16]}/{filename}"
-    thumb_key = thumbnail_storage_key(key)
-    saved_keys: list[str] = []
-    try:
-        storage.save_bytes(data, key)
-        saved_keys.append(key)
-        thumb_data, _, _ = build_image_thumbnail(data)
-        storage.save_bytes(thumb_data, thumb_key)
-        saved_keys.append(thumb_key)
-        cropped = Resource(
-            owner_id=resource.owner_id,
-            folder_id=resource.folder_id,
-            media_type="image",
-            direction="output",
-            filename=filename,
-            mime=mime,
-            size=len(data),
-            sha256=sha,
-            storage_key=key,
-            thumb_key=thumb_key,
-            width=width,
-            height=height,
-            visibility=resource.visibility,
-            meta={"source_image": resource.id, "crop_ratio": aspect_ratio, "crop_box": list(box)},
+    return _save_derived_image_resource(
+        db,
+        resource,
+        data,
+        width,
+        height,
+        extension,
+        mime,
+        f"crop_{ratio_label}",
+        {"source_image": resource.id, "crop_ratio": aspect_ratio, "crop_box": list(box)},
+    )
+
+
+def validate_resize_params(
+    mode: str,
+    scale_percent: float | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    max_edge: int | None = None,
+) -> None:
+    """Validate resize mode and bounds upfront before processing resources."""
+    if mode not in RESIZE_MODES:
+        raise ValueError("不支持的缩放模式")
+    if mode == "scale":
+        if scale_percent is None or scale_percent < 1 or scale_percent > MAX_SCALE_PERCENT:
+            raise ValueError(f"缩放比例必须在 1% ~ {int(MAX_SCALE_PERCENT)}% 之间")
+    elif mode == "width":
+        if width is None or width < 1 or width > MAX_RESIZE_DIM:
+            raise ValueError(f"目标宽度必须在 1 ~ {MAX_RESIZE_DIM} 之间")
+    elif mode == "height":
+        if height is None or height < 1 or height > MAX_RESIZE_DIM:
+            raise ValueError(f"目标高度必须在 1 ~ {MAX_RESIZE_DIM} 之间")
+    elif mode == "max_edge":
+        if max_edge is None or max_edge < 1 or max_edge > MAX_RESIZE_DIM:
+            raise ValueError(f"最长边尺寸必须在 1 ~ {MAX_RESIZE_DIM} 之间")
+    elif mode == "exact":
+        if (
+            width is None
+            or height is None
+            or width < 1
+            or width > MAX_RESIZE_DIM
+            or height < 1
+            or height > MAX_RESIZE_DIM
+        ):
+            raise ValueError(f"目标宽高必须在 1 ~ {MAX_RESIZE_DIM} 之间")
+
+
+def compute_resized_size(
+    src_w: int,
+    src_h: int,
+    mode: str,
+    scale_percent: float | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    max_edge: int | None = None,
+) -> tuple[int, int]:
+    """Compute target (width, height) pixels for a given resize mode."""
+    if src_w <= 0 or src_h <= 0:
+        raise ValueError("图片尺寸无效")
+    validate_resize_params(mode, scale_percent, width, height, max_edge)
+    if mode == "scale":
+        assert scale_percent is not None
+        factor = scale_percent / 100.0
+        target_w = max(1, round(src_w * factor))
+        target_h = max(1, round(src_h * factor))
+    elif mode == "width":
+        assert width is not None
+        target_w = int(width)
+        target_h = max(1, round(src_h * (target_w / src_w)))
+    elif mode == "height":
+        assert height is not None
+        target_h = int(height)
+        target_w = max(1, round(src_w * (target_h / src_h)))
+    elif mode == "max_edge":
+        assert max_edge is not None
+        edge = int(max_edge)
+        if src_w >= src_h:
+            target_w = edge
+            target_h = max(1, round(src_h * (edge / src_w)))
+        else:
+            target_h = edge
+            target_w = max(1, round(src_w * (edge / src_h)))
+    else:
+        assert width is not None and height is not None
+        target_w = int(width)
+        target_h = int(height)
+
+    if target_w > MAX_RESIZE_DIM or target_h > MAX_RESIZE_DIM:
+        raise ValueError(f"缩放后尺寸不能超过 {MAX_RESIZE_DIM}×{MAX_RESIZE_DIM}")
+    return target_w, target_h
+
+
+def build_resized_image(
+    source: object,
+    mode: str,
+    scale_percent: float | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    max_edge: int | None = None,
+) -> tuple[bytes, int, int, str, str]:
+    """Resize one static image using Lanczos resampling and return encoded bytes plus metadata."""
+    from PIL import Image, ImageOps
+
+    with Image.open(source) as opened:
+        if getattr(opened, "is_animated", False):
+            raise ValueError("暂不支持动图缩放")
+        source_format = (opened.format or "PNG").upper()
+        image = ImageOps.exif_transpose(opened)
+        target_w, target_h = compute_resized_size(
+            image.width, image.height, mode, scale_percent, width, height, max_edge
         )
-        db.add(cropped)
-        db.commit()
-        db.refresh(cropped)
-        return cropped
-    except Exception:
-        db.rollback()
-        for saved_key in saved_keys:
-            try:
-                storage.delete(saved_key)
-            except Exception:  # noqa: BLE001
-                pass
-        raise
+        resampling = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.LANCZOS)
+        resized = image if (target_w, target_h) == (image.width, image.height) else image.resize((target_w, target_h), resampling)
+        return _encode_static_image(resized, source_format)
+
+
+def resize_image_resource(
+    db: Session,
+    resource: Resource,
+    mode: str,
+    scale_percent: float | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    max_edge: int | None = None,
+) -> Resource:
+    """Create a resized resource beside its source without modifying the original."""
+    if resource.media_type != "image":
+        raise ValueError("仅支持图片缩放")
+    storage = get_storage()
+    if not storage.exists(resource.storage_key):
+        raise ValueError("原始图片文件不存在")
+
+    data, out_w, out_h, extension, mime = build_resized_image(
+        storage.abs_path(resource.storage_key),
+        mode,
+        scale_percent=scale_percent,
+        width=width,
+        height=height,
+        max_edge=max_edge,
+    )
+    return _save_derived_image_resource(
+        db,
+        resource,
+        data,
+        out_w,
+        out_h,
+        extension,
+        mime,
+        f"scale_{out_w}x{out_h}",
+        {"source_image": resource.id, "resize_mode": mode, "target_size": [out_w, out_h]},
+    )
 
 
 def build_video_thumbnail(video_path: str) -> bytes:

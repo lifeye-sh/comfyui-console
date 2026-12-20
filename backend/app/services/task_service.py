@@ -75,10 +75,12 @@ def cancel(db: Session, t: Task) -> None:
 
 def retry(db: Session, t: Task) -> None:
     if t.status in ("FAILED", "CANCELLED"):
+        resume_tela = (t.params or {}).get("__execution_provider") == "tela" and t.status == "FAILED" and t.prompt_id
         t.status = "PENDING"
         t.error = None
         t.node_id = None
-        t.prompt_id = None
+        if not resume_tela:
+            t.prompt_id = None
         db.commit()
 
 

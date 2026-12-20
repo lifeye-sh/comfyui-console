@@ -54,3 +54,11 @@ services:
 
 volumes:
   pg-data:
+
+networks:
+  default:
+    name: comfyui-console-net
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${COMFY_DOCKER_SUBNET:-10.88.100.0/24}

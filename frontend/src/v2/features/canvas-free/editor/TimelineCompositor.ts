@@ -3,6 +3,7 @@ import {
   type TimelineAspectRatio,
   type TimelineFitMode,
   type TimelineJson,
+  type TimelineOverlayClip,
   type TimelineSubtitleClip,
   type TimelineVideoClip,
 } from '@/api/modules'
@@ -56,9 +57,11 @@ export class TimelineCompositor {
   }
 
   private audioElements = new Map<string, HTMLAudioElement>()
-  private listeners = new Set<(state: { currentTimeMs: number; playing: boolean; durationMs: number; buffering: boolean }) => void>()
+  private listeners = new Set<(state: { currentTimeMs: number; playing: boolean; durationMs: number; buffering: boolean; canvasWidth: number; canvasHeight: number }) => void>()
   private firstDims: { width?: number | null; height?: number | null } | null = null
   private firstDimsResourceId: number | null = null
+  private canvasWidth = 960
+  private canvasHeight = 540
   private buffering = false
   private disposed = false
   private hasPaintedOnce = false
@@ -67,9 +70,16 @@ export class TimelineCompositor {
   private renderResolvers: Array<() => void> = []
   private pendingRecoveryVideos = new WeakSet<HTMLVideoElement>()
   private onDurationProbed?: (resourceId: number, durationMs: number) => void
+  private overlayWorkCanvas: HTMLCanvasElement | null = null
+  private transientOverlay: { clipId: string; x: number; y: number; w: number; h: number } | null = null
 
   constructor(opts?: { onDurationProbed?: (resourceId: number, durationMs: number) => void }) {
     this.onDurationProbed = opts?.onDurationProbed
+  }
+
+  setTransientOverlay(patch: { clipId: string; x: number; y: number; w: number; h: number } | null) {
+    this.transientOverlay = patch
+    this.scheduleRender(this.currentTimeMs, false)
   }
 
   mount(canvas: HTMLCanvasElement | null) {
@@ -81,7 +91,7 @@ export class TimelineCompositor {
     this.scheduleRender(this.currentTimeMs, true)
   }
 
-  onUpdate(cb: (state: { currentTimeMs: number; playing: boolean; durationMs: number; buffering: boolean }) => void): () => void {
+  onUpdate(cb: (state: { currentTimeMs: number; playing: boolean; durationMs: number; buffering: boolean; canvasWidth: number; canvasHeight: number }) => void): () => void {
     this.listeners.add(cb)
     cb(this.getSnapshot())
     return () => this.listeners.delete(cb)
@@ -93,6 +103,8 @@ export class TimelineCompositor {
       playing: this.playing,
       durationMs: this.durationMs,
       buffering: this.buffering,
+      canvasWidth: this.canvasWidth,
+      canvasHeight: this.canvasHeight,
     }
   }
 
@@ -142,12 +154,17 @@ export class TimelineCompositor {
   }
 
   private syncCanvasResolution() {
-    if (!this.canvas) return
     const { width, height } = previewCanvasSize(this.aspectRatio, this.firstDims)
-    if (this.canvas.width !== width || this.canvas.height !== height) {
+    const sizeChanged = this.canvasWidth !== width || this.canvasHeight !== height
+    this.canvasWidth = width
+    this.canvasHeight = height
+    if (this.canvas && (this.canvas.width !== width || this.canvas.height !== height)) {
       this.canvas.width = width
       this.canvas.height = height
       this.hasPaintedOnce = false
+    }
+    if (sizeChanged) {
+      this.emit()
     }
   }
 
@@ -187,6 +204,9 @@ export class TimelineCompositor {
   }
 
   async seek(ms: number) {
+    if (this.playing) {
+      this.pause()
+    }
     const clamped = Math.max(0, Math.min(this.durationMs, Math.round(ms)))
     this.currentTimeMs = clamped
     this.lastTickTs = performance.now()
@@ -646,6 +666,7 @@ export class TimelineCompositor {
       if (this.slots.primary.el && !this.slots.primary.el.paused) this.slots.primary.el.pause()
     }
 
+    this.drawOverlays(ctx, canvas, ms)
     this.drawSubtitles(ctx, canvas.width, canvas.height, ms)
     this.syncAudioTracksAt(ms, this.playing)
   }
@@ -744,6 +765,145 @@ export class TimelineCompositor {
     const rx = (dw - rw) / 2 - panFracX * dw
     const ry = (dh - rh) / 2
     ctx.drawImage(src, rx, ry, rw, rh)
+  }
+
+  private drawOverlays(ctx: CanvasRenderingContext2D, mainCanvas: HTMLCanvasElement, ms: number) {
+    const rawList = (this.timeline?.overlay_clips || []) as TimelineOverlayClip[]
+    if (!rawList.length) return
+    const active = rawList.filter((o) => ms >= o.start_ms && ms <= o.end_ms)
+    if (!active.length) return
+
+    const cw = mainCanvas.width
+    const ch = mainCanvas.height
+    const scale = Math.min(cw, ch) / 540.0
+
+    const resolveRect = (ov: TimelineOverlayClip) => {
+      const tr = this.transientOverlay?.clipId === ov.id ? this.transientOverlay : null
+      const ox = tr ? tr.x : ov.x
+      const oy = tr ? tr.y : ov.y
+      const ow = tr ? tr.w : ov.w
+      const oh = tr ? tr.h : ov.h
+      const rw = Math.max(4, Math.round(ow * cw))
+      const rh = Math.max(4, Math.round(oh * ch))
+      const rx = Math.max(0, Math.min(cw - rw, Math.round(ox * cw)))
+      const ry = Math.max(0, Math.min(ch - rh, Math.round(oy * ch)))
+      return { rx, ry, rw, rh }
+    }
+
+    // 1. 局部马赛克（pixelate / blur）先渲染，确保后续贴图与文字可以盖在马赛克上
+    for (const ov of active) {
+      if (ov.kind !== 'mosaic') continue
+      const { rx, ry, rw, rh } = resolveRect(ov)
+      if (!this.overlayWorkCanvas) {
+        this.overlayWorkCanvas = document.createElement('canvas')
+      }
+      const work = this.overlayWorkCanvas
+      const wCtx = work.getContext('2d')
+      if (!wCtx) continue
+
+      const blockPx = Math.max(4, Math.round((Number(ov.intensity ?? 18) || 18) * scale))
+      if (ov.mosaic_mode === 'blur') {
+        work.width = rw
+        work.height = rh
+        wCtx.save()
+        wCtx.clearRect(0, 0, rw, rh)
+        wCtx.filter = `blur(${Math.max(2, Math.round(blockPx * 0.65))}px)`
+        wCtx.drawImage(mainCanvas, rx, ry, rw, rh, 0, 0, rw, rh)
+        wCtx.restore()
+        ctx.save()
+        ctx.filter = 'none'
+        ctx.beginPath()
+        ctx.rect(rx, ry, rw, rh)
+        ctx.clip()
+        ctx.drawImage(work, rx, ry, rw, rh)
+        ctx.restore()
+      } else {
+        const dw = Math.max(2, Math.round(rw / blockPx))
+        const dh = Math.max(2, Math.round(rh / blockPx))
+        work.width = dw
+        work.height = dh
+        wCtx.save()
+        wCtx.imageSmoothingEnabled = true
+        wCtx.clearRect(0, 0, dw, dh)
+        wCtx.drawImage(mainCanvas, rx, ry, rw, rh, 0, 0, dw, dh)
+        wCtx.restore()
+
+        ctx.save()
+        ctx.filter = 'none'
+        ctx.imageSmoothingEnabled = false
+        ctx.drawImage(work, 0, 0, dw, dh, rx, ry, rw, rh)
+        ctx.restore()
+      }
+    }
+
+    // 2. 图片贴图
+    for (const ov of active) {
+      if (ov.kind !== 'sticker' || !ov.resource_id) continue
+      const cached = this.mediaCache.get(ov.resource_id)
+      if (!cached) {
+        void this.ensureMediaLoaded(ov.resource_id, 'image').then((entry) => {
+          if (entry && !this.disposed) this.scheduleRender(this.currentTimeMs, false)
+        })
+        continue
+      }
+      if (!cached.imageEl || !cached.imageEl.complete || cached.imageEl.naturalWidth <= 0) continue
+      const { rx, ry, rw, rh } = resolveRect(ov)
+      ctx.save()
+      ctx.filter = 'none'
+      ctx.globalAlpha = Math.max(0.05, Math.min(1, Number(ov.opacity ?? 1)))
+      ctx.drawImage(cached.imageEl, rx, ry, rw, rh)
+      ctx.restore()
+    }
+
+    // 3. 自由位置文字贴纸
+    for (const ov of active) {
+      if (ov.kind !== 'text' || !ov.text?.trim()) continue
+      const { rx, ry, rw, rh } = resolveRect(ov)
+      const cx = rx + rw / 2
+      const cy = ry + rh / 2
+      const fontSize = Math.max(12, Math.round((Number(ov.font_size ?? 40) || 40) * scale))
+      const lines = ov.text.split('\n').slice(0, 4)
+      const lineHeight = fontSize * 1.24
+      const op = Math.max(0.05, Math.min(1, Number(ov.opacity ?? 1)))
+      const bgOp = Math.max(0, Math.min(1, Number(ov.bg_opacity ?? 0)))
+
+      ctx.save()
+      ctx.filter = 'none'
+      ctx.globalAlpha = op
+      ctx.font = `700 ${fontSize}px "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif`
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+
+      if (bgOp > 0.05) {
+        const maxW = Math.max(...lines.map((l) => ctx.measureText(l).width))
+        const padX = 14 * scale
+        const padY = 8 * scale
+        const boxH = lines.length * lineHeight + padY * 2
+        const boxW = maxW + padX * 2
+        ctx.save()
+        ctx.globalAlpha = op * bgOp
+        ctx.fillStyle = ov.bg_color || '#000000'
+        ctx.beginPath()
+        ctx.roundRect(cx - boxW / 2, cy - boxH / 2, boxW, boxH, 8 * scale)
+        ctx.fill()
+        ctx.restore()
+      }
+
+      const startY = cy - ((lines.length - 1) * lineHeight) / 2
+      lines.forEach((line, idx) => {
+        const ly = startY + idx * lineHeight
+        const sw = Number(ov.stroke_width ?? 2)
+        if (sw > 0 && bgOp <= 0.05) {
+          ctx.lineWidth = Math.max(1, sw * scale * 2)
+          ctx.lineJoin = 'round'
+          ctx.strokeStyle = ov.stroke_color || '#000000'
+          ctx.strokeText(line, cx, ly)
+        }
+        ctx.fillStyle = ov.color || '#FFFFFF'
+        ctx.fillText(line, cx, ly)
+      })
+      ctx.restore()
+    }
   }
 
   private drawSubtitles(ctx: CanvasRenderingContext2D, cw: number, ch: number, ms: number) {

@@ -16,6 +16,7 @@ from app.models import (
     AIProviderConfig,
     AIGenerationRecord,
     GenerationType,
+    GenerationTypeConfigVersion,
     Node,
     Resource,
     Share,
@@ -89,15 +90,16 @@ def get_generation_capability(db: Session, user: Any, args: dict) -> dict:
     if gt is None or gt.deleted_at is not None:
         return ToolResult(ok=False, code="not_found", message=f"生成类型不存在：{code}").model_dump()
 
-    published = gt.published_config_version
-    config: dict[str, Any] = {}
-    if published is not None and isinstance(published.config, dict):
-        config = published.config
+    from app.assistant.tools.generation import runtime_workflows
+
+    selected = next((w for w in runtime_workflows(db, gt) if w["is_default"]), None)
+    if selected:
+        normalized = selected["parameters"]
     else:
-        config = {"param_template": gt.param_template or []}
-    normalized = generation_type_service.normalize_param_template(
-        config.get("param_template") or gt.param_template or [], gt.code
-    )
+        published = db.get(GenerationTypeConfigVersion, gt.published_config_version_id) if gt.published_config_version_id else None
+        config = (published.config or {}) if published else {}
+        normalized = config.get("parameters") or generation_type_service.normalize_param_template(
+            config.get("param_template") or gt.param_template or [], gt.code)
     params = []
     for p in normalized:
         if not isinstance(p, dict):
@@ -109,7 +111,8 @@ def get_generation_capability(db: Session, user: Any, args: dict) -> dict:
                 "type": p.get("type") or p.get("widget"),
                 "required": bool(p.get("required")),
                 "default": p.get("default"),
-                "options": p.get("options"),
+                "options": p.get("options") or (generation_type_service.get_select_options(db, p["options_from"])[:8]
+                                                if p.get("options_from") else None),
             }
         )
     slots = [p["key"] for p in params if p.get("type") in {"image", "video", "audio"}]
@@ -119,6 +122,7 @@ def get_generation_capability(db: Session, user: Any, args: dict) -> dict:
             "code": gt.code,
             "name": gt.name,
             "media_type": gt.media_type,
+            "workflow_version_id": selected["workflow_version_id"] if selected else None,
             "supports_gemini_execution": gt.code == "mixed",
             "slots": slots,
             "params": params,
@@ -232,7 +236,7 @@ def get_task(db: Session, user: Any, args: dict) -> dict:
                 {"type": e.type, "progress": e.progress, "at": e.created_at.isoformat() if e.created_at else None}
                 for e in reversed(events)
             ],
-            "outputs": outputs,
+            "outputs": _task_outputs(db, t.id),
         },
     ).model_dump()
 
@@ -243,7 +247,7 @@ def _task_outputs(db: Session, task_id: int) -> list[dict]:
     rows = (
         db.query(Resource)
         .join(TaskResource, TaskResource.resource_id == Resource.id)
-        .filter(TaskResource.task_id == task_id, Resource.deleted_at.is_(None))
+        .filter(TaskResource.task_id == task_id, TaskResource.role == "output", Resource.deleted_at.is_(None))
         .all()
     )
     return [
@@ -460,13 +464,11 @@ def list_shares(db: Session, user: Any, args: dict) -> dict:
 
 def get_config_draft(db: Session, user: Any, args: dict) -> dict:
     """类型当前发布配置摘要（登录即可读，与配置页查看同权）。"""
-    from app.models import GenerationTypeConfigVersion
-
     type_id = args.get("type_id")
     gt = db.get(GenerationType, type_id) if type_id else None
     if gt is None:
         return ToolResult(ok=False, code="not_found", message="生成类型不存在").model_dump()
-    version: GenerationTypeConfigVersion | None = gt.published_config_version
+    version = db.get(GenerationTypeConfigVersion, gt.published_config_version_id) if gt.published_config_version_id else None
     config = version.config if version is not None else {}
     payload = config if isinstance(config, dict) else {}
     serialized = str(payload)

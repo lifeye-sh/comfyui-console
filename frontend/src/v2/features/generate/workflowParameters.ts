@@ -64,3 +64,94 @@ export function migrateWorkflowParams(previous: ParameterConfig[], next: Paramet
   }
   return result
 }
+
+const GENERATE_MEDIA_TYPES = new Set(['image', 'video', 'audio'])
+
+function sortMediaParameters(parameters: ParameterConfig[]): ParameterConfig[] {
+  return parameters
+    .map((param, index) => ({ param, index }))
+    .filter(({ param }) => GENERATE_MEDIA_TYPES.has(param.type))
+    .sort((a, b) => {
+      const oa = a.param.media_order && a.param.media_order > 0 ? a.param.media_order : Number.MAX_SAFE_INTEGER
+      const ob = b.param.media_order && b.param.media_order > 0 ? b.param.media_order : Number.MAX_SAFE_INTEGER
+      return oa - ob || a.index - b.index
+    })
+    .map(({ param }) => param)
+}
+
+function cloneParamValue<T>(value: T): T {
+  return value == null ? value : JSON.parse(JSON.stringify(value))
+}
+
+export function migrateGenerateWorkflowParams(
+  previous: ParameterConfig[],
+  next: ParameterConfig[],
+  previousParams: Record<string, any>,
+  nextDefaults: Record<string, any>,
+  cachedNextParams: Record<string, any> = {},
+) {
+  const result: Record<string, any> = cloneParamValue(nextDefaults) || {}
+  const oldByKey = new Map(previous.map(item => [item.key, item]))
+
+  for (const parameter of next) {
+    if (!GENERATE_MEDIA_TYPES.has(parameter.type) && cachedNextParams[parameter.key] !== undefined) {
+      result[parameter.key] = cloneParamValue(cachedNextParams[parameter.key])
+    }
+  }
+
+  for (const parameter of next) {
+    if (GENERATE_MEDIA_TYPES.has(parameter.type)) continue
+    const old = oldByKey.get(parameter.key)
+    if (old && old.type === parameter.type && previousParams[parameter.key] !== undefined && previousParams[parameter.key] !== null) {
+      result[parameter.key] = cloneParamValue(previousParams[parameter.key])
+    }
+  }
+
+  const queues: Record<string, Array<{ id: number; maskId: number | null }>> = {
+    image: [],
+    video: [],
+    audio: [],
+  }
+  const hasPreviousMediaType = new Set<string>()
+  for (const oldParam of sortMediaParameters(previous)) {
+    hasPreviousMediaType.add(oldParam.type)
+    const raw = previousParams[oldParam.key]
+    if (raw === undefined || raw === null || raw === '') continue
+    const ids = (Array.isArray(raw) ? raw : [raw]).map(Number).filter(id => id > 0)
+    if (!ids.length) continue
+    const maskId = oldParam.type === 'image' && ids.length === 1
+      ? (Number(previousParams[`${oldParam.key}__mask`]) || null)
+      : null
+    ids.forEach((id, idx) => {
+      queues[oldParam.type].push({ id, maskId: idx === 0 ? maskId : null })
+    })
+  }
+
+  for (const nextParam of sortMediaParameters(next)) {
+    const queue = queues[nextParam.type]
+    if (queue.length > 0) {
+      if (nextParam.multiple) {
+        const limit = Number(nextParam.max_items || 0)
+        const taken = limit > 0 ? queue.splice(0, limit) : queue.splice(0, queue.length)
+        result[nextParam.key] = taken.map(item => item.id)
+      } else {
+        const item = queue.shift()!
+        result[nextParam.key] = item.id
+        if (nextParam.type === 'image') {
+          if (item.maskId) result[`${nextParam.key}__mask`] = item.maskId
+          else delete result[`${nextParam.key}__mask`]
+        }
+      }
+      continue
+    }
+
+    if (!hasPreviousMediaType.has(nextParam.type) && cachedNextParams[nextParam.key] !== undefined) {
+      result[nextParam.key] = cloneParamValue(cachedNextParams[nextParam.key])
+      if (nextParam.type === 'image' && cachedNextParams[`${nextParam.key}__mask`] !== undefined) {
+        result[`${nextParam.key}__mask`] = cachedNextParams[`${nextParam.key}__mask`]
+      }
+    }
+  }
+
+  return result
+}

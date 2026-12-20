@@ -55,10 +55,17 @@ cd backend && pytest
    docker compose down
    ```
 
-### 数据持久化
-- SQLite 数据库：`backend/data/app.db`（挂载卷）
-- 资源文件：`backend/data/resources/`（挂载卷）
-- 如需 PostgreSQL，修改 `.env` 中 `COMFY_CONSOLE_DATABASE_URL` 并在 compose 中添加 db 服务
+### 数据持久化与独立网络
+- PostgreSQL 数据库：`pg-data` 命名卷（Docker Compose 默认使用 PostgreSQL 18；本地开发仍支持 SQLite `backend/data/app.db`）
+- 资源文件：`backend/data/resources/`（宿主机挂载卷）
+- 独立容器网络：`docker-compose.yml` 与 `docker-compose.hub.yml` 均默认创建独立桥接网络 `comfyui-console-net`（子网 `COMFY_DOCKER_SUBNET`，默认 `10.88.100.0/24`），避免与宿主机其他 Docker 项目冲突或干扰局域网 ComfyUI 路由。
+
+### 预构建镜像部署与在线升级（v0.5.0+）
+- 如需直接拉取 Docker Hub 预构建镜像并启用管理员「系统设置 → 在线升级」，可使用 `docker-compose.hub.yml` 启动（含 `updater` 伴随容器）：
+  ```bash
+  docker compose -f docker-compose.hub.yml up -d
+  ```
+- 升级前建议先备份 PostgreSQL 数据库与 `backend/data/resources/`，并在升级后执行 `docker compose run --rm --no-deps backend alembic upgrade head` 确保迁移至最新版本（v0.5.0 对应 `0045_tela_mcp`）。
 
 ### ComfyUI 节点配置
 启动后在「节点管理」页面添加 ComfyUI 节点：

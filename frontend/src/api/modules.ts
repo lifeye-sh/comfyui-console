@@ -874,6 +874,32 @@ export interface TimelineSubtitleClip {
   style: TimelineSubtitleStyle
 }
 
+export type TimelineOverlayKind = 'sticker' | 'text' | 'mosaic'
+export type TimelineMosaicMode = 'pixelate' | 'blur'
+
+export interface TimelineOverlayClip {
+  id: string
+  kind: TimelineOverlayKind
+  title?: string
+  start_ms: number
+  end_ms: number
+  x: number
+  y: number
+  w: number
+  h: number
+  opacity?: number
+  resource_id?: number | null
+  text?: string
+  font_size?: number
+  color?: string
+  stroke_color?: string
+  stroke_width?: number
+  bg_color?: string
+  bg_opacity?: number
+  mosaic_mode?: TimelineMosaicMode
+  intensity?: number
+}
+
 export interface TimelineVideoClip {
   id: string
   media_type: 'video' | 'image'
@@ -933,6 +959,7 @@ export interface TimelineJson {
   video_clips: TimelineVideoClip[]
   audio_tracks: TimelineAudioTrack[]
   subtitle_clips: TimelineSubtitleClip[]
+  overlay_clips?: TimelineOverlayClip[]
   [key: string]: any
 }
 
@@ -1074,6 +1101,49 @@ export const resourceApi = {
   batchCrop: (resource_ids: number[], aspect_ratio: string) =>
     http.post('/resources/batch-crop', { resource_ids, aspect_ratio }).then((r) => r.data as {
       created: Array<{ id: number; filename: string }>
+      failed: Array<{ resource_id: number; reason: string }>
+    }),
+  batchResize: (payload: {
+    resource_ids: number[]
+    mode: 'scale' | 'width' | 'height' | 'max_edge' | 'exact'
+    scale_percent?: number
+    width?: number
+    height?: number
+    max_edge?: number
+  }) =>
+    http.post('/resources/batch-resize', payload).then((r) => r.data as {
+      created: Array<{ id: number; filename: string; width?: number | null; height?: number | null }>
+      failed: Array<{ resource_id: number; reason: string }>
+    }),
+  batchResizeAsync: (payload: {
+    resource_ids: number[]
+    mode: 'scale' | 'width' | 'height' | 'max_edge' | 'exact'
+    scale_percent?: number
+    width?: number
+    height?: number
+    max_edge?: number
+  }) =>
+    http.post('/resources/batch-resize-async', payload).then((r) => r.data as {
+      job_id: string
+      status: 'queued' | 'running' | 'completed' | 'failed'
+      mode: string
+      total: number
+      processed: number
+      progress: number
+      error?: string | null
+      created: Array<{ id: number; filename: string; width?: number | null; height?: number | null }>
+      failed: Array<{ resource_id: number; reason: string }>
+    }),
+  getBatchResizeJob: (jobId: string) =>
+    http.get(`/resources/batch-resize-jobs/${jobId}`).then((r) => r.data as {
+      job_id: string
+      status: 'queued' | 'running' | 'completed' | 'failed'
+      mode: string
+      total: number
+      processed: number
+      progress: number
+      error?: string | null
+      created: Array<{ id: number; filename: string; width?: number | null; height?: number | null }>
       failed: Array<{ resource_id: number; reason: string }>
     }),
   batchPurge: (resource_ids: number[], force = false) =>
@@ -1308,4 +1378,103 @@ export const globalAssetApi = {
       skipped_count: number
       items: GlobalAssetItem[]
     }>,
+}
+
+export interface UpgradeConfig {
+  backend_repo: string
+  frontend_repo: string
+  github_repo: string
+  registry_mirror: string
+  auto_check_enabled: boolean
+}
+
+export interface UpgradeReleaseItem {
+  version: string
+  tag: string
+  is_current: boolean
+  is_newer: boolean
+  published_at: string | null
+  title: string
+  notes: string
+  url: string | null
+  backend_digest?: string | null
+  frontend_digest?: string | null
+}
+
+export interface UpgradeSummary {
+  current_version: string
+  latest_version: string
+  has_update: boolean
+  auto_check_enabled: boolean
+  updater_available: boolean
+  in_progress: boolean
+  phase: string
+}
+
+export interface UpgradeReleasesResult {
+  current_version: string
+  latest_version: string
+  has_update: boolean
+  has_latest_tag: boolean
+  latest_tag_updated_at: string | null
+  latest_notes: string
+  releases: UpgradeReleaseItem[]
+  github_reachable: boolean
+  hub_error: string | null
+  checked_at: string
+  updater_available: boolean
+  cli_guide: string
+  config: UpgradeConfig
+}
+
+export interface UpgradePreflight {
+  busy_tasks: number
+  busy_renders: number
+  total_busy: number
+  can_upgrade_cleanly: boolean
+  warning: string | null
+}
+
+export interface UpgradeState {
+  phase: string
+  in_progress: boolean
+  target_version: string | null
+  previous_version: string | null
+  previous_backend_image: string | null
+  previous_frontend_image: string | null
+  target_backend_image?: string | null
+  target_frontend_image?: string | null
+  backup_file: string | null
+  logs: string[]
+  error: string | null
+  started_at?: string | null
+  finished_at?: string | null
+  updated_at?: string | null
+}
+
+export interface UpgradeStatusResult {
+  current_version: string
+  updater_available: boolean
+  can_rollback: boolean
+  cli_guide: string
+  state: UpgradeState
+}
+
+export const systemUpgradeApi = {
+  summary: () =>
+    http.get('system/upgrade/summary', { baseURL: '/api/v2' }).then((r) => r.data) as Promise<UpgradeSummary>,
+  releases: (refresh = false) =>
+    http
+      .get('system/upgrade/releases', { baseURL: '/api/v2', params: { refresh } })
+      .then((r) => r.data) as Promise<UpgradeReleasesResult>,
+  preflight: () =>
+    http.get('system/upgrade/preflight', { baseURL: '/api/v2' }).then((r) => r.data) as Promise<UpgradePreflight>,
+  status: () =>
+    http.get('system/upgrade/status', { baseURL: '/api/v2' }).then((r) => r.data) as Promise<UpgradeStatusResult>,
+  start: (body: { target_version: string; force_when_busy?: boolean }) =>
+    http.post('system/upgrade/start', body, { baseURL: '/api/v2' }).then((r) => r.data),
+  rollback: () =>
+    http.post('system/upgrade/rollback', {}, { baseURL: '/api/v2' }).then((r) => r.data),
+  saveConfig: (body: Partial<UpgradeConfig>) =>
+    http.patch('system/upgrade/config', body, { baseURL: '/api/v2' }).then((r) => r.data) as Promise<UpgradeConfig>,
 }

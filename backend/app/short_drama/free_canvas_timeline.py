@@ -10,9 +10,11 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -21,7 +23,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from sqlalchemy.orm import Session
@@ -62,6 +64,9 @@ MAX_VIDEO_CLIPS = 200
 MAX_AUDIO_TRACKS = 6
 MAX_AUDIO_CLIPS = 100
 MAX_SUBTITLE_CLIPS = 500
+MAX_OVERLAY_CLIPS = 100
+OVERLAY_KINDS = ("sticker", "text", "mosaic")
+MOSAIC_MODES = ("pixelate", "blur")
 IMAGE_MIN_MS, IMAGE_MAX_MS, IMAGE_DEFAULT_MS = 500, 60_000, 3_000
 FREEZE_MIN_MS, FREEZE_MAX_MS = 500, 10_000
 TRANSITION_MIN_MS, TRANSITION_MAX_MS = 200, 2_000
@@ -338,13 +343,69 @@ def normalize_timeline(raw: Any) -> dict[str, Any]:
             "style": _normalize_subtitle_style(item.get("style")),
         })
 
+    overlays: list[dict[str, Any]] = []
+    ov_seen: set[str] = set()
+    for item in (data.get("overlay_clips") or [])[:MAX_OVERLAY_CLIPS]:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("kind")
+        if kind not in OVERLAY_KINDS:
+            continue
+        rid = _int(item.get("resource_id"))
+        text_val = str(item.get("text") or "").strip()[:300]
+        if kind == "sticker" and (not rid or rid <= 0):
+            continue
+        if kind == "text" and not text_val:
+            continue
+        oid = _clip_id(item.get("id"), "ov")
+        if oid in ov_seen:
+            oid = _clip_id(None, "ov")
+        ov_seen.add(oid)
+        s_ms = max(0, _int(item.get("start_ms"), 0) or 0)
+        e_ms = max(s_ms + MIN_CLIP_MS, _int(item.get("end_ms"), s_ms + 3000) or (s_ms + 3000))
+        ow = round(_float(item.get("w"), 0.25, 0.03, 1.0), 4)
+        oh = round(_float(item.get("h"), 0.18, 0.03, 1.0), 4)
+        ox = round(_float(item.get("x"), 0.1, 0.0, max(0.0, 1.0 - ow)), 4)
+        oy = round(_float(item.get("y"), 0.1, 0.0, max(0.0, 1.0 - oh)), 4)
+        ov: dict[str, Any] = {
+            "id": oid,
+            "kind": kind,
+            "title": str(item.get("title") or "")[:120],
+            "start_ms": s_ms,
+            "end_ms": e_ms,
+            "x": ox,
+            "y": oy,
+            "w": ow,
+            "h": oh,
+            "opacity": round(_float(item.get("opacity"), 1.0, 0.05, 1.0), 2),
+        }
+        if kind == "sticker":
+            ov["resource_id"] = rid
+        elif kind == "text":
+            ov["text"] = text_val
+            ov["font_size"] = max(14, min(120, _int(item.get("font_size"), 40) or 40))
+            ov["color"] = _color(item.get("color"), "#FFFFFF")
+            ov["stroke_color"] = _color(item.get("stroke_color"), "#000000")
+            ov["stroke_width"] = round(_float(item.get("stroke_width"), 2.0, 0.0, 8.0), 2)
+            ov["bg_color"] = _color(item.get("bg_color"), "#000000")
+            ov["bg_opacity"] = round(_float(item.get("bg_opacity"), 0.0, 0.0, 1.0), 2)
+        elif kind == "mosaic":
+            ov["mosaic_mode"] = item.get("mosaic_mode") if item.get("mosaic_mode") in MOSAIC_MODES else "pixelate"
+            ov["intensity"] = max(4, min(48, _int(item.get("intensity"), 18) or 18))
+        overlays.append(ov)
+
     return {
-        **{k: v for k, v in data.items() if k not in ("canvas", "video_clips", "audio_tracks", "subtitle_clips")},
+        **{
+            k: v
+            for k, v in data.items()
+            if k not in ("canvas", "video_clips", "audio_tracks", "subtitle_clips", "overlay_clips")
+        },
         "schema_version": 1,
         "canvas": canvas,
         "video_clips": video_clips,
         "audio_tracks": audio_tracks,
         "subtitle_clips": subtitles,
+        "overlay_clips": overlays,
     }
 
 
@@ -604,10 +665,12 @@ def import_subtitles(
 
 # ---------------------------------------------------------------- 渲染任务 ----
 
-_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="timeline-render")
+_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="timeline-render")
 _cancelled: set[int] = set()
 _procs: dict[int, subprocess.Popen] = {}
 _lock = threading.Lock()
+FFMPEG_STALL_TIMEOUT_SEC = 120.0
+STALE_JOB_SECONDS = 900.0
 
 
 class RenderCancelled(Exception):
@@ -649,13 +712,28 @@ def start_render(
             r = _accessible_resource(db, clip["resource_id"], user)
             if r.media_type not in ("audio", "video"):
                 raise ValidationError(f"素材 #{r.id} 不是音频")
+    for ov in data.get("overlay_clips") or []:
+        if ov.get("kind") == "sticker" and ov.get("resource_id"):
+            r = _accessible_resource(db, int(ov["resource_id"]), user)
+            if r.media_type != "image":
+                raise ValidationError(f"贴图素材 #{r.id} 不是图片")
     active = (
         db.query(FreeCanvasTimelineRender)
         .filter(FreeCanvasTimelineRender.timeline_id == t.id, FreeCanvasTimelineRender.status.in_(ACTIVE_STATUSES))
         .first()
     )
     if active:
-        raise BoardConflictError("该剪辑版本已有导出任务在进行中")
+        ref_dt = active.started_at or active.created_at
+        with _lock:
+            is_live_proc = active.id in _procs
+        is_stale = bool(ref_dt and not is_live_proc and (_now() - ref_dt) > timedelta(seconds=STALE_JOB_SECONDS))
+        if is_stale:
+            active.status = "failed"
+            active.error_message = "上次导出任务已超时或中断，已自动清理"
+            active.finished_at = _now()
+            db.commit()
+        else:
+            raise BoardConflictError("该剪辑版本已有导出任务在进行中")
     job = FreeCanvasTimelineRender(
         timeline_id=t.id,
         board_id=t.board_id,
@@ -741,11 +819,14 @@ def _publish(job: FreeCanvasTimelineRender) -> None:
 # ---------------------------------------------------------------- FFmpeg Phase 2 滤镜管线 ----
 
 def _probe(path: str) -> dict[str, Any]:
-    proc = subprocess.run(
-        ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", "-show_format", path],
-        capture_output=True, text=True, timeout=60, check=False,
-    )
-    info = json.loads(proc.stdout or "{}") if proc.returncode == 0 else {}
+    try:
+        proc = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", "-show_format", path],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20, check=False,
+        )
+        info = json.loads(proc.stdout or "{}") if proc.returncode == 0 else {}
+    except (subprocess.TimeoutExpired, json.JSONDecodeError, OSError):
+        info = {}
     streams = info.get("streams") or []
     video = next((s for s in streams if s.get("codec_type") == "video"), None)
     has_audio = any(s.get("codec_type") == "audio" for s in streams)
@@ -846,26 +927,109 @@ def _zoompan_filter(kb: dict[str, Any], w: int, h: int, fps: int, duration_ms: i
 AUDIO_FORMAT = "aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
 
 
-def _run_ffmpeg(render_id: int, cmd: list[str], duration_ms: int, on_progress: Callable[[float], None]) -> None:
+def _terminate_proc(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=2)
+    except Exception:  # noqa: BLE001
+        try:
+            proc.kill()
+            proc.wait(timeout=2)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _run_ffmpeg(
+    render_id: int,
+    cmd: list[str],
+    duration_ms: int,
+    on_progress: Callable[[float], None],
+    *,
+    stall_timeout_sec: float = FFMPEG_STALL_TIMEOUT_SEC,
+) -> None:
     with _lock:
         if render_id in _cancelled:
             raise RenderCancelled()
-    full = [cmd[0], "-hide_banner", "-nostats", "-progress", "pipe:1", *cmd[1:]]
+    full = [cmd[0], "-nostdin", "-hide_banner", "-nostats", "-progress", "pipe:1", *cmd[1:]]
+    max_step_sec = max(240.0, (max(0, duration_ms) / 1000.0) * 8.0 + 180.0)
     with tempfile.TemporaryFile() as err:
-        proc = subprocess.Popen(full, stdout=subprocess.PIPE, stderr=err, text=True)
+        proc = subprocess.Popen(
+            full,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=err,
+            text=True,
+            bufsize=1,
+        )
         with _lock:
             _procs[render_id] = proc
+
+        line_queue: queue.Queue[str | None] = queue.Queue(maxsize=512)
+
+        def _pump_stdout() -> None:
+            try:
+                assert proc.stdout is not None
+                for raw_line in proc.stdout:
+                    line_queue.put(raw_line)
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                line_queue.put(None)
+
+        reader = threading.Thread(target=_pump_stdout, daemon=True)
+        reader.start()
+
+        started_at = time.monotonic()
+        last_activity = started_at
+        eof = False
+
         try:
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
-                    us = _int(line.split("=", 1)[1].strip(), 0) or 0
+            while not eof or proc.poll() is None:
+                with _lock:
+                    if render_id in _cancelled:
+                        _terminate_proc(proc)
+                        raise RenderCancelled()
+
+                now = time.monotonic()
+                if now - last_activity > stall_timeout_sec:
+                    _terminate_proc(proc)
+                    err.seek(0)
+                    tail = err.read().decode("utf-8", errors="ignore").strip().splitlines()[-8:]
+                    raise RuntimeError(
+                        f"ffmpeg 连续 {int(stall_timeout_sec)} 秒无输出卡死，已自动终止"
+                        + (f"：{' | '.join(tail)}" if tail else "")
+                    )
+                if now - started_at > max_step_sec:
+                    _terminate_proc(proc)
+                    raise RuntimeError(f"ffmpeg 单步处理超过 {int(max_step_sec)} 秒上限，已中止")
+
+                try:
+                    item = line_queue.get(timeout=0.5)
+                except queue.Empty:
+                    if eof and proc.poll() is not None:
+                        break
+                    continue
+
+                if item is None:
+                    eof = True
+                    continue
+
+                last_activity = time.monotonic()
+                if item.startswith("out_time_us=") or item.startswith("out_time_ms="):
+                    us = _int(item.split("=", 1)[1].strip(), 0) or 0
                     if duration_ms > 0:
                         on_progress(max(0.0, min(1.0, us / 1000.0 / duration_ms)))
-            code = proc.wait()
+                elif item.strip() == "progress=end":
+                    on_progress(1.0)
+
+            code = proc.wait(timeout=10)
         finally:
             with _lock:
                 _procs.pop(render_id, None)
+            if proc.poll() is None:
+                _terminate_proc(proc)
         with _lock:
             if render_id in _cancelled:
                 raise RenderCancelled()
@@ -886,8 +1050,9 @@ def _segment_cmd(
     if clip["media_type"] == "image":
         if kb.get("enabled"):
             inputs = ["-i", src]
+            kb_w, kb_h = _even(w * 1.25), _even(h * 1.25)
             vf_parts = [
-                _fit_filter(fit, w * 2, h * 2, bg),
+                _fit_filter(fit, kb_w, kb_h, bg),
                 "setsar=1",
                 _zoompan_filter(kb, w, h, fps, duration_ms),
                 *color_chain,
@@ -912,7 +1077,7 @@ def _segment_cmd(
             vf_parts.append(f"setpts=(PTS-STARTPTS)/{speed:.4f}")
         vf_parts.append(f"fps={fps}")
         vf_parts.extend(color_chain)
-        pad_s = (freeze_ms / 1000.0 + 0.15) if freeze_ms > 0 else 0.15
+        pad_s = (freeze_ms / 1000.0 + 1.0) if freeze_ms > 0 else 1.0
         vf_parts.append(f"tpad=stop_mode=clone:stop_duration={pad_s:.3f}")
         vf_parts.append("format=yuv420p")
         vf = ",".join(vf_parts)
@@ -935,11 +1100,13 @@ def _segment_cmd(
             af = f"[1:a]{AUDIO_FORMAT}[a]"
 
     return [
-        "ffmpeg", "-y", "-v", "error", *inputs,
+        "ffmpeg", "-y", "-v", "error", "-threads", "2", *inputs,
         "-filter_complex", f"[0:v]{vf}[v];{af}",
         "-map", "[v]", "-map", "[a]",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
-        "-r", str(fps), "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+        "-r", str(fps), "-video_track_timescale", "90000",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+        "-max_muxing_queue_size", "1024",
         "-t", dur, out,
     ]
 
@@ -967,8 +1134,23 @@ def _ass_time(ms: int) -> str:
     return f"{hrs}:{mins:02d}:{sec:02d}.{cs:02d}"
 
 
-def build_ass_subtitles(subtitles: list[dict[str, Any]], w: int, h: int) -> str:
-    """将时间轴字幕生成为精确等比坐标的 .ass 文本，使用 Noto Sans CJK SC。"""
+def _overlay_pixel_rect(ov: dict[str, Any], frame_w: int, frame_h: int, *, even: bool = False, min_size: int = 8) -> tuple[int, int, int, int]:
+    rw = max(min_size, int(round(float(ov.get("w") or 0.25) * frame_w)))
+    rh = max(min_size, int(round(float(ov.get("h") or 0.18) * frame_h)))
+    if even:
+        rw = max(min_size, (rw // 2) * 2)
+        rh = max(min_size, (rh // 2) * 2)
+    rw = min(frame_w, rw)
+    rh = min(frame_h, rh)
+    rx = max(0, min(frame_w - rw, int(round(float(ov.get("x") or 0.0) * frame_w))))
+    ry = max(0, min(frame_h - rh, int(round(float(ov.get("y") or 0.0) * frame_h))))
+    return rx, ry, rw, rh
+
+
+def build_ass_subtitles(
+    subtitles: list[dict[str, Any]], w: int, h: int, text_overlays: list[dict[str, Any]] | None = None
+) -> str:
+    """将时间轴字幕与自由位置文字叠加层生成为精确等比坐标的 .ass 文本，使用 Noto Sans CJK SC。"""
     scale = min(w, h) / 540.0
     lines = [
         "[Script Info]",
@@ -990,6 +1172,31 @@ def build_ass_subtitles(subtitles: list[dict[str, Any]], w: int, h: int) -> str:
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
+    for ov in text_overlays or []:
+        text = str(ov.get("text") or "").replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}").replace("\n", "\\N")
+        if not text.strip():
+            continue
+        fs = max(14, int(round(float(ov.get("font_size") or 40) * scale)))
+        txt_alpha = int(round((1.0 - _float(ov.get("opacity"), 1.0, 0.05, 1.0)) * 255))
+        primary = _ass_color(str(ov.get("color") or "#FFFFFF"), txt_alpha)
+        bg_op = float(ov.get("bg_opacity") or 0.0)
+        stroke_w = float(ov.get("stroke_width") if ov.get("stroke_width") is not None else 2.0)
+        cx = int(round((float(ov.get("x") or 0.0) + float(ov.get("w") or 0.3) / 2.0) * w))
+        cy = int(round((float(ov.get("y") or 0.0) + float(ov.get("h") or 0.14) / 2.0) * h))
+        if bg_op > 0.05:
+            style_name = "Boxed"
+            box_alpha = int(round((1.0 - max(0.0, min(1.0, bg_op))) * 255))
+            outline_col = _ass_color(str(ov.get("bg_color") or "#000000"), box_alpha)
+            bord = max(6, int(round(10 * scale)))
+        else:
+            style_name = "Default"
+            outline_col = _ass_color(str(ov.get("stroke_color") or "#000000"), txt_alpha)
+            bord = round(stroke_w * scale, 1)
+        override = f"{{\\an5\\pos({cx},{cy})\\fs{fs}\\c{primary}\\3c{outline_col}\\bord{bord}}}"
+        lines.append(
+            f"Dialogue: 0,{_ass_time(int(ov['start_ms']))},{_ass_time(int(ov['end_ms']))},{style_name},,0,0,0,,{override}{text}"
+        )
+
     for clip in subtitles:
         text = str(clip.get("text") or "").replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}").replace("\n", "\\N")
         if not text.strip():
@@ -1012,7 +1219,7 @@ def build_ass_subtitles(subtitles: list[dict[str, Any]], w: int, h: int) -> str:
             bord = round(stroke_w * scale, 1)
         override = f"{{\\an2\\pos({x_px},{y_px})\\fs{fs}\\c{primary}\\3c{outline_col}\\bord{bord}}}"
         lines.append(
-            f"Dialogue: 0,{_ass_time(int(clip['start_ms']))},{_ass_time(int(clip['end_ms']))},{style_name},,0,0,0,,{override}{text}"
+            f"Dialogue: 1,{_ass_time(int(clip['start_ms']))},{_ass_time(int(clip['end_ms']))},{style_name},,0,0,0,,{override}{text}"
         )
     return "\n".join(lines) + "\n"
 
@@ -1023,11 +1230,18 @@ def _escape_ass_filter_path(path: str) -> str:
 
 def _compose_transitions_cmd(
     segments: list[str], placed: list[dict[str, Any]], out: str, fps: int,
+    actual_durs_ms: list[int] | None = None,
 ) -> tuple[list[str], int]:
     """构建带转场的 xfade/acrossfade + concat filter_complex。"""
     inputs: list[str] = []
     for seg in segments:
         inputs += ["-i", seg]
+
+    seg_durs = [
+        max(MIN_CLIP_MS, int(actual_durs_ms[i])) if actual_durs_ms and i < len(actual_durs_ms) and actual_durs_ms[i] > 0
+        else int(placed[i]["duration_ms"])
+        for i in range(len(placed))
+    ]
 
     groups: list[list[int]] = []
     cur_group: list[int] = [0]
@@ -1040,27 +1254,37 @@ def _compose_transitions_cmd(
     groups.append(cur_group)
 
     chains: list[str] = []
+    for i in range(len(segments)):
+        chains.append(f"[{i}:v]settb=1/90000,setpts=PTS-STARTPTS,fps={fps}[sv_{i}]")
+        chains.append(f"[{i}:a]asetpts=PTS-STARTPTS[sa_{i}]")
+
     group_pairs: list[tuple[str, str]] = []
+    total_ms = 0
     for g_idx, grp in enumerate(groups):
         if len(grp) == 1:
             idx = grp[0]
-            group_pairs.append((f"[{idx}:v]", f"[{idx}:a]"))
+            group_pairs.append((f"[sv_{idx}]", f"[sa_{idx}]"))
+            total_ms += seg_durs[idx]
             continue
-        cur_v = f"[{grp[0]}:v]"
-        cur_a = f"[{grp[0]}:a]"
-        group_start = placed[grp[0]]["start_ms"]
+        cur_v = f"[sv_{grp[0]}]"
+        cur_a = f"[sa_{grp[0]}]"
+        accumulated_ms = seg_durs[grp[0]]
         for step, seg_idx in enumerate(grp[1:], start=1):
             prev_idx = grp[step - 1]
-            ov_ms = placed[prev_idx]["transition_overlap_ms"]
+            req_ov = placed[prev_idx]["transition_overlap_ms"]
+            ov_ms = min(req_ov, max(150, accumulated_ms - 100), max(150, seg_durs[seg_idx] - 100))
             tr_type = (placed[prev_idx]["clip"].get("transition_out") or {}).get("type") or "crossfade"
             xfade_name = XFADE_MAP.get(tr_type, "fade")
-            offset_s = max(0.0, (placed[seg_idx]["start_ms"] - group_start) / 1000.0)
+            offset_ms = max(0, accumulated_ms - ov_ms)
+            offset_s = offset_ms / 1000.0
             dur_s = ov_ms / 1000.0
             next_v = f"[vg_{g_idx}_{step}]"
             next_a = f"[ag_{g_idx}_{step}]"
-            chains.append(f"{cur_v}[{seg_idx}:v]xfade=transition={xfade_name}:duration={dur_s:.3f}:offset={offset_s:.3f}{next_v}")
-            chains.append(f"{cur_a}[{seg_idx}:a]acrossfade=d={dur_s:.3f}:c1=tri:c2=tri{next_a}")
+            chains.append(f"{cur_v}[sv_{seg_idx}]xfade=transition={xfade_name}:duration={dur_s:.3f}:offset={offset_s:.3f}{next_v}")
+            chains.append(f"{cur_a}[sa_{seg_idx}]acrossfade=d={dur_s:.3f}:c1=tri:c2=tri{next_a}")
             cur_v, cur_a = next_v, next_a
+            accumulated_ms = offset_ms + seg_durs[seg_idx]
+        total_ms += accumulated_ms
         fixed_v = f"[vf_{g_idx}]"
         chains.append(f"{cur_v}fps={fps},format=yuv420p{fixed_v}")
         group_pairs.append((fixed_v, cur_a))
@@ -1072,13 +1296,15 @@ def _compose_transitions_cmd(
         chains.append(f"{concat_inputs}concat=n={len(group_pairs)}:v=1:a=1[vmain][amain]")
         v_map, a_map = "[vmain]", "[amain]"
 
-    total_ms = int(placed[-1]["end_ms"])
+    total_ms = max(total_ms, int(placed[-1]["end_ms"]))
     cmd = [
-        "ffmpeg", "-y", "-v", "error", *inputs,
+        "ffmpeg", "-y", "-v", "error", "-threads", "2", *inputs,
         "-filter_complex", ";".join(chains),
         "-map", v_map, "-map", a_map,
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
-        "-r", str(fps), "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+        "-r", str(fps), "-video_track_timescale", "90000",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+        "-max_muxing_queue_size", "1024",
         "-movflags", "+faststart", out,
     ]
     return cmd, total_ms
@@ -1095,9 +1321,22 @@ def render_timeline_file(
     bg = data["canvas"]["background_color"]
     canvas_fit = data["canvas"]["fit_mode"]
 
-    probes: list[dict[str, Any]] = []
+    report(3)
+    unique_paths: dict[int, str] = {}
     for clip in clips:
-        probes.append(_probe(resolve_path(clip["resource_id"])))
+        rid = int(clip["resource_id"])
+        if rid not in unique_paths:
+            unique_paths[rid] = resolve_path(rid)
+    if len(unique_paths) <= 1:
+        probe_by_rid = {rid: _probe(path) for rid, path in unique_paths.items()}
+    else:
+        with ThreadPoolExecutor(max_workers=min(4, len(unique_paths))) as probe_pool:
+            probe_by_rid = {
+                rid: fut.result()
+                for rid, fut in {rid: probe_pool.submit(_probe, path) for rid, path in unique_paths.items()}.items()
+            }
+    probes: list[dict[str, Any]] = [probe_by_rid[int(clip["resource_id"])] for clip in clips]
+    report(5)
     first_dims = next(((p["width"], p["height"]) for p in probes if p.get("width") and p.get("height")), None)
     w, h = output_size(str(options.get("aspect_ratio") or "16:9"), str(options.get("resolution_preset") or "1080p"), first_dims)
 
@@ -1128,7 +1367,12 @@ def render_timeline_file(
             audio_jobs.append({**clip, "gain": track.get("volume", 1.0) * clip.get("volume", 1.0)})
 
     subtitles = [s for s in (data.get("subtitle_clips") or []) if s["start_ms"] < total_ms]
-    has_post_mix = bool(audio_jobs or subtitles)
+    overlays = [o for o in (data.get("overlay_clips") or []) if o["start_ms"] < total_ms]
+    mosaic_overlays = [o for o in overlays if o["kind"] == "mosaic"]
+    sticker_overlays = [o for o in overlays if o["kind"] == "sticker" and o.get("resource_id")]
+    text_overlays = [o for o in overlays if o["kind"] == "text" and o.get("text")]
+    has_video_overlays = bool(mosaic_overlays or sticker_overlays or text_overlays)
+    has_post_mix = bool(audio_jobs or subtitles or has_video_overlays)
     seg_weight = 0.72 if has_post_mix else (0.80 if has_transitions else 0.96)
     done_ms = 0
     sum_seg_ms = max(1, sum(p["duration_ms"] for p in placed))
@@ -1143,16 +1387,18 @@ def render_timeline_file(
         base = done_ms
 
         def seg_progress(frac: float, base: int = base, dur: int = dur) -> None:
-            report(int(seg_weight * 100 * (base + frac * dur) / sum_seg_ms))
+            report(5 + int((seg_weight * 100 - 5) * (base + frac * dur) / sum_seg_ms))
 
         _run_ffmpeg(render_id, cmd, dur, seg_progress)
         segments.append(out)
         done_ms += dur
-        report(int(seg_weight * 100 * done_ms / sum_seg_ms))
+        report(5 + int((seg_weight * 100 - 5) * done_ms / sum_seg_ms))
 
     main_out = os.path.join(workdir, "main.mp4")
     if has_transitions:
-        xf_cmd, _ = _compose_transitions_cmd(segments, placed, main_out, fps)
+        actual_seg_durs = [int((_probe(seg).get("duration_ms") or p["duration_ms"])) for seg, p in zip(segments, placed)]
+        xf_cmd, actual_total_ms = _compose_transitions_cmd(segments, placed, main_out, fps, actual_durs_ms=actual_seg_durs)
+        total_ms = actual_total_ms
         _run_ffmpeg(
             render_id, xf_cmd, total_ms,
             lambda frac: report(int(seg_weight * 100 + frac * ((0.84 if has_post_mix else 0.96) - seg_weight) * 100)),
@@ -1202,11 +1448,64 @@ def render_timeline_file(
     else:
         a_map = "0:a"
 
-    if subtitles:
+    v_cur = "[0:v]"
+    for m_idx, mos in enumerate(mosaic_overlays):
+        rx, ry, rw, rh = _overlay_pixel_rect(mos, w, h, even=True, min_size=8)
+        s_sec = max(0.0, mos["start_ms"] / 1000.0)
+        e_sec = min(total_ms / 1000.0, mos["end_ms"] / 1000.0)
+        if e_sec <= s_sec:
+            continue
+        base_lbl = f"[vb_{m_idx}]"
+        src_lbl = f"[vms_{m_idx}]"
+        mos_lbl = f"[vm_{m_idx}]"
+        out_lbl = f"[vmout_{m_idx}]"
+        chains.append(f"{v_cur}split=2{base_lbl}{src_lbl}")
+        block_px = max(4, int(round(float(mos.get("intensity") or 18) * min(w, h) / 540.0)))
+        if mos.get("mosaic_mode") == "blur":
+            rad = max(2, min(40, block_px))
+            chains.append(f"{src_lbl}crop={rw}:{rh}:{rx}:{ry},boxblur=luma_radius={rad}:luma_power=2{mos_lbl}")
+        else:
+            dw = max(2, rw // block_px)
+            dh = max(2, rh // block_px)
+            chains.append(
+                f"{src_lbl}crop={rw}:{rh}:{rx}:{ry},scale={dw}:{dh}:flags=neighbor,scale={rw}:{rh}:flags=neighbor{mos_lbl}"
+            )
+        chains.append(
+            f"{base_lbl}{mos_lbl}overlay=x={rx}:y={ry}:enable='between(t,{s_sec:.3f},{e_sec:.3f})'{out_lbl}"
+        )
+        v_cur = out_lbl
+
+    sticker_in_base = len(audio_jobs) + 1
+    for s_idx, st in enumerate(sticker_overlays):
+        st_path = resolve_path(int(st["resource_id"]))
+        in_idx = sticker_in_base + s_idx
+        inputs += ["-loop", "1", "-framerate", "1", "-t", f"{total_ms / 1000:.3f}", "-i", st_path]
+        rx, ry, rw, rh = _overlay_pixel_rect(st, w, h, even=False, min_size=4)
+        s_sec = max(0.0, st["start_ms"] / 1000.0)
+        e_sec = min(total_ms / 1000.0, st["end_ms"] / 1000.0)
+        op = _float(st.get("opacity"), 1.0, 0.05, 1.0)
+        st_lbl = f"[vst_{s_idx}]"
+        out_lbl = f"[vsout_{s_idx}]"
+        st_chain = f"[{in_idx}:v]scale={rw}:{rh},format=rgba"
+        if op < 0.995:
+            st_chain += f",colorchannelmixer=aa={op:.3f}"
+        chains.append(f"{st_chain}{st_lbl}")
+        chains.append(
+            f"{v_cur}{st_lbl}overlay=x={rx}:y={ry}:enable='between(t,{s_sec:.3f},{e_sec:.3f})'{out_lbl}"
+        )
+        v_cur = out_lbl
+
+    if subtitles or text_overlays:
         ass_path = os.path.join(workdir, "subtitles.ass")
         with open(ass_path, "w", encoding="utf-8") as sf:
-            sf.write(build_ass_subtitles(subtitles, w, h))
-        chains.append(f"[0:v]ass='{_escape_ass_filter_path(ass_path)}',format=yuv420p[vout]")
+            sf.write(build_ass_subtitles(subtitles, w, h, text_overlays=text_overlays))
+        chains.append(f"{v_cur}ass='{_escape_ass_filter_path(ass_path)}',format=yuv420p[vout]")
+        v_cur = "[vout]"
+    elif v_cur != "[0:v]":
+        chains.append(f"{v_cur}format=yuv420p[vout]")
+        v_cur = "[vout]"
+
+    if v_cur == "[vout]":
         v_map = "[vout]"
         v_codec = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]
     else:
@@ -1219,8 +1518,9 @@ def render_timeline_file(
     report(start_p)
     _run_ffmpeg(
         render_id,
-        ["ffmpeg", "-y", "-v", "error", *inputs, "-filter_complex", ";".join(chains),
+        ["ffmpeg", "-y", "-v", "error", "-threads", "2", *inputs, "-filter_complex", ";".join(chains),
          "-map", v_map, "-map", a_map, *v_codec, *a_codec,
+         "-max_muxing_queue_size", "1024",
          "-t", f"{total_ms / 1000:.3f}", "-movflags", "+faststart", final_out],
         total_ms,
         lambda frac: report(int(start_p + frac * (97 - start_p))),
@@ -1274,11 +1574,15 @@ def run_render_job(render_id: int) -> None:
         def report(p: int) -> None:
             p = max(1, min(99, p))
             now = time.monotonic()
-            if p <= last["p"] or (p - last["p"] < 2 and now - last["t"] < 1.0):
+            if p <= last["p"] or (p - last["p"] < 2 and now - last["t"] < 0.8):
                 return
             last.update(p=p, t=now)
             job.progress = p
-            db.commit()
+            try:
+                db.commit()
+            except Exception:  # noqa: BLE001
+                db.rollback()
+                return
             _publish(job)
 
         out_path, w, h, total_ms = render_timeline_file(
@@ -1286,7 +1590,11 @@ def run_render_job(render_id: int) -> None:
         )
 
         board = db.get(FreeCanvasBoard, job.board_id)
-        sha = resource_service._sha256(open(out_path, "rb").read())
+        hasher = hashlib.sha256()
+        with open(out_path, "rb") as f_hash:
+            while chunk := f_hash.read(1024 * 1024):
+                hasher.update(chunk)
+        sha = hasher.hexdigest()
         title = f"{board.title if board else '画布'}-{(job.export_options or {}).get('title') or '剪辑'}"
         filename = f"{_safe_filename(title)}_{sha[:8]}.mp4"
         key = f"resources/{datetime.now(timezone.utc):%Y-%m}/{sha[:16]}/{filename}"

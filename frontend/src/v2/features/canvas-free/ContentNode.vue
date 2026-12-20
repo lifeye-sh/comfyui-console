@@ -13,6 +13,7 @@ import ImageEditor from '@/v2/components/ImageEditor.vue'
 import MediaViewer from '@/v2/components/MediaViewer.vue'
 import type { ResourceItem } from '@/v2/features/assets/model'
 import type { TaskOutput } from '@/v2/features/tasks/model'
+import ShotTools from './ShotTools.vue'
 import AutoSizeButton from './AutoSizeButton.vue'
 import { useNodeSize } from './useNodeSize'
 import { CANVAS_API_KEY, type CanvasNodeData } from './context'
@@ -336,13 +337,15 @@ async function handleRemove() {
         <span v-else class="ph">暂不支持预览该类型</span>
       </span>
     </div>
+    <ShotTools v-if="!api.readOnly && resourceId && (isImage || isVideo)" :key="resourceId"
+      :node-id="id" :resource-id="Number(resourceId)" :video="isVideo" />
     <div class="foot">
       <span class="rid">res #{{ resourceId ?? '—' }}</span>
       <span class="title" :title="payload.title">{{ payload.title || '' }}</span>
       <button
         v-if="!api.readOnly && resourceId != null && (isImage || isVideo)"
         class="edit"
-        :title="isImage ? '编辑图片（旋转/裁剪/缩放）' : '编辑视频（裁剪/截帧）'"
+        :title="isImage ? '编辑图片（画板/旋转/裁剪/缩放）' : '编辑视频（裁剪/截帧）'"
         @click.stop="isImage ? openImageEditor() : openVideoViewer()"
       >✎ 编辑</button>
       <button v-if="!api.readOnly && resourceId != null" class="edit relink" title="重选素材" @click.stop="api.openAssetPicker(id)">重选</button>

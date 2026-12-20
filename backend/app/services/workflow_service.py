@@ -99,10 +99,16 @@ def validate_task_params(
 ) -> tuple[dict, list[str]]:
     """Filter and validate task params against the selected workflow version."""
     from app.services.generation_type_service import get_select_options
+    from app.services.prompt_assist_service import has_pending_prompt_assist, _collect_comfy_image_ids, _find_comfy_prompt_key
 
     source = params if isinstance(params, dict) else {}
     clean: dict = {}
     errors: list[str] = []
+    pa_allow_empty_key: str | None = None
+    if has_pending_prompt_assist(source):
+        pa_cfg = source.get("__prompt_assist") or {}
+        if pa_cfg.get("use_images", True) is not False and _collect_comfy_image_ids(version.param_schema, source):
+            pa_allow_empty_key = str(pa_cfg.get("prompt_key") or "").strip() or _find_comfy_prompt_key(version.param_schema, source)
     for spec in version.param_schema or []:
         if not isinstance(spec, dict):
             continue
@@ -112,6 +118,9 @@ def validate_task_params(
         value = source.get(key)
         if value in (None, "", []):
             if spec.get("required"):
+                if pa_allow_empty_key and key == pa_allow_empty_key:
+                    clean[key] = ""
+                    continue
                 errors.append(f"缺少必填参数：{spec.get('label') or key}")
             continue
         kind = spec.get("type")

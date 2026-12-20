@@ -5,12 +5,16 @@ import { effectScope, ref, nextTick } from 'vue'
 import ts from 'typescript'
 
 const source = readFileSync(new URL('../src/v2/features/canvas-free/useCanvasMedia.ts', import.meta.url), 'utf8')
-const mockApi = 'data:text/javascript,' + encodeURIComponent('export const resourceApi = { get: id => globalThis.canvasMediaTest.detail(id), thumbUrl: id => "/thumb/" + id, fileUrl: id => "/file/" + id }')
+const mockApi = 'data:text/javascript,' + encodeURIComponent('export const settingsApi = {}, workflowApi = {}; export const resourceApi = { get: id => globalThis.canvasMediaTest.detail(id), thumbUrl: id => "/thumb/" + id, fileUrl: id => "/file/" + id }')
 const mockAuth = 'data:text/javascript,' + encodeURIComponent('export const getAccessToken = () => "test-token"')
-const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText
+const compile = source => ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText
   .replace("'vue'", JSON.stringify(import.meta.resolve('vue')))
   .replace("'@/api/modules'", JSON.stringify(mockApi))
   .replace("'@/api/client'", JSON.stringify(mockAuth))
+const cache = compile(readFileSync(new URL('../src/v2/features/canvas-free/canvasResourceCache.ts', import.meta.url), 'utf8'))
+const cacheUrl = 'data:text/javascript;base64,' + Buffer.from(cache).toString('base64')
+const { invalidateResourceCache } = await import(cacheUrl)
+const js = compile(source).replace("'./canvasResourceCache'", JSON.stringify(cacheUrl))
 const { useCanvasMedia } = await import('data:text/javascript;base64,' + Buffer.from(js).toString('base64'))
 const tick = () => new Promise(resolve => setImmediate(resolve))
 
@@ -19,6 +23,8 @@ function setup(t, detail, fetcher) {
   const revoked = []
   const blobs = new Map()
   let count = 0
+  invalidateResourceCache(1)
+  invalidateResourceCache(2)
   globalThis.canvasMediaTest = { detail }
   globalThis.fetch = fetcher
   URL.createObjectURL = blob => { const url = 'blob:test-' + ++count; blobs.set(url, blob); return url }
@@ -36,22 +42,26 @@ function setup(t, detail, fetcher) {
   return { media, id, scope, revoked, blobs }
 }
 
-test('video uses authenticated file without a failing poster request; pending load stays pending', async t => {
+test('video loads a poster first and requests the authenticated file on activation', async t => {
   let finish
   const pending = new Promise(resolve => { finish = resolve })
   const requests = []
   const { media } = setup(t, async () => ({ media_type: 'video' }), async (url, options) => {
     requests.push(url)
     assert.equal(options.headers.Authorization, 'Bearer test-token')
+    if (url === "/file/1") return new Response("video")
     return pending
   })
   await tick()
   assert.equal(media.mediaLoading.value, true)
   assert.equal(media.broken.value, false)
   assert.equal(media.mediaType.value, 'video')
-  finish(new Response('video', { headers: { 'Content-Type': 'video/mp4' } }))
+  finish(new Response('poster', { headers: { 'Content-Type': 'image/jpeg' } }))
   await tick()
-  assert.deepEqual(requests, ['/file/1'])
+  assert.deepEqual(requests, ['/thumb/1'])
+  assert.equal(media.mediaUrl.value, '')
+  await media.activateVideo()
+  assert.deepEqual(requests, ['/thumb/1','/file/1'])
   assert.ok(media.mediaUrl.value)
   assert.equal(media.mediaLoading.value, false)
   assert.equal(media.broken.value, false)
@@ -91,14 +101,16 @@ test('old file response cannot overwrite replacement; disposal aborts requests a
   const old = new Promise(resolve => { finishOld = resolve })
   const signals = []
   const { media, id, scope, revoked } = setup(t, async () => ({ media_type: 'video' }), async (url, options) => {
-    signals.push(options.signal)
+    if (url.startsWith('/file/')) signals.push(options.signal)
     if (url === '/file/1') return old
     return new Response('new')
   })
   await tick()
+  void media.activateVideo()
   id.value = 2
   await nextTick()
   await tick()
+  await media.activateVideo()
   const currentUrl = media.mediaUrl.value
   assert.ok(currentUrl)
   finishOld(new Response('old'))
@@ -106,7 +118,7 @@ test('old file response cannot overwrite replacement; disposal aborts requests a
   assert.equal(media.mediaUrl.value, currentUrl)
   assert.equal(signals[0].aborted, true)
   scope.stop()
-  assert.equal(signals[1].aborted, true)
+  assert.equal(media.mediaUrl.value, '')
   assert.deepEqual(revoked, [currentUrl])
 })
 

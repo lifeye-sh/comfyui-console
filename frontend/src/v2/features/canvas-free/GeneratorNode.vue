@@ -5,12 +5,15 @@
 import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { Handle, Position, useVueFlow } from '@vue-flow/core'
 import { NodeResizer } from '@vue-flow/node-resizer'
-import { taskApi } from '@/api/modules'
+import { taskApi, imageProviderApi, type ImageProvider } from '@/api/modules'
 import { getSelectOptionsCached, getWorkflowVersionCached } from './canvasResourceCache'
 import { activeStatuses, statusMeta } from '../tasks/model'
+import TelaVideoFields from './TelaVideoFields.vue'
 import MediaInputSlots from './MediaInputSlots.vue'
 import { canvasPromptParameter } from './workflowSwitch'
 import type { ParameterConfig } from '../generation-config/model'
+import PromptWriter from './PromptWriter.vue'
+import TakeReview from './TakeReview.vue'
 import AutoSizeButton from './AutoSizeButton.vue'
 import { useNodeSize } from './useNodeSize'
 import { CANVAS_API_KEY, type CanvasNodeData } from './context'
@@ -45,7 +48,10 @@ async function cancelRun() {
   if (api.readOnly || !taskId || cancelling.value) return
   cancelling.value = true
   try {
-    await taskApi.cancel(taskId)
+    const ids: number[] = payload.value.run?.candidate_task_ids || [taskId]
+    const results = await Promise.allSettled(ids.map(id => taskApi.cancel(id)))
+    const last = results[results.length - 1]
+    if (last.status === 'rejected') throw last.reason
     api.updatePayload(props.id, { run: { ...(payload.value.run as Record<string, any> || {}), status: 'CANCELLED', error: null } }, { silent: true })
   } catch (e: any) {
     api.updatePayload(props.id, { run: { ...(payload.value.run as Record<string, any> || {}), error: e?.response?.data?.message || e?.message || '取消失败' } }, { silent: true })
@@ -55,7 +61,38 @@ async function cancelRun() {
 }
 
 const payload = computed(() => (props.data.canvas?.payload ?? {}) as Record<string, any>)
-const wfVersionId = computed(() => payload.value.workflow_version_id ?? null)
+const isTela = computed(() => payload.value.execution_provider === 'tela')
+const telaReady = ref(false)
+const isGemini = computed(() => payload.value.execution_provider === 'gemini_image')
+const providers = ref<ImageProvider[]>([])
+const providerError = ref('')
+const geminiReady = computed(() => providers.value.some(p => p.id === payload.value.gemini?.provider_id))
+const configured = computed(() => isTela.value ? telaReady.value : isGemini.value ? geminiReady.value
+  : !!wfVersionId.value && !schemaLoading.value && !schemaUnavailable.value)
+watch(isGemini, async active => {
+  if (!active) return
+  providerError.value = ''
+  providers.value = []
+  try {
+    providers.value = (await imageProviderApi.list()).filter(p => p.enabled)
+    if (!providers.value.length) providerError.value = '请先启用图片服务商'
+  } catch { providerError.value = '服务商加载失败，请重新选择工具' }
+}, { immediate: true })
+function updateGemini(patch: Record<string, unknown>) {
+  api.updatePayload(props.id, { gemini: { ...payload.value.gemini, ...patch } })
+}
+function switchProvider(e: Event) {
+  telaReady.value = false
+  const mode = (e.target as HTMLSelectElement).value
+  if (mode === 'comfyui' || mode === 'gemini_image') api.updatePayload(props.id, { execution_provider: mode })
+  else api.updatePayload(props.id, { execution_provider: 'tela', tela: {
+    ...payload.value.tela, mode, checkpoint: 'auto', reverse: false, lora: 'auto', lora_strength: 1,
+    megapixels: ['t2i', 'ref_image', 'image_inpaint'].includes(mode) ? '4mp' : '0.5',
+    swap_engine: mode === 'viggle_edit' ? 'viggle_edit' : 'ref2va',
+  } })
+
+}
+const wfVersionId = computed(() => isTela.value || isGemini.value ? null : payload.value.workflow_version_id ?? null)
 const wfId = computed(() => payload.value.workflow_id ?? null)
 const wfName = computed(() => payload.value.workflow_name || '')
 const wfVersionNo = computed(() => payload.value.workflow_version_no)
@@ -276,26 +313,62 @@ async function applyMentionSelections(selections: MentionSelection[]) {
 
 <template>
   <div class="gen-node" :style="sizeStyle" :data-status="run?.status || ''">
-    <NodeResizer v-if="!api.readOnly" :node-id="id" :min-width="180" :min-height="120" :is-visible="selected" :auto-scale="false" handle-class-name="fc-resize-handle" line-class-name="fc-resize-line" @resize="onResizing" @resize-end="onResizeEnd" />
-    <div class="gen-fields nowheel" @scroll.passive="syncPortPositions">
+    <NodeResizer v-if="!api.readOnly" :node-id="id" :min-width="220" :min-height="210" :is-visible="selected" :auto-scale="false" handle-class-name="fc-resize-handle" line-class-name="fc-resize-line" @resize="onResizing" @resize-end="onResizeEnd" />
       <div class="head">
-        <span class="chip">生成</span>
+        <span class="chip"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M10 4l2.6 7.4L20 14l-7.4 2.6L10 24l-2.6-7.4L0 14l7.4-2.6zM19 0v8M15 4h8"/></svg>{{ payload.shot_number ? '分镜 ' + payload.shot_number : isTela ? 'Tela' : isGemini ? 'Gemini Image' : 'ComfyUI' }}</span>
         <AutoSizeButton v-if="!api.readOnly && selected && (sizeStyle.width || sizeStyle.height)" @reset="restoreAutoSize" />
         <span v-if="runMeta" class="status" :class="runMeta.className">{{ runMeta.label }}</span>
-        <button v-if="!api.readOnly" class="del" title="删除节点" @click.stop="api.removeNode(id)">✕</button>
+        <button v-if="!api.readOnly" class="del nodrag" aria-label="删除节点" title="删除节点" @click.stop="api.removeNode(id)">✕</button>
       </div>
-      <button class="wf" type="button" :disabled="api.readOnly" @click.stop="api.openWorkflowPicker(id)">
+    <div class="gen-fields nowheel" @scroll.passive="syncPortPositions">
+      <select class="wf nodrag" aria-label="创作工具" :value="isTela ? (payload.tela?.mode || 'i2v') : isGemini ? 'gemini_image' : 'comfyui'"
+        :disabled="api.readOnly || cancellable" @change="switchProvider" @mousedown.stop @keydown.stop>
+        <option value="comfyui">ComfyUI · 工作流</option>
+        <option value="gemini_image">第三方 API · Gemini 生图</option>
+        <optgroup label="Tela · 图片">
+          <option value="t2i">Tela · 文生图</option>
+          <option value="ref_image">Tela · 单图与多参考图生图</option>
+          <option value="image_inpaint">Tela · 图片局部重绘</option>
+        </optgroup>
+        <optgroup label="Tela · 视频">
+        <option value="i2v">Tela · 图生视频</option>
+        <option value="multiref">Tela · 多参考视频</option>
+        <option value="start_end">Tela · 首尾帧视频</option>
+        <option value="t2v">Tela · 文生视频</option>
+        <option value="last_frame">Tela · 尾帧引导视频</option>
+        <option value="video_inpaint">Tela · 视频局部重绘</option>
+        <option value="person_replace">Tela · 视频角色替换</option>
+        <option value="viggle_edit">Tela · Viggle 视频编辑</option>
+        </optgroup>
+      </select>
+      <fieldset v-if="isGemini" class="params external nodrag" :disabled="api.readOnly || cancellable" @mousedown.stop @keydown.stop>
+        <select aria-label="图片服务商" :value="payload.gemini?.provider_id || 0" @change="updateGemini({provider_id:Number(($event.target as HTMLSelectElement).value)})">
+          <option disabled :value="0">选择服务商</option>
+          <option v-for="p in providers" :key="p.id" :value="p.id">{{ p.name }} · {{ p.model }}</option>
+        </select>
+        <select aria-label="图片尺寸" :value="payload.gemini?.size || ''" @change="updateGemini({size:($event.target as HTMLSelectElement).value})">
+          <option value="">系统默认尺寸</option>
+          <option v-for="o in selectSettings.image_size?.options" :key="o.value" :value="o.value">{{ o.label || o.value }}</option>
+        </select>
+        <small>{{ providerError || '运行将发送提示词和连入的图片至所选服务商，可能产生费用。' }}</small>
+      </fieldset>
+      <button v-else-if="!isTela" class="wf" type="button" :disabled="api.readOnly" @click.stop="api.openWorkflowPicker(id)">
         <span v-if="wfVersionId" class="wf-on">
           <em>🟢</em>
           <b :title="wfName">{{ wfName || '本地工作流' }}<template v-if="wfVersionNo"> · v{{ wfVersionNo }}</template></b>
           <i>本机</i>
         </span>
-        <span v-else class="wf-off">{{ api.readOnly ? '未选工作流' : '未选工作流 · 点击从系统工作流库选择' }}</span>
-        <span v-if="!api.readOnly" class="sw">切换</span>
+        <span v-else class="wf-off">{{ api.readOnly ? '未选工作流' : '从工作流库选择' }}</span>
+        <span v-if="!api.readOnly" class="sw">{{ wfVersionId ? '切换' : '选择' }}</span>
       </button>
-      <div v-if="!api.readOnly" class="mention-bar" @mousedown.stop>
+      <div class="prompt-label">
+        <span>提示词 <small>{{ prompt.length }} 字</small></span>
+        <PromptWriter v-if="!api.readOnly" :node-id="id" :payload="payload"
+          :disabled="cancellable || !!payload.take_locked" @apply="updatePromptValue" />
+      </div>
+      <div v-if="!api.readOnly && !(isTela && ['t2v', 't2i'].includes(payload.tela?.mode))" class="mention-bar" @mousedown.stop>
         <button type="button" class="mention-btn" title="引用本画布图片/视频或全局角色场景道具（支持混选，输入 @ 也可快速唤起）" @click.stop="toggleMentionButton">
-          @ 引用图片/角色/场景
+          @ 引用素材
         </button>
         <label class="mention-wire" title="插入设定词的同时，自动创建并连入所有所选造型的参考图">
           <input v-model="autoWireMentionRef" type="checkbox" />
@@ -321,15 +394,19 @@ async function applyMentionSelections(selections: MentionSelection[]) {
         :readonly="api.readOnly"
         :rows="rows"
         :value="prompt"
-        placeholder="提示词…（输入 @ 可引用全局角色/场景/道具）"
+        placeholder="描述主体、动作、环境与光线…"
         spellcheck="false"
         @input="onInput"
         @mousedown.stop
         @keydown.stop
       />
       <button v-if="schemaUnavailable" class="schema-retry nodrag" type="button" @click.stop="schemaAttempt++">无法读取工作流输入 · 重试</button>
-      <MediaInputSlots :unavailable="schemaUnavailable" :node-id="id" :schema="paramSpecs" :version="wfVersionId" :params="params" :frame-overrides="payload.video_frame_overrides" :loading="schemaLoading" />
-      <fieldset v-if="editableSpecs.length" class="params" :disabled="api.readOnly">
+      <TelaVideoFields v-if="isTela" :key="payload.tela?.mode || 'i2v'" :node-id="id" :options="payload.tela || {}" :disabled="api.readOnly || cancellable"
+        @ready="telaReady = $event" @change="api.updatePayload(id, { tela: $event })" />
+      <MediaInputSlots v-if="!isTela && !isGemini" :unavailable="schemaUnavailable" :node-id="id" :schema="paramSpecs" :version="wfVersionId" :params="params" :frame-overrides="payload.video_frame_overrides" :loading="schemaLoading" />
+      <details v-if="editableSpecs.length" class="more nodrag">
+        <summary>工作流参数 · {{ editableSpecs.length }} 项</summary>
+      <fieldset class="params" :disabled="api.readOnly">
         <label v-for="spec in editableSpecs" :key="spec.key" class="param-row"
           :title="spec.help || `${spec.label || spec.key}（${spec.type}）`">
           <span class="k">{{ spec.label || spec.key }}</span>
@@ -354,18 +431,23 @@ async function applyMentionSelections(selections: MentionSelection[]) {
             @change.stop="onParamInput(spec, ($event.target as HTMLInputElement).value)" @mousedown.stop @keydown.stop />
         </label>
       </fieldset>
-      <div class="foot">
+      </details>
+      <div v-if="run?.error" class="problem" :title="run.error">{{ run.error }}</div>
+    </div>
+    <div class="foot">
+      <TakeReview v-if="!api.readOnly" :node-id="id" :payload="payload" :prompt-key="String(primaryPrompt?.key || 'prompt')"
+        :can-run="configured" />
         <button
-          v-if="wfVersionId && !api.readOnly"
+          v-if="!api.readOnly && !cancellable"
           type="button"
           class="run nodrag"
-          :disabled="run?.status === 'RUNNING' || run?.status === 'PENDING' || run?.status === 'QUEUED' || run?.status === 'DISPATCHING' || run?.status === 'FINALIZING'"
+          :disabled="!!payload.take_locked || !configured || ((isTela || isGemini) && !prompt.trim())"
           @mousedown.stop
           @click.stop="api.runNode(id)"
         >
-          ▶ Run
+          {{ payload.take_locked ? '已锁定' : isTela && payload.tela?.candidates > 1 ? '生成 ×' + payload.tela.candidates : '生成' }}
         </button>
-        <span v-else-if="!api.readOnly" class="hint">选择工作流后可 Run</span>
+
         <button
           v-if="!api.readOnly && cancellable"
           type="button"
@@ -377,8 +459,7 @@ async function applyMentionSelections(selections: MentionSelection[]) {
         >
           {{ cancelling ? '取消中…' : '取消' }}
         </button>
-        <span v-if="run?.error" class="err" :title="run.error">{{ String(run.error).slice(0, 60) }}</span>
-      </div>
+
     </div>
     <Handle id="in" type="target" title="自动匹配输入" aria-label="自动匹配输入" :position="Position.Left" />
     <Handle id="out" type="source" :position="Position.Right" />
@@ -389,9 +470,14 @@ async function applyMentionSelections(selections: MentionSelection[]) {
 .gen-node {
   box-sizing: border-box;
   contain: layout style;
-  width: 236px;
-  min-width: 180px;
-  min-height: 120px;
+  width: 328px;
+  display:flex;
+  flex-direction:column;
+  max-height:640px;
+  box-shadow:0 5px 22px #0002;
+  container-type:inline-size;
+  min-width: 220px;
+  min-height: 210px;
   background: var(--ws-surface);
   border: 1px solid color-mix(in srgb, var(--ws-primary) 30%, var(--ws-border));
   border-radius: 12px;
@@ -399,8 +485,9 @@ async function applyMentionSelections(selections: MentionSelection[]) {
   transition: border-color 0.12s ease;
 }
 .gen-fields {
-  height: 100%;
-  overflow: auto;
+  min-height:0;
+  overflow:auto;
+  padding-bottom:10px;
   border-radius: inherit;
 }
 .gen-node:hover {
@@ -438,7 +525,8 @@ async function applyMentionSelections(selections: MentionSelection[]) {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 7px 9px 0;
+  padding: 10px 12px;
+  border-bottom:1px solid var(--ws-border);
 }
 .head .auto-size {
   margin-left: 0;
@@ -523,7 +611,7 @@ async function applyMentionSelections(selections: MentionSelection[]) {
   border-radius: 6px;
   border: 1px solid color-mix(in srgb, #a78bfa 45%, var(--ws-border));
   background: color-mix(in srgb, #a78bfa 12%, transparent);
-  color: #dcd0ff;
+  color: var(--ws-text);
   font-size: 10px;
   font-weight: 600;
   cursor: pointer;
@@ -686,11 +774,14 @@ async function applyMentionSelections(selections: MentionSelection[]) {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 10px 9px 9px;
+  flex-wrap:wrap;
+  padding:9px;
+  border-top:1px solid var(--ws-border);
 }
 .run {
-  min-height: 30px;
-  padding: 0 14px;
+  min-height: 32px;
+  flex:1;
+  padding: 0 12px;
   color: var(--ws-on-primary);
   background: var(--ws-primary);
   border: 0;
@@ -701,4 +792,23 @@ async function applyMentionSelections(selections: MentionSelection[]) {
 .run:disabled { opacity: 0.45; cursor: not-allowed; }
 .hint { color: var(--ws-text-subtle); font-size: 10px; }
 .err { margin-left: auto; color: var(--ws-danger); font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 110px; }
+.gen-node[style*="height:"] { max-height:none }
+.chip { display:flex; align-items:center; gap:6px; color:var(--ws-primary); font-size:12px; background:none; padding:0; margin-right:auto }
+.del { margin:0; border:0; border-radius:5px; width:24px; height:24px; color:var(--ws-text-subtle); background:transparent; cursor:pointer }
+.del:hover { color:var(--ws-danger); background:var(--ws-surface-strong) }
+.mention-btn,.mention-wire { font-size:11px }
+.mention-wire input { accent-color:var(--ws-primary) }
+.wf-off { line-height:1.45 }
+.prompt-label { display:flex; flex-wrap:wrap; gap:5px; align-items:center; justify-content:space-between; margin:12px 11px 0; font-weight:600 }
+.prompt-label small,.external small { color:var(--ws-text-muted); font-weight:400 }
+.prompt { font-size:13px; margin-top:7px; resize:vertical }
+.prompt:focus,.wf:focus-visible { outline:1px solid var(--ws-primary) }
+.wf,.external select { min-height:34px; font-size:12px; box-sizing:border-box }
+.external select { width:100%; min-width:0; border:1px solid var(--ws-border); background:var(--ws-surface-soft); color:var(--ws-text); border-radius:6px }
+.problem { margin:8px 10px; color:var(--ws-danger); overflow-wrap:anywhere }
+.more { margin:10px; color:var(--ws-text-muted) }
+.more summary { cursor:pointer }
+.param-row { font-size:12px; grid-template-columns:minmax(0,1fr) minmax(0,1.6fr) }
+.param-row .v { min-width:0; min-height:30px; font-size:12px }
+@container (max-width:280px) { .run { flex-basis:100% } .mention-bar { flex-wrap:wrap } }
 </style>

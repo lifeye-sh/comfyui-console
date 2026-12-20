@@ -9,6 +9,7 @@ import {
   type TimelineFitMode,
   type TimelineJson,
   type TimelineKenBurns,
+  type TimelineOverlayClip,
   type TimelineResolutionPreset,
   type TimelineSubtitleClip,
   type TimelineSubtitleStyle,
@@ -19,6 +20,7 @@ import type { ResourceItem } from '@/v2/features/assets/model'
 import { toast } from '@/v2/composables/useFeedback'
 import { getResourceMetaCached } from '../canvasResourceCache'
 import {
+  clampOverlayRect,
   clampVideoTrim,
   cloneTimelineJson,
   computeVideoTrackLayout,
@@ -39,11 +41,32 @@ import {
   type TimelineSourceNodeCandidate,
 } from './types'
 
+import {
+  applyBatchAudioPatch,
+  applyBatchSubtitleStyle,
+  applyBatchVideoPatch,
+  decodeAudioRefKey,
+  duplicateSelectedVideoClipsInPlace,
+  encodeAudioRefKey,
+  moveVideoClipsGroup,
+  resolveOrderedSelection,
+  shiftSelectedAudioClips,
+  shiftSelectedOverlayClips,
+  shiftSelectedSubtitleClips,
+  shiftSelectedVideoClips,
+  type AudioClipRef,
+  type BatchVideoClipPatch,
+  type SelectionMode,
+} from './batchOps'
+
+export type { AudioClipRef, BatchVideoClipPatch, SelectionMode }
+
 export type EditorSelection =
   | { kind: 'video'; clipId: string }
   | { kind: 'transition'; clipId: string }
   | { kind: 'audio'; trackId: string; clipId: string }
   | { kind: 'subtitle'; clipId: string }
+  | { kind: 'overlay'; clipId: string }
   | null
 
 export interface ClipReplacementCandidate {
@@ -87,8 +110,109 @@ export function useTimelineStore() {
   const lockVersion = ref(0)
   const timeline = ref<TimelineJson>(emptyTimelineJson())
 
-  // UI selection / playback sync
-  const selection = ref<EditorSelection>(null)
+  // UI selection / playback sync (supports single + multi-selection)
+  const _selection = ref<EditorSelection>(null)
+  const selectedVideoIds = ref<string[]>([])
+  const selectedAudioRefs = ref<AudioClipRef[]>([])
+  const selectedSubtitleIds = ref<string[]>([])
+  const selectedOverlayIds = ref<string[]>([])
+  const selectionAnchorVideoId = ref<string | null>(null)
+  const selectionAnchorAudioKey = ref<string | null>(null)
+  const selectionAnchorSubtitleId = ref<string | null>(null)
+  const selectionAnchorOverlayId = ref<string | null>(null)
+
+  const selectedVideoIdSet = computed(() => new Set(selectedVideoIds.value))
+  const selectedAudioKeySet = computed(() => new Set(selectedAudioRefs.value.map((r) => encodeAudioRefKey(r.trackId, r.clipId))))
+  const selectedSubtitleIdSet = computed(() => new Set(selectedSubtitleIds.value))
+  const selectedOverlayIdSet = computed(() => new Set(selectedOverlayIds.value))
+  const totalSelectedCount = computed(
+    () =>
+      selectedVideoIds.value.length +
+      selectedAudioRefs.value.length +
+      selectedSubtitleIds.value.length +
+      selectedOverlayIds.value.length,
+  )
+  const isBatchSelection = computed(() => totalSelectedCount.value > 1)
+
+  const selection = computed<EditorSelection>({
+    get: (): EditorSelection => {
+      if (totalSelectedCount.value > 1) return null
+      if (totalSelectedCount.value === 1) {
+        if (selectedVideoIds.value.length === 1) return { kind: 'video', clipId: selectedVideoIds.value[0] }
+        if (selectedAudioRefs.value.length === 1) {
+          return {
+            kind: 'audio',
+            trackId: selectedAudioRefs.value[0].trackId,
+            clipId: selectedAudioRefs.value[0].clipId,
+          }
+        }
+        if (selectedSubtitleIds.value.length === 1) return { kind: 'subtitle', clipId: selectedSubtitleIds.value[0] }
+        if (selectedOverlayIds.value.length === 1) return { kind: 'overlay', clipId: selectedOverlayIds.value[0] }
+      }
+      return _selection.value
+    },
+    set: (val: EditorSelection) => {
+      _selection.value = val
+      if (!val) {
+        selectedVideoIds.value = []
+        selectedAudioRefs.value = []
+        selectedSubtitleIds.value = []
+        selectedOverlayIds.value = []
+        selectionAnchorVideoId.value = null
+        selectionAnchorAudioKey.value = null
+        selectionAnchorSubtitleId.value = null
+        selectionAnchorOverlayId.value = null
+        return
+      }
+      if (val.kind === 'video') {
+        selectedVideoIds.value = [val.clipId]
+        selectedAudioRefs.value = []
+        selectedSubtitleIds.value = []
+        selectedOverlayIds.value = []
+        selectionAnchorVideoId.value = val.clipId
+        selectionAnchorAudioKey.value = null
+        selectionAnchorSubtitleId.value = null
+        selectionAnchorOverlayId.value = null
+      } else if (val.kind === 'transition') {
+        selectedVideoIds.value = []
+        selectedAudioRefs.value = []
+        selectedSubtitleIds.value = []
+        selectedOverlayIds.value = []
+        selectionAnchorVideoId.value = null
+        selectionAnchorAudioKey.value = null
+        selectionAnchorSubtitleId.value = null
+        selectionAnchorOverlayId.value = null
+      } else if (val.kind === 'audio') {
+        selectedVideoIds.value = []
+        selectedAudioRefs.value = [{ trackId: val.trackId, clipId: val.clipId }]
+        selectedSubtitleIds.value = []
+        selectedOverlayIds.value = []
+        selectionAnchorVideoId.value = null
+        selectionAnchorAudioKey.value = encodeAudioRefKey(val.trackId, val.clipId)
+        selectionAnchorSubtitleId.value = null
+        selectionAnchorOverlayId.value = null
+      } else if (val.kind === 'subtitle') {
+        selectedVideoIds.value = []
+        selectedAudioRefs.value = []
+        selectedSubtitleIds.value = [val.clipId]
+        selectedOverlayIds.value = []
+        selectionAnchorVideoId.value = null
+        selectionAnchorAudioKey.value = null
+        selectionAnchorSubtitleId.value = val.clipId
+        selectionAnchorOverlayId.value = null
+      } else if (val.kind === 'overlay') {
+        selectedVideoIds.value = []
+        selectedAudioRefs.value = []
+        selectedSubtitleIds.value = []
+        selectedOverlayIds.value = [val.clipId]
+        selectionAnchorVideoId.value = null
+        selectionAnchorAudioKey.value = null
+        selectionAnchorSubtitleId.value = null
+        selectionAnchorOverlayId.value = val.clipId
+      }
+    },
+  })
+
   const selectedClipId = computed<string | null>({
     get: () =>
       selection.value?.kind === 'video' || selection.value?.kind === 'transition' ? selection.value.clipId : null,
@@ -118,6 +242,9 @@ export function useTimelineStore() {
   const selectedClip = computed(
     () => timeline.value.video_clips.find((c) => c.id === selectedClipId.value) || null,
   )
+  const selectedVideoClips = computed(() =>
+    timeline.value.video_clips.filter((c) => selectedVideoIdSet.value.has(c.id)),
+  )
   const selectedAudio = computed(() => {
     const sel = selection.value
     if (sel?.kind !== 'audio') return null
@@ -125,11 +252,33 @@ export function useTimelineStore() {
     const clip = track?.clips.find((c) => c.id === sel.clipId)
     return track && clip ? { track, clip } : null
   })
+  const selectedAudioItems = computed(() => {
+    const keys = selectedAudioKeySet.value
+    const out: Array<{ track: TimelineJson['audio_tracks'][number]; clip: TimelineAudioClip }> = []
+    for (const track of timeline.value.audio_tracks) {
+      for (const clip of track.clips) {
+        if (keys.has(encodeAudioRefKey(track.id, clip.id))) out.push({ track, clip })
+      }
+    }
+    return out
+  })
   const selectedSubtitle = computed(() => {
     const sel = selection.value
     if (sel?.kind !== 'subtitle') return null
     return timeline.value.subtitle_clips.find((s) => s.id === sel.clipId) || null
   })
+  const selectedSubtitles = computed(() =>
+    timeline.value.subtitle_clips.filter((s) => selectedSubtitleIdSet.value.has(s.id)),
+  )
+  const overlayClips = computed(() => timeline.value.overlay_clips || [])
+  const selectedOverlay = computed(() => {
+    const sel = selection.value
+    if (sel?.kind !== 'overlay') return null
+    return overlayClips.value.find((o) => o.id === sel.clipId) || null
+  })
+  const selectedOverlays = computed(() =>
+    overlayClips.value.filter((o) => selectedOverlayIdSet.value.has(o.id)),
+  )
 
   /**
    * 映射画布持久化节点 ID -> 在当前时间轴主画面轨出现的 1-based 序号列表，
@@ -166,6 +315,37 @@ export function useTimelineStore() {
     return () => onRenderCompletedCallbacks.delete(cb)
   }
 
+  function pruneSelectionToTimeline() {
+    const vSet = new Set(timeline.value.video_clips.map((c) => c.id))
+    selectedVideoIds.value = selectedVideoIds.value.filter((id) => vSet.has(id))
+    if (selectionAnchorVideoId.value && !vSet.has(selectionAnchorVideoId.value)) {
+      selectionAnchorVideoId.value = selectedVideoIds.value[0] ?? null
+    }
+    const aKeys = new Set<string>()
+    for (const tr of timeline.value.audio_tracks) {
+      for (const c of tr.clips) aKeys.add(encodeAudioRefKey(tr.id, c.id))
+    }
+    selectedAudioRefs.value = selectedAudioRefs.value.filter((r) => aKeys.has(encodeAudioRefKey(r.trackId, r.clipId)))
+    if (selectionAnchorAudioKey.value && !aKeys.has(selectionAnchorAudioKey.value)) {
+      selectionAnchorAudioKey.value = selectedAudioRefs.value[0]
+        ? encodeAudioRefKey(selectedAudioRefs.value[0].trackId, selectedAudioRefs.value[0].clipId)
+        : null
+    }
+    const sSet = new Set(timeline.value.subtitle_clips.map((s) => s.id))
+    selectedSubtitleIds.value = selectedSubtitleIds.value.filter((id) => sSet.has(id))
+    if (selectionAnchorSubtitleId.value && !sSet.has(selectionAnchorSubtitleId.value)) {
+      selectionAnchorSubtitleId.value = selectedSubtitleIds.value[0] ?? null
+    }
+    const oSet = new Set((timeline.value.overlay_clips || []).map((o) => o.id))
+    selectedOverlayIds.value = selectedOverlayIds.value.filter((id) => oSet.has(id))
+    if (selectionAnchorOverlayId.value && !oSet.has(selectionAnchorOverlayId.value)) {
+      selectionAnchorOverlayId.value = selectedOverlayIds.value[0] ?? null
+    }
+    if (_selection.value?.kind === 'transition' && !vSet.has(_selection.value.clipId)) {
+      _selection.value = null
+    }
+  }
+
   function applyLoadedTimeline(t: FreeCanvasTimeline) {
     activeTimelineId.value = t.id
     title.value = t.title
@@ -181,13 +361,15 @@ export function useTimelineStore() {
       video_clips: Array.isArray(raw.video_clips) ? raw.video_clips : [],
       audio_tracks: Array.isArray(raw.audio_tracks) ? raw.audio_tracks : [],
       subtitle_clips: Array.isArray(raw.subtitle_clips) ? raw.subtitle_clips : [],
+      overlay_clips: Array.isArray(raw.overlay_clips) ? raw.overlay_clips : [],
     }
     undoStack.value = []
     redoStack.value = []
     dirty = false
     saveError.value = ''
-    if (selectedClipId.value && !timeline.value.video_clips.some((c) => c.id === selectedClipId.value)) {
-      selectedClipId.value = timeline.value.video_clips[0]?.id ?? null
+    pruneSelectionToTimeline()
+    if (totalSelectedCount.value === 0 && _selection.value?.kind !== 'transition' && timeline.value.video_clips[0]) {
+      selection.value = { kind: 'video', clipId: timeline.value.video_clips[0].id }
     }
   }
 
@@ -252,8 +434,9 @@ export function useTimelineStore() {
     fps.value = snap.fps
     resolutionPreset.value = snap.resolutionPreset
     timeline.value = cloneTimelineJson(snap.timeline)
-    if (selectedClipId.value && !timeline.value.video_clips.some((c) => c.id === selectedClipId.value)) {
-      selectedClipId.value = timeline.value.video_clips[0]?.id ?? null
+    pruneSelectionToTimeline()
+    if (totalSelectedCount.value === 0 && _selection.value?.kind !== 'transition' && timeline.value.video_clips[0]) {
+      selection.value = { kind: 'video', clipId: timeline.value.video_clips[0].id }
     }
     markDirty()
   }
@@ -503,6 +686,187 @@ export function useTimelineStore() {
     )
   }
 
+  function isVideoClipSelected(clipId: string): boolean {
+    return selectedVideoIdSet.value.has(clipId)
+  }
+
+  function isAudioClipSelected(trackId: string, clipId: string): boolean {
+    return selectedAudioKeySet.value.has(encodeAudioRefKey(trackId, clipId))
+  }
+
+  function isSubtitleClipSelected(clipId: string): boolean {
+    return selectedSubtitleIdSet.value.has(clipId)
+  }
+
+  function isOverlayClipSelected(clipId: string): boolean {
+    return selectedOverlayIdSet.value.has(clipId)
+  }
+
+  function clearSelection() {
+    selection.value = null
+  }
+
+  function selectVideoClip(clipId: string, mode: SelectionMode = 'replace') {
+    const orderedIds = timeline.value.video_clips.map((c) => c.id)
+    if (mode === 'replace') {
+      selection.value = { kind: 'video', clipId }
+      return
+    }
+    const res = resolveOrderedSelection(
+      orderedIds,
+      selectedVideoIds.value,
+      selectionAnchorVideoId.value,
+      clipId,
+      mode,
+    )
+    selectedAudioRefs.value = []
+    selectedSubtitleIds.value = []
+    selectedOverlayIds.value = []
+    selectionAnchorAudioKey.value = null
+    selectionAnchorSubtitleId.value = null
+    selectionAnchorOverlayId.value = null
+    selectedVideoIds.value = res.selected
+    selectionAnchorVideoId.value = res.anchorId
+    _selection.value = res.selected.length === 1 ? { kind: 'video', clipId: res.selected[0] } : null
+  }
+
+  function selectAudioClip(trackId: string, clipId: string, mode: SelectionMode = 'replace') {
+    if (mode === 'replace') {
+      selection.value = { kind: 'audio', trackId, clipId }
+      return
+    }
+    const orderedKeys: string[] = []
+    for (const tr of timeline.value.audio_tracks) {
+      for (const c of tr.clips) orderedKeys.push(encodeAudioRefKey(tr.id, c.id))
+    }
+    const clickedKey = encodeAudioRefKey(trackId, clipId)
+    const curKeys = selectedAudioRefs.value.map((r) => encodeAudioRefKey(r.trackId, r.clipId))
+    const res = resolveOrderedSelection(orderedKeys, curKeys, selectionAnchorAudioKey.value, clickedKey, mode)
+    selectedVideoIds.value = []
+    selectedSubtitleIds.value = []
+    selectedOverlayIds.value = []
+    selectionAnchorVideoId.value = null
+    selectionAnchorSubtitleId.value = null
+    selectionAnchorOverlayId.value = null
+    selectedAudioRefs.value = res.selected.map(decodeAudioRefKey)
+    selectionAnchorAudioKey.value = res.anchorId
+    _selection.value =
+      selectedAudioRefs.value.length === 1
+        ? { kind: 'audio', trackId: selectedAudioRefs.value[0].trackId, clipId: selectedAudioRefs.value[0].clipId }
+        : null
+  }
+
+  function selectSubtitleClip(clipId: string, mode: SelectionMode = 'replace') {
+    if (mode === 'replace') {
+      selection.value = { kind: 'subtitle', clipId }
+      return
+    }
+    const orderedIds = [...timeline.value.subtitle_clips]
+      .sort((a, b) => a.start_ms - b.start_ms)
+      .map((s) => s.id)
+    const res = resolveOrderedSelection(
+      orderedIds,
+      selectedSubtitleIds.value,
+      selectionAnchorSubtitleId.value,
+      clipId,
+      mode,
+    )
+    selectedVideoIds.value = []
+    selectedAudioRefs.value = []
+    selectedOverlayIds.value = []
+    selectionAnchorVideoId.value = null
+    selectionAnchorAudioKey.value = null
+    selectionAnchorOverlayId.value = null
+    selectedSubtitleIds.value = res.selected
+    selectionAnchorSubtitleId.value = res.anchorId
+    _selection.value = res.selected.length === 1 ? { kind: 'subtitle', clipId: res.selected[0] } : null
+  }
+
+  function selectOverlayClip(clipId: string, mode: SelectionMode = 'replace') {
+    if (mode === 'replace') {
+      selection.value = { kind: 'overlay', clipId }
+      return
+    }
+    const orderedIds = [...overlayClips.value]
+      .sort((a, b) => a.start_ms - b.start_ms)
+      .map((o) => o.id)
+    const res = resolveOrderedSelection(
+      orderedIds,
+      selectedOverlayIds.value,
+      selectionAnchorOverlayId.value,
+      clipId,
+      mode,
+    )
+    selectedVideoIds.value = []
+    selectedAudioRefs.value = []
+    selectedSubtitleIds.value = []
+    selectionAnchorVideoId.value = null
+    selectionAnchorAudioKey.value = null
+    selectionAnchorSubtitleId.value = null
+    selectedOverlayIds.value = res.selected
+    selectionAnchorOverlayId.value = res.anchorId
+    _selection.value = res.selected.length === 1 ? { kind: 'overlay', clipId: res.selected[0] } : null
+  }
+
+  function selectAllVideoClips() {
+    const ids = timeline.value.video_clips.map((c) => c.id)
+    if (!ids.length) {
+      clearSelection()
+      return
+    }
+    selectedVideoIds.value = ids
+    selectedAudioRefs.value = []
+    selectedSubtitleIds.value = []
+    selectedOverlayIds.value = []
+    selectionAnchorVideoId.value = ids[0]
+    selectionAnchorAudioKey.value = null
+    selectionAnchorSubtitleId.value = null
+    selectionAnchorOverlayId.value = null
+    _selection.value = ids.length === 1 ? { kind: 'video', clipId: ids[0] } : null
+  }
+
+  function setMarqueeSelection(payload: {
+    videoIds?: string[]
+    audioRefs?: AudioClipRef[]
+    subtitleIds?: string[]
+    overlayIds?: string[]
+  }) {
+    const vSet = new Set(payload.videoIds || [])
+    const orderedV = timeline.value.video_clips.filter((c) => vSet.has(c.id)).map((c) => c.id)
+    const aMap = new Map<string, AudioClipRef>()
+    for (const r of payload.audioRefs || []) aMap.set(encodeAudioRefKey(r.trackId, r.clipId), r)
+    const orderedA: AudioClipRef[] = []
+    for (const tr of timeline.value.audio_tracks) {
+      for (const c of tr.clips) {
+        const hit = aMap.get(encodeAudioRefKey(tr.id, c.id))
+        if (hit) orderedA.push(hit)
+      }
+    }
+    const sSet = new Set(payload.subtitleIds || [])
+    const orderedS = timeline.value.subtitle_clips.filter((s) => sSet.has(s.id)).map((s) => s.id)
+    const oSet = new Set(payload.overlayIds || [])
+    const orderedO = overlayClips.value.filter((o) => oSet.has(o.id)).map((o) => o.id)
+
+    selectedVideoIds.value = orderedV
+    selectedAudioRefs.value = orderedA
+    selectedSubtitleIds.value = orderedS
+    selectedOverlayIds.value = orderedO
+    selectionAnchorVideoId.value = orderedV[0] ?? null
+    selectionAnchorAudioKey.value = orderedA[0] ? encodeAudioRefKey(orderedA[0].trackId, orderedA[0].clipId) : null
+    selectionAnchorSubtitleId.value = orderedS[0] ?? null
+    selectionAnchorOverlayId.value = orderedO[0] ?? null
+
+    const total = orderedV.length + orderedA.length + orderedS.length + orderedO.length
+    if (total === 1) {
+      if (orderedV.length === 1) _selection.value = { kind: 'video', clipId: orderedV[0] }
+      else if (orderedA.length === 1) _selection.value = { kind: 'audio', trackId: orderedA[0].trackId, clipId: orderedA[0].clipId }
+      else if (orderedS.length === 1) _selection.value = { kind: 'subtitle', clipId: orderedS[0] }
+      else if (orderedO.length === 1) _selection.value = { kind: 'overlay', clipId: orderedO[0] }
+    } else {
+      _selection.value = null
+    }
+  }
+
   function reorderVideoClips(fromIndex: number, toIndex: number) {
     const len = timeline.value.video_clips.length
     if (fromIndex === toIndex || fromIndex < 0 || toIndex < 0 || fromIndex >= len || toIndex >= len) return
@@ -510,6 +874,139 @@ export function useTimelineStore() {
       const [moved] = draft.video_clips.splice(fromIndex, 1)
       draft.video_clips.splice(toIndex, 0, moved)
     })
+  }
+
+  function moveVideoClipSelection(dragFromIndex: number, toIndex: number) {
+    const sel = selectedVideoIds.value
+    const clips = timeline.value.video_clips
+    if (dragFromIndex < 0 || toIndex < 0 || dragFromIndex >= clips.length || toIndex >= clips.length) return
+    const dragged = clips[dragFromIndex]
+    if (!dragged || !selectedVideoIdSet.value.has(dragged.id) || sel.length <= 1) {
+      reorderVideoClips(dragFromIndex, toIndex)
+      return
+    }
+    const reordered = moveVideoClipsGroup(clips, sel, dragFromIndex, toIndex)
+    const unchanged = reordered.every((c, idx) => c.id === clips[idx].id)
+    if (unchanged) return
+    mutate(`移动 ${sel.length} 个片段位置`, (draft) => {
+      draft.video_clips = moveVideoClipsGroup(draft.video_clips, sel, dragFromIndex, toIndex)
+    })
+  }
+
+  function shiftSelectedVideoClipsOrder(direction: 'prev' | 'next' | 'start' | 'end') {
+    const sel = selectedVideoIds.value
+    if (!sel.length) return
+    const cur = timeline.value.video_clips
+    const nextOrder = shiftSelectedVideoClips(cur, sel, direction)
+    if (nextOrder.every((c, idx) => c.id === cur[idx].id)) return
+    const dirLabel =
+      direction === 'prev' ? '前移' : direction === 'next' ? '后移' : direction === 'start' ? '移至最前' : '移至最后'
+    mutate(`批量${dirLabel} ${sel.length} 个片段`, (draft) => {
+      draft.video_clips = shiftSelectedVideoClips(draft.video_clips, sel, direction)
+    })
+  }
+
+  function batchUpdateSelectedVideoClips(patch: BatchVideoClipPatch, label = '批量调整片段属性') {
+    const sel = selectedVideoIds.value
+    if (!sel.length) return
+    mutate(label, (draft) => {
+      applyBatchVideoPatch(draft.video_clips, sel, patch)
+    })
+  }
+
+  function duplicateSelectedVideoClips() {
+    const sel = selectedVideoIds.value
+    if (!sel.length) return
+    let duplicatedIds: string[] = []
+    mutate(`复制 ${sel.length} 个片段`, (draft) => {
+      const res = duplicateSelectedVideoClipsInPlace(draft.video_clips, sel, () => genClipId('vc'))
+      draft.video_clips = res.nextClips
+      duplicatedIds = res.duplicatedIds
+    })
+    if (duplicatedIds.length) {
+      selectedVideoIds.value = duplicatedIds
+      selectionAnchorVideoId.value = duplicatedIds[0]
+      _selection.value = duplicatedIds.length === 1 ? { kind: 'video', clipId: duplicatedIds[0] } : null
+      toast.success(`已复制 ${duplicatedIds.length} 个片段`)
+    }
+  }
+
+  function shiftSelectedAudioClipsBy(deltaMs: number, label = '批量移动音频位置') {
+    const refs = selectedAudioRefs.value
+    if (!refs.length) return
+    mutate(label, (draft) => {
+      shiftSelectedAudioClips(draft.audio_tracks, refs, deltaMs)
+    })
+  }
+
+  function batchUpdateSelectedAudioClips(
+    patch: { volume?: number; fade_in_ms?: number; fade_out_ms?: number },
+    label = '批量调节音频属性',
+  ) {
+    const refs = selectedAudioRefs.value
+    if (!refs.length) return
+    mutate(label, (draft) => {
+      applyBatchAudioPatch(draft.audio_tracks, refs, patch)
+    })
+  }
+
+  function shiftSelectedSubtitleClipsBy(deltaMs: number, label = '批量移动字幕位置') {
+    const sel = selectedSubtitleIds.value
+    if (!sel.length) return
+    mutate(label, (draft) => {
+      shiftSelectedSubtitleClips(draft.subtitle_clips, sel, deltaMs)
+    })
+  }
+
+  function batchUpdateSelectedSubtitleStyle(stylePatch: Partial<TimelineSubtitleStyle>, label = '批量调整字幕样式') {
+    const sel = selectedSubtitleIds.value
+    if (!sel.length) return
+    mutate(label, (draft) => {
+      applyBatchSubtitleStyle(draft.subtitle_clips, sel, stylePatch)
+    })
+  }
+
+  function shiftSelectedOverlayClipsBy(deltaMs: number, label = '批量移动叠加层时间') {
+    const sel = selectedOverlayIds.value
+    if (!sel.length) return
+    mutate(label, (draft) => {
+      draft.overlay_clips = draft.overlay_clips || []
+      shiftSelectedOverlayClips(draft.overlay_clips, sel, deltaMs)
+    })
+  }
+
+  function removeSelectedItems() {
+    const vSel = selectedVideoIds.value
+    const aSel = selectedAudioRefs.value
+    const sSel = selectedSubtitleIds.value
+    const oSel = selectedOverlayIds.value
+    const total = vSel.length + aSel.length + sSel.length + oSel.length
+    if (!total) return
+    if (total === 1) {
+      if (vSel.length === 1) removeVideoClip(vSel[0])
+      else if (aSel.length === 1) removeAudioClip(aSel[0].trackId, aSel[0].clipId)
+      else if (sSel.length === 1) removeSubtitleClip(sSel[0])
+      else if (oSel.length === 1) removeOverlayClip(oSel[0])
+      return
+    }
+    const vSet = new Set(vSel)
+    const aSet = new Set(aSel.map((r) => encodeAudioRefKey(r.trackId, r.clipId)))
+    const sSet = new Set(sSel)
+    const oSet = new Set(oSel)
+    mutate(`批量移除 ${total} 个选中片段`, (draft) => {
+      if (vSet.size) draft.video_clips = draft.video_clips.filter((c) => !vSet.has(c.id))
+      if (aSet.size) {
+        for (const tr of draft.audio_tracks) {
+          tr.clips = tr.clips.filter((c) => !aSet.has(encodeAudioRefKey(tr.id, c.id)))
+        }
+      }
+      if (sSet.size) draft.subtitle_clips = draft.subtitle_clips.filter((s) => !sSet.has(s.id))
+      if (oSet.size && draft.overlay_clips) {
+        draft.overlay_clips = draft.overlay_clips.filter((o) => !oSet.has(o.id))
+      }
+    })
+    clearSelection()
+    toast.success(`已移除 ${total} 个片段`)
   }
 
   function trimVideoClip(clipId: string, trimStartMs: number, trimEndMs: number) {
@@ -783,6 +1280,147 @@ export function useTimelineStore() {
       draft.subtitle_clips = draft.subtitle_clips.filter((s) => s.id !== clipId)
     })
     if (selection.value?.kind === 'subtitle' && selection.value.clipId === clipId) selection.value = null
+  }
+
+  async function addStickerOverlay(items: ResourceItem[], startMs: number, spanMs = 3000) {
+    if (!items.length || !(await ensureLoaded())) return
+    const metas = await Promise.all(items.map((r) => getResourceMetaCached(r.id).catch(() => null)))
+    const start = Math.max(0, Math.round(startMs))
+    const maxEnd = Math.max(start + 1200, durationMs.value || start + spanMs)
+    const end = Math.min(maxEnd, start + Math.max(600, spanMs))
+    const frameDims = (() => {
+      if (aspectRatio.value === '9:16') return { w: 540, h: 960 }
+      if (aspectRatio.value === '1:1') return { w: 640, h: 640 }
+      return { w: 960, h: 540 }
+    })()
+
+    let lastId: string | null = null
+    mutate(`添加 ${items.length} 张贴图`, (draft) => {
+      draft.overlay_clips = draft.overlay_clips || []
+      items.forEach((r, idx) => {
+        const oid = genClipId('ov')
+        lastId = oid
+        const meta = metas[idx]
+        const mw = Number(meta?.width) > 0 ? Number(meta!.width) : 1
+        const mh = Number(meta?.height) > 0 ? Number(meta!.height) : 1
+        const nw = 0.28
+        const rawH = (nw * frameDims.w * mh) / (mw * frameDims.h)
+        const nh = Math.max(0.08, Math.min(0.65, Math.round(rawH * 1000) / 1000))
+        const off = (idx % 4) * 0.03
+        const rect = clampOverlayRect({
+          x: Math.max(0, 0.36 + off - nw * 0.1),
+          y: Math.max(0, 0.28 + off),
+          w: nw,
+          h: nh,
+        })
+        draft.overlay_clips!.push({
+          id: oid,
+          kind: 'sticker',
+          title: r.filename,
+          resource_id: r.id,
+          start_ms: start,
+          end_ms: Math.max(start + MIN_CLIP_MS, end),
+          ...rect,
+          opacity: 1.0,
+        })
+      })
+    })
+    if (lastId) selection.value = { kind: 'overlay', clipId: lastId }
+    toast.success(`已添加 ${items.length} 张贴图到画面`)
+  }
+
+  function addTextOverlay(startMs: number, text = '双击或右侧改字', spanMs = 3000): string {
+    const oid = genClipId('ov')
+    const start = Math.max(0, Math.round(startMs))
+    const maxEnd = Math.max(start + 1200, durationMs.value || start + spanMs)
+    const end = Math.min(maxEnd, start + Math.max(600, spanMs))
+    mutate('添加画中文字', (draft) => {
+      draft.overlay_clips = draft.overlay_clips || []
+      draft.overlay_clips.push({
+        id: oid,
+        kind: 'text',
+        title: text.slice(0, 32),
+        start_ms: start,
+        end_ms: Math.max(start + MIN_CLIP_MS, end),
+        x: 0.22,
+        y: 0.14,
+        w: 0.56,
+        h: 0.16,
+        opacity: 1.0,
+        text,
+        font_size: 40,
+        color: '#FFFFFF',
+        stroke_color: '#000000',
+        stroke_width: 2.5,
+        bg_color: '#000000',
+        bg_opacity: 0.0,
+      })
+    })
+    selection.value = { kind: 'overlay', clipId: oid }
+    return oid
+  }
+
+  function addMosaicOverlay(startMs: number, spanMs = 3000): string {
+    const oid = genClipId('ov')
+    const start = Math.max(0, Math.round(startMs))
+    const maxEnd = Math.max(start + 1200, durationMs.value || start + spanMs)
+    const end = Math.min(maxEnd, start + Math.max(600, spanMs))
+    mutate('添加局部马赛克', (draft) => {
+      draft.overlay_clips = draft.overlay_clips || []
+      draft.overlay_clips.push({
+        id: oid,
+        kind: 'mosaic',
+        title: '局部马赛克',
+        start_ms: start,
+        end_ms: Math.max(start + MIN_CLIP_MS, end),
+        x: 0.35,
+        y: 0.35,
+        w: 0.28,
+        h: 0.22,
+        opacity: 1.0,
+        mosaic_mode: 'pixelate',
+        intensity: 18,
+      })
+    })
+    selection.value = { kind: 'overlay', clipId: oid }
+    return oid
+  }
+
+  function updateOverlayClip(clipId: string, patch: Partial<TimelineOverlayClip>, label = '调整叠加层') {
+    mutate(label, (draft) => {
+      const ov = draft.overlay_clips?.find((o) => o.id === clipId)
+      if (!ov) return
+      Object.assign(ov, patch)
+      if (patch.x !== undefined || patch.y !== undefined || patch.w !== undefined || patch.h !== undefined) {
+        const clamped = clampOverlayRect({ x: ov.x, y: ov.y, w: ov.w, h: ov.h })
+        ov.x = clamped.x
+        ov.y = clamped.y
+        ov.w = clamped.w
+        ov.h = clamped.h
+      }
+      if (ov.kind === 'text' && patch.text !== undefined) {
+        ov.title = patch.text.trim().slice(0, 32) || '画中文字'
+      }
+    })
+  }
+
+  function duplicateOverlayClip(clipId: string) {
+    const nextId = genClipId('ov')
+    mutate('复制叠加层', (draft) => {
+      const list = draft.overlay_clips || []
+      const orig = list.find((o) => o.id === clipId)
+      if (!orig) return
+      const rect = clampOverlayRect({ x: orig.x + 0.04, y: orig.y + 0.04, w: orig.w, h: orig.h })
+      list.push({ ...JSON.parse(JSON.stringify(orig)), id: nextId, ...rect })
+    })
+    selection.value = { kind: 'overlay', clipId: nextId }
+  }
+
+  function removeOverlayClip(clipId: string) {
+    mutate('删除叠加层', (draft) => {
+      draft.overlay_clips = (draft.overlay_clips || []).filter((o) => o.id !== clipId)
+    })
+    if (selection.value?.kind === 'overlay' && selection.value.clipId === clipId) selection.value = null
   }
 
   async function importSubtitles(opts: {
@@ -1061,7 +1699,7 @@ export function useTimelineStore() {
         // ignore
       }
       ensurePollingIfActive()
-    }, 2000)
+    }, 1200)
   }
 
   function upsertRender(job: FreeCanvasTimelineRender) {
@@ -1097,7 +1735,9 @@ export function useTimelineStore() {
     fps.value = opts.fps
     dirty = true
     const saved = await saveNow()
-    if (!saved) return null
+    if (!saved) {
+      throw new Error(saveError.value || '保存时间轴草稿失败，无法提交导出')
+    }
     const job = await freeCanvasTimelineApi.startRender(boardId.value, activeTimelineId.value, {
       lock_version: lockVersion.value,
       resolution_preset: opts.resolution_preset,
@@ -1415,9 +2055,41 @@ export function useTimelineStore() {
     durationMs,
     selectedClipId,
     selection,
+    selectedVideoIds,
+    selectedAudioRefs,
+    selectedSubtitleIds,
+    selectedOverlayIds,
+    selectedVideoClips,
+    selectedAudioItems,
+    selectedSubtitles,
+    overlayClips,
+    selectedOverlay,
+    selectedOverlays,
+    totalSelectedCount,
+    isBatchSelection,
     selectedClip,
     selectedAudio,
     selectedSubtitle,
+    isVideoClipSelected,
+    isAudioClipSelected,
+    isSubtitleClipSelected,
+    isOverlayClipSelected,
+    clearSelection,
+    selectVideoClip,
+    selectAudioClip,
+    selectSubtitleClip,
+    selectOverlayClip,
+    selectAllVideoClips,
+    setMarqueeSelection,
+    moveVideoClipSelection,
+    shiftSelectedVideoClipsOrder,
+    batchUpdateSelectedVideoClips,
+    duplicateSelectedVideoClips,
+    shiftSelectedAudioClipsBy,
+    batchUpdateSelectedAudioClips,
+    shiftSelectedSubtitleClipsBy,
+    batchUpdateSelectedSubtitleStyle,
+    removeSelectedItems,
     nodeClipRanks,
     editorDockOpen,
     editorFullscreen,
@@ -1461,6 +2133,13 @@ export function useTimelineStore() {
     updateSubtitleClip,
     updateSubtitleStyle,
     removeSubtitleClip,
+    addStickerOverlay,
+    addTextOverlay,
+    addMosaicOverlay,
+    updateOverlayClip,
+    duplicateOverlayClip,
+    removeOverlayClip,
+    shiftSelectedOverlayClipsBy,
     importSubtitles,
     setAspectRatio,
     setCanvasFitMode,

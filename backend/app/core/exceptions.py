@@ -17,7 +17,7 @@ def register_exception_handlers(app: FastAPI) -> None:
         import logging
 
         logging.getLogger("app.request").warning(
-            "422 %s %s detail=%s", request.method, request.url.path, exc.errors()[:3]
+            "422 %s %s detail=%s", request.method, request.url.path, _sanitize_detail(exc.errors()[:3])
         )
         return JSONResponse(
             status_code=422,

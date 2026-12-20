@@ -100,5 +100,13 @@ class Settings(BaseSettings):
     admin_username: str = "admin"
     admin_password: str = "admin123"
 
+    # 系统升级（Docker Hub + 独立 Updater 容器）
+    upgrade_backend_repo: str = "cloners/comfyui-console-backend"
+    upgrade_frontend_repo: str = "cloners/comfyui-console-frontend"
+    upgrade_github_repo: str = "lifeye-sh/comfyui-console"
+    upgrade_registry_mirror: str = ""
+    updater_url: str = ""
+    updater_token: str = ""
+
 
 settings = Settings()

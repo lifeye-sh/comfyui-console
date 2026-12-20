@@ -12,6 +12,8 @@ import {
   type ImageProvider,
 } from '@/api/modules'
 import AssetPicker from '@/v2/components/AssetPicker.vue'
+import PromptAssistBar from '@/v2/components/PromptAssistBar.vue'
+import { buildPromptAssistPayload, sharedPromptAssistPrefs } from '@/v2/components/promptAssistState'
 import type { ResourceItem } from '@/v2/features/assets/model'
 import { workflowDefaults, workflowPayload, promptParameter, type SelectSettings } from '@/v2/features/generate/workflowParameters'
 import type { RuntimeWorkflow } from '@/v2/features/generation-config/model'
@@ -238,7 +240,8 @@ async function pollJob() {
 }
 
 async function submitGen() {
-  if (submitting.value || !promptText.value.trim()) return
+  const autoCanEmpty = sharedPromptAssistPrefs.autoEnabled && sharedPromptAssistPrefs.useImages && refIds.value.length > 0
+  if (submitting.value || (!promptText.value.trim() && !autoCanEmpty)) return
   error.value = ''
   const targetType = service.value === 'gemini' ? mixedType.value : genTypes.value.find((t) => t.id === genTypeId.value)
   if (!targetType) {
@@ -277,6 +280,12 @@ async function submitGen() {
     }
     params = workflowPayload(activeWorkflow.value!.parameters, seed)
   }
+
+  const pa = buildPromptAssistPayload(sharedPromptAssistPrefs, {
+    mode: service.value === 'gemini' ? 'gemini_image' : (refIds.value.length ? 'ref_image' : 't2i'),
+    promptKey: service.value === 'gemini' ? 'prompt' : (promptParameter(activeWorkflow.value?.parameters || [])?.key || 'prompt'),
+  })
+  if (pa) params.__prompt_assist = pa
 
   submitting.value = true
   try {
@@ -373,6 +382,15 @@ onUnmounted(stopPoll)
       <label class="f-col">
         <span>生成提示词</span>
         <textarea v-model="promptText" rows="3" />
+        <PromptAssistBar
+          :model-value="promptText"
+          :execution-provider="service === 'gemini' ? 'gemini_image' : 'comfyui'"
+          :mode="service === 'gemini' ? 'gemini_image' : (refIds.length ? 'ref_image' : 't2i')"
+          media-type="image"
+          :image-ids="refIds"
+          :disabled="submitting"
+          @apply="promptText = $event"
+        />
       </label>
 
       <div class="ag-refs">
@@ -400,7 +418,7 @@ onUnmounted(stopPoll)
         <span v-if="job" class="job-pill" :class="{ fail: job.status === 'FAILED', ok: job.status === 'SUCCESS' }">
           任务 #{{ job.taskId }} · {{ job.status }} ({{ Math.round(job.progress) }}%)
         </span>
-        <button type="button" class="btn-gen" :disabled="submitting || !promptText.trim()" @click="submitGen">
+        <button type="button" class="btn-gen" :disabled="submitting || (!promptText.trim() && !(sharedPromptAssistPrefs.autoEnabled && sharedPromptAssistPrefs.useImages && refIds.length))" @click="submitGen">
           {{ submitting ? '提交中…' : '✨ 提交 AI 生成' }}
         </button>
       </div>

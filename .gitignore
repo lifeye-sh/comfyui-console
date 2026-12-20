@@ -35,6 +35,7 @@ dist/
 # Runtime data
 /backend/data/*
 !/backend/data/.gitkeep
+/outputs/
 
 # Env
 .env

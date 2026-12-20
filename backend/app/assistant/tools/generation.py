@@ -26,14 +26,11 @@ MEDIA_SLOTS = {"image", "video", "audio"}
 MAX_COUNT = 8
 
 
-def _param_specs(db: Session, gt: GenerationType) -> list[dict]:
-    """参数表：发布版 config 优先，回退 param_template（配置驱动，不硬编码 17 类）。"""
+def runtime_workflows(db: Session, gt: GenerationType) -> list[dict]:
+    from app.services.generation_type_config_service import build_runtime_workflows
+
     published = db.get(GenerationTypeConfigVersion, gt.published_config_version_id) if gt.published_config_version_id else None
-    config = (published.config or {}) if published is not None else {}
-    raw = config.get("parameters") or gt.param_template or []
-    if isinstance(raw, dict):
-        raw = raw.get("parameters") or raw.get("values") or []
-    return [spec for spec in raw if isinstance(spec, dict)]
+    return build_runtime_workflows(db, gt, published.config if published else {})
 
 
 def _slot_specs(specs: list[dict]) -> list[dict]:
@@ -138,7 +135,8 @@ def _draft_gemini(
     }
     slots = {"reference_resource_ids": reference_ids} if reference_ids else {}
     return {
-        "ok": True,
+        "ok": not missing,
+        **({"code": "invalid_params", "message": "请补充：" + "、".join(missing)} if missing else {}),
         "type_id": gt.id,
         "type_code": gt.code,
         "type_name": gt.name,
@@ -163,42 +161,51 @@ def _draft_comfyui(
     """ComfyUI 工作流路径：默认工作流版本 + validate_task_params。"""
     from app.services.workflow_service import validate_task_params
 
-    version = None
-    if body.workflow_version_id:
-        version = db.get(WorkflowVersion, int(body.workflow_version_id))
-        if version is None:
-            return {"ok": False, "code": "version_not_found", "message": "工作流版本不存在"}
-    elif gt.default_workflow_id:
-        workflow = gt.default_workflow
-        if workflow is not None:
-            version = db.get(WorkflowVersion, workflow.current_version_id) if workflow.current_version_id else None
-    if version is None:
-        return {
-            "ok": False,
-            "code": "no_workflow",
-            "message": f"生成类型 {gt.code} 未配置可用的默认工作流，无法生成",
-        }
+    from app.short_drama.free_canvas_run import _coerce_param_values, _fill_param_defaults, _prompt_text_key
 
-    specs = _param_specs(db, gt)
-    params = dict(body.params or {})
-    # 把 inputs 合并进 params（slot key -> id 或 list），再交给 validate 统一校验归属/类型/数量
-    for slot, ids in (body.inputs or {}).items():
-        if slot.endswith("__mask"):
-            params[slot] = ids
-            continue
-        spec = next((s for s in specs if s.get("key") == slot), None)
-        if spec is None:
-            warnings.append(f"参数表里没有 {slot} 槽位，已忽略")
-            continue
-        params[slot] = list(ids) if spec.get("multiple") else (ids[0] if ids else None)
-
+    choices = runtime_workflows(db, gt)
+    choice = next((w for w in choices if (w["workflow_version_id"] == body.workflow_version_id
+                                          if body.workflow_version_id else w["is_default"])), None)
+    if not choice:
+        if body.workflow_version_id:
+            return {"ok": False, "code": "version_not_found", "message": "该版本未绑定到此生成类型或已停用"}
+        return {"ok": False, "code": "no_workflow", "message": f"生成类型 {gt.code} 没有已启用的工作流"}
+    version = db.get(WorkflowVersion, choice["workflow_version_id"])
+    specs = choice["parameters"]
+    params = dict(body.params)
+    keys = {s["key"] for s in specs}
+    prompt_key = _prompt_text_key(specs)
+    if prompt_key and "prompt" not in keys and "prompt" in params:
+        params.setdefault(prompt_key, params.pop("prompt"))
+    slots_by_key = {s["key"]: s for s in _slot_specs(specs)}
+    images = [k for k, s in slots_by_key.items() if s["type"] == "image"]
+    if len(images) == 1:
+        for alias in ("input_image", "image"):
+            if alias not in keys and alias in params:
+                params.setdefault(images[0], params.pop(alias))
+    for slot, ids in body.inputs.items():
+        key = slot.removesuffix("__mask")
+        if key not in keys and key in ("image", "input_image") and len(images) == 1:
+            key = images[0]
+        if key not in slots_by_key:
+            missing.append(f"未知素材槽 {slot}，可用槽位：{', '.join(slots_by_key) or '无'}")
+        elif slot.endswith("__mask"):
+            if len(ids) == 1 and key in images:
+                params[key + "__mask"] = ids[0]
+            else:
+                missing.append(f"{slot} 需要一张遮罩图")
+        elif ids:
+            params[key] = list(ids)
+    _fill_param_defaults(db, params, specs)
+    _coerce_param_values(params, specs)
     clean, errors = validate_task_params(db, version, params, user.id)
     missing.extend(errors)
-
     for spec in specs:
-        key = str(spec.get("key") or "")
-        if spec.get("required") and not clean.get(key):
+        key = spec["key"]
+        if spec.get("required") and clean.get(key) in (None, "", []):
             missing.append(str(spec.get("label") or key))
+    if gt.code in ("i2v", "img2prompt") and images and not any(clean.get(key) for key in images):
+        missing.append("请提供图片素材，输入槽：" + ", ".join(images))
     missing = list(dict.fromkeys(missing))
 
     if body.workflow_version_id is None and version is not None:
@@ -214,7 +221,8 @@ def _draft_comfyui(
         slots[key] = [int(i) for i in ids]
 
     return {
-        "ok": len(missing) == 0,
+        "ok": not missing,
+        **({"code": "invalid_params", "message": "；".join(missing)} if missing else {}),
         "type_id": gt.id,
         "type_code": gt.code,
         "type_name": gt.name,

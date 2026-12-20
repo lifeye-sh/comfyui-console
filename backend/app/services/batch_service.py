@@ -130,6 +130,19 @@ def submit_batch(db: Session, batch: Batch, *, commit: bool = True) -> dict:
     for t in batch.tasks:
         if t.status != "DRAFT":
             continue
+        if (t.params or {}).get("__execution_provider") == "tela":
+            from app.services.tela_service import validate_task, TelaError
+            try:
+                validate_task(db, t)
+            except TelaError as exc:
+                t.error = str(exc)
+                invalid += 1
+                continue
+            t.workflow_version_id = None
+            t.status = "PENDING"
+            t.error = None
+            enqueued += 1
+            continue
         if (t.params or {}).get("__execution_provider") == "gemini_image":
             provider_id = int((t.params or {}).get("__provider_config_id") or 0)
             image_provider = db.get(ImageProviderConfig, provider_id)
@@ -142,14 +155,22 @@ def submit_batch(db: Session, batch: Batch, *, commit: bool = True) -> dict:
                 t.error = "Gemini Image 只允许用于混合生图"
                 invalid += 1
                 continue
-            if not str((t.params or {}).get("prompt") or "").strip():
-                t.error = "请填写图片提示词"
-                invalid += 1
-                continue
             reference_ids = (t.params or {}).get("reference_resource_ids") or []
             if not isinstance(reference_ids, list):
                 reference_ids = [reference_ids]
                 t.params = {**(t.params or {}), "reference_resource_ids": reference_ids}
+            from app.services.prompt_assist_service import has_pending_prompt_assist
+            pa_cfg = (t.params or {}).get("__prompt_assist") if isinstance(t.params, dict) else None
+            allow_empty_prompt = (
+                has_pending_prompt_assist(t.params)
+                and bool(reference_ids)
+                and isinstance(pa_cfg, dict)
+                and pa_cfg.get("use_images", True) is not False
+            )
+            if not str((t.params or {}).get("prompt") or "").strip() and not allow_empty_prompt:
+                t.error = "请填写图片提示词"
+                invalid += 1
+                continue
             invalid_reference = next((rid for rid in reference_ids if not db.get(Resource, int(rid))), None)
             if invalid_reference is not None:
                 t.error = f"参考图片不存在：#{invalid_reference}"
@@ -171,6 +192,7 @@ def submit_batch(db: Session, batch: Batch, *, commit: bool = True) -> dict:
         if version and version.param_schema:
             reserved_context = (t.params or {}).get("__asset_context")
             reserved_canvas = (t.params or {}).get("__canvas_ref")
+            reserved_prompt_assist = (t.params or {}).get("__prompt_assist")
             clean_params, validation_errors = workflow_service.validate_task_params(
                 db, version, t.params or {}, t.user_id
             )
@@ -178,6 +200,8 @@ def submit_batch(db: Session, batch: Batch, *, commit: bool = True) -> dict:
                 clean_params["__asset_context"] = reserved_context
             if isinstance(reserved_canvas, dict):
                 clean_params["__canvas_ref"] = reserved_canvas
+            if isinstance(reserved_prompt_assist, dict) and reserved_prompt_assist.get("enabled"):
+                clean_params["__prompt_assist"] = reserved_prompt_assist
         elif version:
             # Legacy workflow versions may not have a schema snapshot yet.
             clean_params, validation_errors = dict(t.params or {}), []

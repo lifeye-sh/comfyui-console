@@ -11,7 +11,10 @@ import '@vue-flow/node-resizer/dist/style.css'
 import { Background } from '@vue-flow/background'
 import { MiniMap } from '@vue-flow/minimap'
 import { Controls } from '@vue-flow/controls'
+import { getAccessToken } from '@/api/client'
 import { freeCanvasApi, resourceApi, workflowApi, settingsApi, type FreeCanvasBoard, type FreeCanvasBoardSummary, type GlobalAssetItem, type GlobalAssetVariant } from '@/api/modules'
+import ContextMenu, { type ContextMenuItem } from '@/v2/components/ContextMenu.vue'
+import { buildPromptAssistPayload, inferPromptAssistMode, sharedPromptAssistPrefs } from '@/v2/components/promptAssistState'
 import type { ResourceItem } from '@/v2/features/assets/model'
 import { useAuthStore } from '@/stores/auth'
 import { captureFragment, instantiateFragment, type CanvasFragment } from './nodeClipboard'
@@ -28,6 +31,7 @@ import GeneratorNode from './GeneratorNode.vue'
 import NoteNode from './NoteNode.vue'
 import LabelPopover from './LabelPopover.vue'
 import RunBar from './RunBar.vue'
+import VideoCompareDialog from './VideoCompareDialog.vue'
 import { layoutActions, planNodeLayout, type LayoutAction } from './nodeLayout'
 import { useCanvasHistory, type GeometryChange, type FragmentNode } from './useCanvasHistory'
 import WorkflowPickerModal from './WorkflowPickerModal.vue'
@@ -101,6 +105,7 @@ const {
   addSelectedNodes,
   removeSelectedElements,
   setCenter,
+  fitView,
   getViewport,
   vueFlowRef,
 } = useVueFlow(FLOW_ID)
@@ -176,6 +181,69 @@ const canvasApi: CanvasApi = {
   },
   extractFirstFrame(nodeId) {
     return extractEdgeFrameFromCanvas(nodeId, 'first')
+  },
+  async appendTakes(nodeIds) {
+    if (guardMobile() || !nodeIds.length || !await finishEditing()) return false
+    const nodes = nodeIds.map(id => flowNodes.value.find(n => n.id === id))
+    if (nodes.some(n => !n || n.type !== 'content' || persistedNodeId(n.id) <= 0)) return false
+    if (!await timelineStore.ensureLoaded()) return false
+    const fresh = nodes.filter(n => !timelineStore.nodeClipRanks.value.get(persistedNodeId(n!.id))?.length)
+    if (!fresh.length) {
+      toast.info('所选片段已在时间轴')
+      return true
+    }
+    await addNodesToEditor(fresh as FlowNode<CanvasNodeData>[])
+    return true
+  },
+  async createShots(nodeId, prompts, promptKey, submit) {
+    const src = flowNodes.value.find(n => n.id === nodeId && n.type === 'generator')
+    if (!src?.data || !prompts.length || prompts.length > 12 || runRunning.value) return false
+    const base = src.data.canvas.payload
+    const group = newCanvasClientId()
+    const links = flowEdges.value.filter(e => e.target === nodeId)
+      .sort((a, b) => (Number(a.id) > 0 ? Number(a.id) : Infinity) - (Number(b.id) > 0 ? Number(b.id) : Infinity))
+    const connections: Connection[] = []
+    const left = Math.max(...flowNodes.value.map(n => n.position.x + (findNode(n.id)?.dimensions?.width || 340))) + 100
+    const shots = prompts.map((prompt, i) => {
+      const copy = JSON.parse(JSON.stringify(base))
+      for (const key of ['run', 'take_locked', 'selected_take', 'canvas_client_id']) delete copy[key]
+      copy.prompt = prompt
+      if (!['tela','gemini_image'].includes(copy.execution_provider)) copy.params = { ...copy.params, [promptKey]: prompt }
+      copy.shot_group = group
+      copy.shot_number = i + 1
+      copy.title = '分镜 ' + (i + 1)
+      const shot = newNode('generator', copy, { x: left + i * 820, y: src.position.y })
+      for (const e of links) connections.push({ source: e.source, sourceHandle: e.sourceHandle || 'out',
+        target: shot.id, targetHandle: e.targetHandle || 'in' })
+      return shot
+    })
+    if (!addCanvasNodes(shots, connections, '批量创建分镜')) return false
+    if (submit) await runFromCanvas(shots.map(n => n.id))
+    return true
+  },
+  async composeShot(nodeId, prompt, maskId, continueShot, tracked) {
+    const frame = continueShot ? await extractEdgeFrameFromCanvas(nodeId, 'tail') : undefined
+    if (continueShot && !frame) return false
+    const src = flowNodes.value.find(n => frame ? persistedNodeId(n.id) === frame.id : n.id === nodeId)
+    if (!src) return false
+    const video = src.data?.canvas.payload.media_type === 'video'
+    const mode = maskId ? (video ? 'video_inpaint' : 'image_inpaint') : video ? 't2v' : 'i2v'
+    const { x, y } = src.position
+    const generator = newNode('generator', {
+      execution_provider: 'tela', tela: { mode }, prompt,
+    }, { x: x + Math.max(380, (findNode(src.id)?.dimensions?.width || 0) + 60), y })
+    const link = (source: string) => ({ source, target: generator.id, sourceHandle: 'out', targetHandle: 'in' })
+    const links = mode === 't2v' ? [] : [link(src.id)]
+    const nodes = [generator]
+    if (maskId) {
+      const mask = newNode('content', {
+        resource_id: maskId, media_type: tracked ? 'video' : 'image', source: 'uploads',
+        title: tracked ? '跟踪遮罩' : '静态遮罩', mask_source_id: src.data?.canvas.payload.resource_id,
+      }, { x, y: y + Math.max(340, (findNode(src.id)?.dimensions?.height || 0) + 50) })
+      nodes.unshift(mask)
+      links.push(link(mask.id))
+    }
+    return addCanvasNodes(nodes, links, maskId ? '遮罩重绘' : '创建分镜')
   },
   extractTailFrame(nodeId) {
     return extractEdgeFrameFromCanvas(nodeId, 'tail')
@@ -271,6 +339,7 @@ async function load() {
   pickerTarget = ''
   assetPicker.value = null
   paneMenu.open = false
+  nodeMenu.open = false
   try {
     if (!projectId.value) {
       // 独立入口首载（无 projectId）：拿当前用户的默认画布项目（后端自动建"个人画布"项目）
@@ -1061,12 +1130,214 @@ onMoveEnd((ev) => {
   scheduleSave()
 })
 
-/** 右键节点 → 自由标签弹层（目标节点未必处于选中态）。 */
+const nodeMenu = reactive<{ open: boolean; x: number; y: number; title: string; items: ContextMenuItem[] }>({
+  open: false,
+  x: 0,
+  y: 0,
+  title: '',
+  items: [],
+})
+
+async function downloadCanvasResource(resourceId: number, filename?: string) {
+  try {
+    const r = await fetch(resourceApi.fileUrl(resourceId), {
+      headers: { Authorization: `Bearer ${getAccessToken() || ''}` },
+    })
+    if (!r.ok) return
+    const blob = await r.blob()
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = filename || `resource-${resourceId}`
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  } catch {
+    toast.error('下载失败')
+  }
+}
+
+function disconnectNodeEdges(nodeId: string) {
+  const ids = flowEdges.value
+    .filter((e) => e.source === nodeId || e.target === nodeId)
+    .map((e) => e.id)
+  if (ids.length) replaceEdges(ids, [], '断开节点连线')
+}
+
+/** 右键节点 → 节点快捷上下文菜单（支持单选与多选批量操作）。 */
 function onNodeContextMenu(ev: NodeMouseEvent) {
   if (guardMobile()) return
   ev.event.preventDefault()
-  const selected = getSelectedNodes.value.map(n => n.id)
-  openLabels(ev.event as MouseEvent, selected.includes(ev.node.id) ? selected : [ev.node.id])
+  paneMenu.open = false
+  labelPop.open = false
+
+  const mouseEv = ev.event as MouseEvent
+  const curSelected = getSelectedNodes.value.map((n) => n.id)
+  const isBatch = curSelected.length > 1 && curSelected.includes(ev.node.id)
+  if (!isBatch) {
+    removeSelectedElements()
+    const gn = findNode(ev.node.id)
+    if (gn) addSelectedNodes([gn])
+  }
+
+  const targetIds = isBatch ? curSelected : [ev.node.id]
+  const targets = targetIds
+    .map((id) => flowNodes.value.find((n) => n.id === id))
+    .filter((n): n is FlowNode<CanvasNodeData> => Boolean(n))
+  if (!targets.length) return
+
+  const items: ContextMenuItem[] = []
+
+  if (targets.length > 1) {
+    const genIds = targets.filter((n) => n.data?.canvas?.kind === 'generator').map((n) => n.id)
+    const editorNodes = targets.filter((n) => {
+      const c = n.data?.canvas
+      const p = (c?.payload || {}) as Record<string, any>
+      return c?.kind === 'content' && Number(p.resource_id) > 0 && ['video', 'image', 'audio'].includes(String(p.media_type || 'image'))
+    })
+    const mediaNodes = targets.filter((n) => {
+      const c = n.data?.canvas
+      const p = (c?.payload || {}) as Record<string, any>
+      return c?.kind === 'content' && Number(p.resource_id) > 0 && (p.media_type === 'image' || p.media_type === 'video' || !p.media_type)
+    })
+    const videoNodes = targets.filter((n) => {
+      const c = n.data?.canvas
+      const p = (c?.payload || {}) as Record<string, any>
+      return c?.kind === 'content' && Number(p.resource_id) > 0 && p.media_type === 'video'
+    })
+
+    if (genIds.length) {
+      items.push({ key: 'b-run', icon: '▶', label: `运行生成节点 (${genIds.length})`, accent: true, disabled: runRunning.value, action: () => void runFromCanvas(genIds) })
+    }
+    if (editorNodes.length) {
+      items.push({
+        key: 'b-editor',
+        icon: '✂',
+        label: `加入剪辑台 (${editorNodes.length})`,
+        accent: true,
+        action: () => {
+          void addNodesToEditor(editorNodes)
+          timelineStore.editorDockOpen.value = true
+        },
+      })
+    }
+    if (mediaNodes.length) {
+      items.push({ key: 'b-ai', icon: '✦', label: `加到小映 (${mediaNodes.length})`, action: () => attachSelectionToAssistant() })
+    }
+    if (videoNodes.length === 2) {
+      items.push({ key: 'b-cmp', icon: '⇄', label: '同步对比视频', action: () => compareVideos() })
+    }
+    if (videoNodes.length >= 2) {
+      items.push({ key: 'b-merge', icon: '🎞', label: `快速合并视频 (${videoNodes.length})`, disabled: mergingVideos.value, action: () => void mergeSelectedVideos() })
+    }
+    if (items.length) items.push({ key: 'b-div1', divider: true })
+
+    items.push(
+      { key: 'b-label', icon: '🏷', label: '批量设置标签…', action: () => openLabels(mouseEv, targetIds) },
+      { key: 'b-align-x', icon: '⊞', label: '水平分布整理', action: () => alignSelection('spaceX') },
+      { key: 'b-align-l', icon: '⊟', label: '左对齐', action: () => alignSelection('left') },
+      { key: 'b-dup', icon: '⧉', label: '创建副本', shortcut: 'Ctrl+D', action: () => duplicateSelection() },
+      { key: 'b-copy', icon: '📋', label: '复制节点', shortcut: 'Ctrl+C', action: () => copySelection() },
+      { key: 'b-div2', divider: true },
+      { key: 'b-del', icon: '🗑', label: `删除所选节点 (${targets.length})`, shortcut: 'Del', danger: true, action: () => deleteSelection() },
+    )
+
+    nodeMenu.title = `已选 ${targets.length} 个节点`
+    nodeMenu.items = items
+    nodeMenu.x = mouseEv.clientX
+    nodeMenu.y = mouseEv.clientY
+    nodeMenu.open = true
+    return
+  }
+
+  const node = targets[0]
+  const c = node.data?.canvas
+  const kind = c?.kind || 'content'
+  const p = (c?.payload || {}) as Record<string, any>
+  const hasEdges = flowEdges.value.some((e) => e.source === node.id || e.target === node.id)
+
+  if (kind === 'generator') {
+    const provider = String(p.execution_provider || 'comfyui')
+    items.push({
+      key: 'g-run',
+      icon: '▶',
+      label: '运行生成节点',
+      accent: true,
+      disabled: runRunning.value,
+      action: () => void runFromCanvas([node.id]),
+    })
+    if (provider === 'comfyui') {
+      items.push({
+        key: 'g-wf',
+        icon: '⚙',
+        label: p.workflow_version_id ? '切换工作流…' : '选择工作流…',
+        action: () => canvasApi.openWorkflowPicker(node.id),
+      })
+    }
+    items.push({ key: 'g-conn', icon: '🔗', label: '连线输出到…', action: () => canvasApi.startTapConnect(node.id) })
+  } else if (kind === 'content') {
+    const rid = Number(p.resource_id) || 0
+    const mType = String(p.media_type || 'image')
+    if (rid > 0 && ['video', 'image', 'audio'].includes(mType)) {
+      items.push({
+        key: 'c-editor',
+        icon: '✂',
+        label: '加入剪辑台',
+        accent: true,
+        action: () => {
+          void addNodesToEditor([node])
+          timelineStore.editorDockOpen.value = true
+        },
+      })
+    }
+    if (rid > 0 && (mType === 'image' || mType === 'video')) {
+      items.push({ key: 'c-ai', icon: '✦', label: '加到小映', action: () => attachSingleNodeToAssistant(node) })
+    }
+    if (rid > 0 && mType === 'video') {
+      items.push(
+        { key: 'c-first', icon: '🎞', label: '截取首帧', action: () => void extractEdgeFrameFromCanvas(node.id, 'first') },
+        { key: 'c-tail', icon: '🎞', label: '截取尾帧', action: () => void extractEdgeFrameFromCanvas(node.id, 'tail') },
+      )
+    }
+    if (rid > 0 && mType === 'image') {
+      items.push({
+        key: 'c-global',
+        icon: '🏛',
+        label: '存入角色/场景库',
+        action: () => canvasApi.openCaptureGlobalAsset(rid, String(p.prompt || p.title || '')),
+      })
+    }
+    items.push({ key: 'c-repick', icon: '🗀', label: '从素材库重选…', action: () => canvasApi.openAssetPicker(node.id) })
+    if (rid > 0) {
+      items.push({ key: 'c-dl', icon: '⬇', label: '下载原文件', action: () => void downloadCanvasResource(rid, String(p.filename || p.title || '')) })
+    }
+    items.push({ key: 'c-conn', icon: '🔗', label: '连线输出到…', action: () => canvasApi.startTapConnect(node.id) })
+  } else {
+    items.push({ key: 'n-conn', icon: '🔗', label: '连线输出到…', action: () => canvasApi.startTapConnect(node.id) })
+  }
+
+  items.push(
+    { key: 'div-common', divider: true },
+    { key: 'n-label', icon: '🏷', label: '设置标签…', action: () => openLabels(mouseEv, [node.id]) },
+    { key: 'n-dup', icon: '⧉', label: '创建副本', shortcut: 'Ctrl+D', action: () => duplicateSelection() },
+    { key: 'n-copy', icon: '📋', label: '复制节点', shortcut: 'Ctrl+C', action: () => copySelection() },
+    ...(hasEdges ? [{ key: 'n-unwire', icon: '⛓', label: '断开全部连线', action: () => disconnectNodeEdges(node.id) }] : []),
+    { key: 'div-del', divider: true },
+    { key: 'n-del', icon: '🗑', label: '删除节点', shortcut: 'Del', danger: true, action: () => removeCanvasNodes([node.id]) },
+  )
+
+  const label = kind === 'generator'
+    ? String(p.workflow_name || (p.execution_provider === 'tela' ? `Tela · ${p.tela?.mode || '生成'}` : '生成节点'))
+    : kind === 'note'
+      ? '便签节点'
+      : String(p.title || p.filename || '内容节点')
+
+  nodeMenu.title = label
+  nodeMenu.items = items
+  nodeMenu.x = mouseEv.clientX
+  nodeMenu.y = mouseEv.clientY
+  nodeMenu.open = true
 }
 
 /* ── 空画布入口：上传图片 / 素材库 / 生成节点 / 便签 ────── */
@@ -1623,6 +1894,7 @@ const paneMenu = reactive({ open: false, x: 0, y: 0, flow: { x: 0, y: 0 } })
 function onPaneContextMenu(ev: MouseEvent) {
   if (guardMobile()) return
   ev.preventDefault()
+  nodeMenu.open = false
   const flow = screenToFlowCoordinate({ x: ev.clientX, y: ev.clientY })
   paneMenu.x = Math.min(ev.clientX, window.innerWidth - 190)
   paneMenu.y = Math.max(4, Math.min(ev.clientY, window.innerHeight - 210))
@@ -1684,6 +1956,7 @@ async function extractEdgeFrameFromCanvas(nodeId: string, kind: 'first' | 'tail'
       acceptBoardRevision(res.base_version, { ...board.value, lock_version: res.lock_version, nodes: [...nodes, res.node] })
     }
     toast.success(res.created ? `${label}已截取并添加到画布` : `已定位到该视频的${label}节点`)
+    return res.node
   } catch (e: any) {
     if (generation === loadGeneration) {
       const msg = e?.response?.data?.detail || e?.response?.data?.message || e?.message || `${label}截取失败`
@@ -1718,6 +1991,26 @@ async function runFromCanvas(nodeIdStrings: string[]) {
   const generation = loadGeneration
   runRunning.value = true
   try {
+    // Sync current global AI Prompt Assist toggle & video style onto the nodes being run before persisting.
+    for (const nid of nodeIdStrings) {
+      const targetNode = flowNodes.value.find((x) => x.id === nid)
+      if (!targetNode?.data?.canvas || targetNode.data.canvas.kind !== 'generator') continue
+      const np = (targetNode.data.canvas.payload || {}) as Record<string, any>
+      const ep = String(np.execution_provider || 'comfyui')
+      const mode = inferPromptAssistMode({
+        executionProvider: ep,
+        mode: ep === 'tela' ? np.tela?.mode || 'i2v' : np.generation_type_code,
+      })
+      const nextAssist = buildPromptAssistPayload(sharedPromptAssistPrefs, {
+        mode,
+        seconds: ep === 'tela' ? Number(np.tela?.seconds ?? 5) : Number(np.params?.duration ?? 5),
+        aspect: ep === 'tela' ? String(np.tela?.aspect || '16:9') : undefined,
+      }) || null
+      if (JSON.stringify(np.prompt_assist || null) !== JSON.stringify(nextAssist)) {
+        targetNode.data.canvas.payload = { ...np, prompt_assist: nextAssist }
+        queueNodeForSave(targetNode)
+      }
+    }
     const synced = await finishEditing()
     if (generation !== loadGeneration) return
     if (!synced) {
@@ -2447,6 +2740,14 @@ const selectedMediaNodes = computed(() =>
   }),
 )
 
+const compareIds = ref<number[]>([])
+function compareVideos() {
+  const videos = selectedVideoNodes.value
+  if (videos.length === 2) {
+    compareIds.value = videos.map(n => Number((n.data?.canvas.payload as Record<string, unknown> | undefined)?.resource_id))
+  }
+}
+
 const selectedVideoNodes = computed(() => {
   const byId = new Map(
     (getSelectedNodes.value as unknown as FlowNode<CanvasNodeData>[]).map((n) => [n.id, n]),
@@ -2646,7 +2947,11 @@ const selectedEditorNodes = computed(() => {
 
 async function addSelectedNodesToEditor() {
   if (!selectedEditorNodes.value.length || loading.value || guardMobile()) return
-  const candidates: TimelineSourceNodeCandidate[] = selectedEditorNodes.value.map((n) => {
+  await addNodesToEditor(selectedEditorNodes.value)
+}
+
+async function addNodesToEditor(nodes: FlowNode<CanvasNodeData>[]) {
+  const candidates: TimelineSourceNodeCandidate[] = nodes.map((n) => {
     const p = (n.data?.canvas?.payload || {}) as Record<string, any>
     const rid = Number(p.resource_id)
     const rawType = String(p.media_type || 'image')
@@ -2808,8 +3113,8 @@ onBeforeUnmount(() => {
         </Teleport>
       </div>
       <div v-if="!isMobileReadonly" class="edge-history" role="group" aria-label="变更历史" @click.stop>
-        <button type="button" aria-label="上一步（撤销）" :title="undo ? '上一步（撤销）：' + undo.edit.label : '上一步（撤销）'" :disabled="!undo || loading" @click="replay('undo')">↶ 上一步</button>
-        <button type="button" aria-label="下一步（重做）" :title="redo ? '下一步（重做）：' + redo.edit.label : '下一步（重做）'" :disabled="!redo || loading" @click="replay('redo')">↷ 下一步</button>
+        <button type="button" aria-label="上一步（撤销）" :title="undo ? '上一步（撤销）：' + undo.edit.label : '上一步（撤销）'" :disabled="!undo || loading" @click="replay('undo')">↶<span class="btn-txt"> 上一步</span></button>
+        <button type="button" aria-label="下一步（重做）" :title="redo ? '下一步（重做）：' + redo.edit.label : '下一步（重做）'" :disabled="!redo || loading" @click="replay('redo')">↷<span class="btn-txt"> 下一步</span></button>
         <button type="button" class="history-toggle" :class="{ on: historyPanelOpen }" :disabled="loading || (!undoList.length && !redoList.length)" @click="historyPanelOpen = !historyPanelOpen">
           历史 ({{ undoList.length }}/{{ undoList.length + redoList.length }})
         </button>
@@ -2833,14 +3138,24 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <CanvasNodeSearch v-if="board && !loading" :key="board.id" :flow-id="FLOW_ID" :labels="labels"
-        :disabled="pickerOpen || !!assetPicker || showDrafts || labelPop.open || boardMenuOpen || editingName || paneMenu.open" />
+        :disabled="pickerOpen || !!assetPicker || showDrafts || labelPop.open || boardMenuOpen || editingName || paneMenu.open || nodeMenu.open" />
       <div v-if="!isMobileReadonly" class="meta" role="status">
         {{ saveLabel }}<span v-if="draftSaved && saveState !== 'saved'"> · 草稿已保存在本机</span>
         <button v-if="saveState === 'error'" type="button" @click="retryPending">重试保存</button>
         <button v-if="conflicts.length || otherDrafts.length" type="button" @click="showDrafts = true">{{ conflicts.length ? '处理冲突' : '其他页面草稿' }}</button>
       </div>
+      <button
+        v-if="isPhoneMode && !isMobileReadonly"
+        type="button"
+        class="m-save-dot"
+        :class="`is-${saveState}`"
+        :title="saveLabel"
+        @click="saveState === 'error' ? retryPending() : reloadBoard()"
+      >
+        <i />
+      </button>
       <button class="reload" type="button" :disabled="loading || refreshing" title="重新加载整块画布" @click="reloadBoard">
-        {{ refreshing ? '⟳ 加载中…' : '⟳ 重载画布' }}
+        {{ refreshing ? '⟳' : '⟳' }}<span class="btn-txt">{{ refreshing ? ' 加载中…' : ' 重载画布' }}</span>
       </button>
     </header>
 
@@ -2902,17 +3217,11 @@ onBeforeUnmount(() => {
       <div v-if="!loading && board && !timelineStore.editorDockOpen.value" class="dock">
         <template v-if="isPhoneMode">
           <button type="button" @click="mobileAddOpen = true">＋ 添加</button>
-          <button type="button" @click="globalAssetStore.mobileSheetOpen.value = true">🎭 角色/场景</button>
+          <button type="button" @click="globalAssetStore.mobileSheetOpen.value = true">🎭 角色</button>
           <button type="button" :aria-pressed="phoneMultiSelect" @click="phoneMultiSelect = !phoneMultiSelect">
-            {{ phoneMultiSelect ? '✓ 多选中' : '多选' }}
+            {{ phoneMultiSelect ? '✓ 多选' : '多选' }}
           </button>
-          <button
-            v-if="getSelectedNodes.length === 1"
-            type="button"
-            @click="openSingleSelectedInspector"
-          >
-            ✎ 编辑节点
-          </button>
+          <button type="button" title="适配全部节点到屏幕" @click="fitView({ padding: 0.18, duration: 240 })">⊡ 适配</button>
           <button
             type="button"
             class="dock-editor-btn"
@@ -2985,6 +3294,7 @@ onBeforeUnmount(() => {
         <span v-if="dimHidden?.size" class="fb-count">淡出 {{ dimHidden.size }} 个节点</span>
       </div>
 
+      <VideoCompareDialog v-if="compareIds.length" :ids="compareIds" @close="compareIds = []" />
       <RunBar
         v-if="!isMobileReadonly && !loading && board"
         :selected-count="getSelectedNodes.length"
@@ -3002,6 +3312,7 @@ onBeforeUnmount(() => {
         @attach-assistant="attachSelectionToAssistant"
         @add-to-editor="addSelectedNodesToEditor"
         @merge-videos="mergeSelectedVideos"
+        @compare-videos="compareVideos"
         @edit-node="openSingleSelectedInspector"
         @labels="openLabels"
         @align="alignSelection"
@@ -3009,6 +3320,14 @@ onBeforeUnmount(() => {
         @copy="copySelection"
         @remove="deleteSelection"
         @clear="removeSelectedElements()"
+      />
+      <ContextMenu
+        :open="nodeMenu.open"
+        :x="nodeMenu.x"
+        :y="nodeMenu.y"
+        :title="nodeMenu.title"
+        :items="nodeMenu.items"
+        @close="nodeMenu.open = false"
       />
       <LabelPopover
         :open="labelPop.open"
@@ -3030,6 +3349,7 @@ onBeforeUnmount(() => {
       />
       <AssetPicker
         :open="!!assetPicker"
+        media-type="all"
         :multiple="assetPicker?.mode === 'insert'"
         @select="onLibraryPick"
         @close="assetPicker = null"
@@ -3041,6 +3361,7 @@ onBeforeUnmount(() => {
         :all-nodes="(flowNodes as any)"
         @close="mobileInspectorId = null"
         @attach-assistant="attachSingleNodeToAssistant"
+        @add-to-editor="(n) => { void addNodesToEditor([n]); timelineStore.editorDockOpen.value = true }"
         @duplicate="duplicateSelection()"
       />
       <GlassDrawer :open="mobileAddOpen" title="添加画布节点" @close="mobileAddOpen = false">
@@ -3122,6 +3443,7 @@ onBeforeUnmount(() => {
         :playing="compositorState.playing"
         :buffering="compositorState.buffering"
         :selected-canvas-count="selectedEditorNodes.length"
+        :has-episode="!!board?.episode_id"
         @close="timelineStore.editorDockOpen.value = false"
         @open-export="timelineStore.exportModalOpen.value = true"
         @add-selected-from-canvas="addSelectedNodesToEditor"
@@ -3594,23 +3916,108 @@ onBeforeUnmount(() => {
   border-radius: 12px;
   cursor: pointer;
 }
+.m-save-dot {
+  margin-left: auto;
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  border-radius: 8px;
+  border: 1px solid var(--ws-border);
+  background: var(--ws-surface-soft);
+  cursor: pointer;
+}
+.m-save-dot i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ws-success);
+}
+.m-save-dot.is-dirty i,
+.m-save-dot.is-saving i {
+  background: var(--ws-warning);
+}
+.m-save-dot.is-error i,
+.m-save-dot.is-conflict i {
+  background: var(--ws-danger);
+}
 @media (max-width: 767px) {
   .fc {
     height: 100dvh;
+    grid-template-rows: calc(46px + var(--safe-top, 0px)) minmax(0, 1fr);
   }
   .bar {
-    gap: 6px;
-    padding: 0 8px;
-    overflow-x: auto;
+    gap: 5px;
+    padding: var(--safe-top, 0px) 8px 0;
+    overflow: hidden;
   }
+  .bar .back {
+    padding: 5px 8px;
+    flex-shrink: 0;
+  }
+  .bar .switch {
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+  .bar .cur {
+    width: 100%;
+    max-width: 38vw;
+    padding: 5px 9px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .bar .btn-txt,
   .bar .rename,
   .bar .meta,
-  .bar .history-toggle,
-  .bar .reload {
+  .bar .history-toggle {
     display: none;
   }
+  .bar .edge-history button {
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    display: grid;
+    place-items: center;
+  }
+  .bar .reload {
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    display: grid;
+    place-items: center;
+  }
   .dock {
-    bottom: calc(12px + var(--safe-bottom, 0px));
+    left: 8px;
+    right: 8px;
+    transform: none;
+    bottom: calc(10px + var(--safe-bottom, 0px));
+    padding: 6px;
+    gap: 5px;
+    justify-content: space-between;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .dock::-webkit-scrollbar {
+    display: none;
+  }
+  .dock button {
+    flex: 1 0 auto;
+    min-height: 40px;
+    padding: 6px 8px;
+    font-size: 12px;
+    text-align: center;
+  }
+  .fc :deep(.vue-flow__controls) {
+    top: 10px !important;
+    right: 8px !important;
+    bottom: auto !important;
+    margin: 0 !important;
+  }
+  .fc :deep(.vue-flow__controls-button) {
+    width: 32px;
+    height: 32px;
   }
   .filter-bar {
     display: none;

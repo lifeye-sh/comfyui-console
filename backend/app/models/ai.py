@@ -126,4 +126,14 @@ class ScreenplayRevisionCandidate(Base, TimestampMixin):
     confirmed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
 
-__all__ = ["AIProviderConfig", "ImageProviderConfig", "AIPromptTemplate", "AIGenerationRecord", "NovelAnalysisVersion", "ScreenplayRevisionCandidate"]
+class TelaConnection(Base):
+    __tablename__ = "tela_connections"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(128), unique=True)
+    endpoint: Mapped[str] = mapped_column(String(512), unique=True)
+    token_encrypted: Mapped[str] = mapped_column(Text)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
+__all__ = ["AIProviderConfig", "ImageProviderConfig", "AIPromptTemplate", "AIGenerationRecord", "NovelAnalysisVersion", "ScreenplayRevisionCandidate", "TelaConnection"]

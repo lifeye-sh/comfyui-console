@@ -246,6 +246,9 @@ async function openHistory(): Promise<void> {
 }
 
 function switchConversation(id: number): void {
+  if (busy.value) return
+  lastError.value = null
+  errorText.value = ''
   conversationId.value = id
   localStorage.setItem('cc_assistant_conversation', String(id))
   historyOpen.value = false
@@ -254,6 +257,7 @@ function switchConversation(id: number): void {
 }
 
 async function archiveConversation(id: number): Promise<void> {
+  if (busy.value) return
   try {
     await assistantApi.archiveConversation(id)
   } catch { /* 归档失败保留在列表 */ }
@@ -268,6 +272,7 @@ async function archiveConversation(id: number): Promise<void> {
 
 /** 新会话：保留旧对话于抽屉，不影响已提交任务（docs/v4 §4.6）。 */
 async function newConversation(): Promise<void> {
+  if (busy.value) return
   lines.value = []
   errorText.value = ''
   lastError.value = null
@@ -298,6 +303,7 @@ async function bootstrap(): Promise<void> {
     rateLimit.value = meta.rate_limit_per_hour != null ? { turns_used: 0, limit_per_hour: meta.rate_limit_per_hour } : null
   } catch {
     metaOk.value = false
+    errorText.value = '小映暂时不可用，请检查助手设置或重新登录。'
     return
   }
   if (rateLimit.value && rateLimit.value.limit_per_hour > 0) {
@@ -309,22 +315,29 @@ async function bootstrap(): Promise<void> {
   }
   if (conversationId.value === null) {
     const saved = Number(localStorage.getItem('cc_assistant_conversation') ?? 0)
-    conversationId.value = saved > 0 ? saved : await createConversation()
+    try {
+      conversationId.value = saved > 0 ? saved : await createConversation()
+    } catch {
+      errorText.value = '创建会话失败，请重新打开小映。'
+      return
+    }
   }
   if (lines.value.length === 0) await loadHistory()
 }
 
 async function createConversation(): Promise<number> {
-  const conv = await assistantApi.createConversation('AI 助手')
+  const conv = await assistantApi.createConversation('')
   conversationId.value = conv.id
   localStorage.setItem('cc_assistant_conversation', String(conv.id))
   return conv.id
 }
 
 async function loadHistory(): Promise<void> {
-  if (!conversationId.value) return
+  const id = conversationId.value
+  if (!id) return
   try {
-    const rows: AssistantMessage[] = await assistantApi.messages(conversationId.value, { limit: 50 })
+    const rows: AssistantMessage[] = await assistantApi.messages(id, { limit: 50 })
+    if (conversationId.value !== id || busy.value || lines.value.length) return
     lines.value = rows
       .filter((r) => r.role !== 'system')
       .map((r) => {
@@ -356,8 +369,13 @@ async function loadHistory(): Promise<void> {
         return line
       })
     void scrollBottom()
-  } catch {
-    lines.value = []
+  } catch (e: any) {
+    if (conversationId.value !== id || busy.value || lines.value.length) return
+    if (e?.response?.status === 404) {
+      conversationId.value = null
+      localStorage.removeItem('cc_assistant_conversation')
+      try { await createConversation() } catch { errorText.value = '新会话创建失败，请重新打开小映。' }
+    } else errorText.value = '历史消息加载失败，请重新打开小映。'
   }
 }
 
@@ -420,8 +438,9 @@ async function onBubbleClick(event: MouseEvent): Promise<void> {
 
 async function send(): Promise<void> {
   const content = draft.value.trim()
-  if (!content || busy.value || !conversationId.value || limited.value) return
-  const sendAttachments = attachedResources.value.map((a) => a.id)
+  if (!content || busy.value || !conversationId.value || limited.value || !metaOk.value) return
+  const sent = [...attachedResources.value]
+  const sendAttachments = sent.map((a) => a.id)
   const attachPrefix = sendAttachments.length ? `[附带素材 ${sendAttachments.map((id) => `#${id}`).join(', ')}] ` : ''
   draft.value = ''
   ctxStore.clearAttachments()
@@ -430,8 +449,10 @@ async function send(): Promise<void> {
   errorText.value = ''
   lastError.value = null
   lines.value.push({ role: 'user', content: `${attachPrefix}${content}` })
-  const reply: ChatLine = { role: 'assistant', content: '', tools: [] }
-  lines.value.push(reply)
+  lines.value.push({ role: 'assistant', content: '', tools: [] })
+  // Mutate the reactive proxy so each stream chunk updates the bubble.
+  const reply = lines.value[lines.value.length - 1]
+  let finished = false
   void scrollBottom()
 
   aborter = new AbortController()
@@ -464,6 +485,10 @@ async function send(): Promise<void> {
           const runnable = p.steps.filter((s) => s.step_type !== 'deliver').length
           planProgress.value = { done: 0, total: runnable }
         }),
+        onDone: (p) => patch(() => {
+          reply.content = p.payload.message.content || reply.content
+          finished = true
+        }),
         onToken: (p) => patch(() => { orbState.value = 'thinking'; reply.content += p.delta }),
         onError: (e) => patch(() => {
           if (e.code === 'limit_reached') {
@@ -476,6 +501,7 @@ async function send(): Promise<void> {
       },
       aborter.signal,
     )
+    if (!finished && !errorText.value) throw new Error('回复中断，请先查看历史记录确认是否已完成。')
   } catch (err) {
     errorText.value = err instanceof Error ? err.message : '连接中断，请重试'
     lastError.value = { message: errorText.value, retryContent: content }
@@ -483,6 +509,7 @@ async function send(): Promise<void> {
     busy.value = false
     orbState.value = 'idle'
     aborter = null
+    if (errorText.value && sent.length) ctxStore.addAttachments(sent, false)
     if (!reply.content && !reply.tools?.length && !reply.action && !reply.plan && !errorText.value) {
       reply.content = '（没有收到回答）'
     }
@@ -722,7 +749,7 @@ onUnmounted(() => {
         </span>
         <div class="iris-head-btns" @mousedown.stop>
           <button class="iris-head-btn" type="button" title="历史会话" @click="openHistory">历史</button>
-          <button class="iris-head-btn" type="button" title="新会话（保留旧会话）" @click="newConversation">新会话</button>
+          <button class="iris-head-btn" type="button" title="新会话（保留旧会话）" :disabled="busy" @click="newConversation">新会话</button>
           <button class="iris-close" type="button" aria-label="收起" @click="toggle">×</button>
         </div>
       </header>
@@ -733,7 +760,7 @@ onUnmounted(() => {
         <button
           v-for="row in historyRows"
           :key="row.id"
-          class="iris-history-item"
+          class="iris-history-item" :disabled="busy"
           type="button"
           :class="{ current: row.id === conversationId }"
           @click="switchConversation(row.id)"
@@ -833,6 +860,8 @@ onUnmounted(() => {
             <button type="button" class="iris-ctx-x" @click="removeAttachment(att.id)">×</button>
           </span>
         </div>
+        <small v-if="attachedResources.length || (isCanvasPage && linkCanvasSelection && ctxStore.canvasSnapshot?.selected_nodes.some(n => n.resource_id))"
+          class="iris-quota">看图写词会把附件或关联图片的缩略图发送给小映模型，优先使用附件。</small>
         <p v-if="limited" class="iris-limit">
           今天聊得有点多，{{ retryAfterMin || 60 }} 分钟后再来；已提交的任务不受影响。
         </p>

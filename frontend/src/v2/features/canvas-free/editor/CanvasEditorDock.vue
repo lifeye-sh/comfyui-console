@@ -24,6 +24,10 @@ const dragFromIdx = ref<number | null>(null)
 const dragOverIdx = ref<number | null>(null)
 
 function onDragStart(idx: number, e: DragEvent) {
+  const clip = props.store.timeline.value.video_clips[idx]
+  if (clip && !props.store.isVideoClipSelected(clip.id)) {
+    props.store.selectVideoClip(clip.id, 'replace')
+  }
   dragFromIdx.value = idx
   if (e.dataTransfer) {
     e.dataTransfer.effectAllowed = 'move'
@@ -38,7 +42,7 @@ function onDragOver(idx: number) {
 
 function onDrop(idx: number) {
   if (dragFromIdx.value != null && dragFromIdx.value !== idx) {
-    props.store.reorderVideoClips(dragFromIdx.value, idx)
+    props.store.moveVideoClipSelection(dragFromIdx.value, idx)
   }
   dragFromIdx.value = null
   dragOverIdx.value = null
@@ -49,8 +53,14 @@ function onDragEnd() {
   dragOverIdx.value = null
 }
 
-function selectClip(clipId: string) {
-  props.store.selectedClipId.value = clipId
+function selectClip(clipId: string, e?: MouseEvent) {
+  if (e && (e.ctrlKey || e.metaKey)) {
+    props.store.selectVideoClip(clipId, 'toggle')
+  } else if (e && e.shiftKey) {
+    props.store.selectVideoClip(clipId, 'range')
+  } else {
+    props.store.selectVideoClip(clipId, 'replace')
+  }
 }
 </script>
 
@@ -79,6 +89,24 @@ function selectClip(clipId: string) {
       </div>
 
       <div class="dock-actions">
+        <button
+          v-if="store.isBatchSelection.value && store.selectedVideoIds.value.length"
+          type="button"
+          class="btn-soft"
+          title="将选中的多个片段整体前移 1 位"
+          @click="store.shiftSelectedVideoClipsOrder('prev')"
+        >
+          ◀ 前移 ({{ store.selectedVideoIds.value.length }})
+        </button>
+        <button
+          v-if="store.isBatchSelection.value && store.selectedVideoIds.value.length"
+          type="button"
+          class="btn-soft"
+          title="将选中的多个片段整体后移 1 位"
+          @click="store.shiftSelectedVideoClipsOrder('next')"
+        >
+          后移 ▶
+        </button>
         <button
           v-if="selectedCanvasCount > 0"
           type="button"
@@ -122,11 +150,11 @@ function selectClip(clipId: string) {
         :key="clip.id"
         class="strip-clip"
         :class="{
-          selected: store.selectedClipId.value === clip.id,
+          selected: store.isVideoClipSelected(clip.id),
           'drop-target': dragOverIdx === idx && dragFromIdx !== idx,
         }"
         draggable="true"
-        @click="selectClip(clip.id)"
+        @click="selectClip(clip.id, $event)"
         @dblclick="emit('expandFullscreen')"
         @dragstart="onDragStart(idx, $event)"
         @dragover.prevent="onDragOver(idx)"

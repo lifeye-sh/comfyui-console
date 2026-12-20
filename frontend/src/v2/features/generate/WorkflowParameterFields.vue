@@ -4,10 +4,36 @@ import type { ParameterConfig } from '../generation-config/model'
 import { parameterOptions, parameterVisible, type SelectSettings } from './workflowParameters'
 import MediaParameterField from './MediaParameterField.vue'
 import PromptQuickPicker from './PromptQuickPicker.vue'
+import PromptAssistBar from '@/v2/components/PromptAssistBar.vue'
 import V2Field from '@/v2/components/V2Field.vue'
 import V2Button from '@/v2/components/V2Button.vue'
-const props = defineProps<{parameters: ParameterConfig[]; modelValue: Record<string, any>; settings: SelectSettings; disabled?: boolean; sizeKey?: string; excludeKeys?: string[]; promptLibrary?: boolean; mediaType?: 'image'|'video'|'audio'; savingPromptKey?: string|null}>()
+const props = defineProps<{parameters: ParameterConfig[]; modelValue: Record<string, any>; settings: SelectSettings; disabled?: boolean; sizeKey?: string; excludeKeys?: string[]; promptLibrary?: boolean; mediaType?: 'image'|'video'|'audio'; generationTypeCode?: string; extraImageIds?: number[]; savingPromptKey?: string|null}>()
 const emit = defineEmits<{ 'update:modelValue': [Record<string, any>]; 'save-prompt': [ParameterConfig] }>()
+const attachedImageIds = computed<number[]>(() => {
+  const out: number[] = []
+  const seen = new Set<number>()
+  for (const p of props.parameters) {
+    if (p.type !== 'image') continue
+    const raw = props.modelValue[p.key]
+    const list = Array.isArray(raw) ? raw : (raw ? [raw] : [])
+    for (const v of list) {
+      const id = Number(v)
+      if (id > 0 && !seen.has(id)) { seen.add(id); out.push(id) }
+    }
+  }
+  for (const v of props.extraImageIds || []) {
+    const id = Number(v)
+    if (id > 0 && !seen.has(id)) { seen.add(id); out.push(id) }
+  }
+  return out.slice(0, 9)
+})
+const inferredSeconds = computed(() => Number(props.modelValue.seconds ?? props.modelValue.duration ?? 5))
+function isPositivePrompt(parameter: ParameterConfig) {
+  const key = parameter.key.toLowerCase()
+  const label = String(parameter.label || '').toLowerCase()
+  if (key.includes('neg') || label.includes('负面') || label.includes('反向')) return false
+  return key.includes('prompt') || label.includes('提示') || parameter.type === 'textarea'
+}
 const sizeSetting = computed(() => props.settings[props.sizeKey || 'image_size'])
 const combinedSize = computed(() => !!sizeSetting.value?.options?.length && ['width','height'].every(key => props.parameters.some(p => p.key === key && parameterVisible(p,props.modelValue))))
 const fields = computed(() => props.parameters.filter(p => !props.excludeKeys?.includes(p.key) && !(combinedSize.value && ['width','height'].includes(p.key)) && parameterVisible(p,props.modelValue)))
@@ -35,7 +61,7 @@ function applyPrompt(parameterKey: string, item: { content: string; negative_con
 <template>
   <V2Field v-if="combinedSize" :label="sizeKey === 'video_size' ? '视频尺寸' : '图片尺寸'"><select :value="selectedSize" :disabled="disabled" @change="setSize"><option v-if="!sizeSetting?.options.some(o=>String(o.value)===selectedSize)" :value="selectedSize">自定义 {{ selectedSize }}</option><option v-for="option in sizeSetting?.options" :key="String(option.value)" :value="option.value">{{ option.label }}</option></select></V2Field>
   <V2Field v-for="parameter in fields" :key="parameter.key" :label="parameter.label || parameter.key" :hint="parameter.help || (parameter.unit ? `单位：${parameter.unit}` : undefined)" :required="parameter.required" :class="{'wide-field':['textarea','image','video','audio'].includes(parameter.type)}">
-    <div v-if="parameter.type==='textarea'" class="textarea-wrap"><textarea :value="modelValue[parameter.key]" rows="3" :disabled="disabled" @input="input(parameter,$event)"/><div v-if="promptLibrary && /prompt/i.test(parameter.key)" class="textarea-actions"><PromptQuickPicker :media-type="mediaType" :disabled="disabled" @select="(item,append)=>applyPrompt(parameter.key,item,append)"/><button type="button" class="save-prompt-btn" :disabled="disabled || savingPromptKey===parameter.key" @click="emit('save-prompt',parameter)">{{ savingPromptKey===parameter.key?'保存中…':'存入提示词库' }}</button></div></div>
+    <div v-if="parameter.type==='textarea'" class="textarea-wrap"><textarea :value="modelValue[parameter.key]" rows="3" :disabled="disabled" @input="input(parameter,$event)"/><div v-if="isPositivePrompt(parameter) || (promptLibrary && /prompt/i.test(parameter.key))" class="textarea-actions"><PromptAssistBar v-if="isPositivePrompt(parameter)" :model-value="String(modelValue[parameter.key]||'')" execution-provider="comfyui" :generation-type-code="generationTypeCode" :media-type="mediaType" :image-ids="attachedImageIds" :seconds="inferredSeconds" :prompt-key="parameter.key" :disabled="disabled" @apply="set(parameter.key,$event)"/><PromptQuickPicker v-if="promptLibrary && /prompt/i.test(parameter.key)" :media-type="mediaType" :disabled="disabled" @select="(item,append)=>applyPrompt(parameter.key,item,append)"/><button v-if="promptLibrary && /prompt/i.test(parameter.key)" type="button" class="save-prompt-btn" :disabled="disabled || savingPromptKey===parameter.key" @click="emit('save-prompt',parameter)">{{ savingPromptKey===parameter.key?'保存中…':'存入提示词库' }}</button></div></div>
     <select v-else-if="parameter.type==='select'||parameter.type==='size'" :value="modelValue[parameter.key]" :disabled="disabled" @change="set(parameter.key,parameterOptions(parameter,settings).find(o=>String(o.value)===($event.target as HTMLSelectElement).value)?.value)"><option v-for="option in parameterOptions(parameter,settings)" :key="String(option.value)" :value="option.value">{{ option.label }}</option></select>
     <label v-else-if="parameter.type==='bool'" class="parameter-switch"><input :checked="!!modelValue[parameter.key]" type="checkbox" :disabled="disabled" @change="set(parameter.key,($event.target as HTMLInputElement).checked)"/><span>{{ modelValue[parameter.key]?'已开启':'已关闭' }}</span></label>
     <MediaParameterField v-else-if="['image','video','audio'].includes(parameter.type)" :model-value="modelValue[parameter.key]" :media-type="parameter.type as 'image'|'video'|'audio'" :multiple="parameter.multiple" :disabled="disabled" :mask-resource-id="parameter.type==='image'?(modelValue[parameter.key+'__mask']||null):undefined" @update:model-value="set(parameter.key,$event)" @update:mask-resource-id="set(parameter.key+'__mask',$event)"/>

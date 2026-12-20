@@ -333,3 +333,65 @@ def test_disabled_message_turn_404() -> None:
         headers=_headers(token),
     )
     assert resp.status_code == 404
+
+
+@pytest.mark.parametrize("source", ["attached", "selected"])
+def test_iris_writes_from_image_without_generation(monkey_patch_enabled, fake_provider, monkeypatch, source):
+    from app.assistant import service
+    from app.db import SessionLocal
+    from app.models import AssistantConversation, Resource, AssistantAction, Task
+    text = "根据图片设计15秒的女人讲述心灵鸡汤的视频提示词"
+    calls = _patch_chat_call(monkeypatch, [_FakeMessage(content="0–15秒，人物面对镜头说话。")])
+    monkeypatch.setattr(service, "sample_frames", lambda image: ["data:image/jpeg;base64,example"])
+    with SessionLocal() as db:
+        user = _get_user(db, "admin")
+        conv = AssistantConversation(owner_id=user.id, title="看图写词")
+        picture = Resource(owner_id=user.id, media_type="image", filename="reference.png",
+                           storage_key="mock/reference.png", size=1)
+        db.add_all([picture, conv])
+        db.flush()
+        before = db.query(Task).count()
+        context = {"canvas":{"selected_nodes":[{"resource_id":picture.id}]}}
+        events = list(service.run_turn_stream(db, user, conv, text, workspace_context=context if source == "selected" else {},
+                                             attachments=[picture.id] if source == "attached" else []))
+        assert len(calls) == 1 and not calls[0]["tools"]
+        request = calls[0]["messages"][-1]["content"]
+        assert request[0]["text"] == text and request[1]["image_url"]["url"].startswith("data:image/jpeg")
+        assert {event for event,_ in events} == {"token","done"}
+        row, trace = events[-1][1]
+        assert not trace and row.meta_json["record_id"] and conv.last_message_at
+        assert db.query(Task).count() == before and not db.query(AssistantAction).filter_by(conversation_id=conv.id).count()
+        assert "base64" not in str(row.meta_json)
+        with pytest.raises(service.AssistantConfigurationError):
+            service._writing_messages(db, -1, text, {}, [picture.id])
+        missing, trace = service.run_turn(db, user, conv, text)
+        assert "参考图" in missing.content and not trace and len(calls) == 1
+
+
+def test_iris_prompt_intent_and_errors():
+    from app.assistant.service import _writing_request, _summarize_result, _budget_result
+    assert _writing_request("根据图片设计15秒的女人讲述心灵鸡汤的视频提示词")
+    assert _writing_request("润色当前选中节点的提示词")
+    assert not _writing_request("用上面的提示词生成视频")
+    assert not _writing_request("帮我搜索提示词库")
+    assert not _writing_request("把提示词填入选中的节点")
+    result = {"ok":False, "missing":["请提供图片"]}
+    assert "请提供图片" in _summarize_result(result)
+    assert _budget_result(result)["missing"] == result["missing"]
+
+
+def test_iris_repeated_failure_stops_tools(monkey_patch_enabled, fake_provider, monkeypatch):
+    from app.assistant import service
+    from app.db import SessionLocal
+    from app.models import AssistantConversation
+    bad_call = [{"id":"x","function":{"name":"get_generation_capability","arguments":'{"code":"missing_probe"}'}}]
+    calls = _patch_chat_call(monkeypatch, [_FakeMessage(tool_calls=bad_call), _FakeMessage(tool_calls=bad_call),
+                                          _FakeMessage(content="未找到该类型。")])
+    with SessionLocal() as db:
+        user = _get_user(db, "admin")
+        conv = AssistantConversation(owner_id=user.id, title="重复错误")
+        db.add(conv)
+        db.flush()
+        reply, trace = service.run_turn(db, user, conv, "查询生成能力")
+        assert reply.content == "未找到该类型。"
+        assert not calls[-1]["tools"] and trace[-1]["code"] == "repeated_failure"

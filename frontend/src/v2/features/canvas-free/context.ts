@@ -38,6 +38,9 @@ export interface CanvasApi {
   /** 视频首帧/尾帧图：截取该视频 content 节点的首帧或最后一帧为新图片节点。 */
   extractFirstFrame(nodeId: string): void
   extractTailFrame(nodeId: string): void
+  appendTakes(nodeIds: string[]): Promise<boolean>
+  createShots(nodeId: string, prompts: string[], promptKey: string, submit: boolean): Promise<boolean>
+  composeShot(nodeId: string, prompt: string, maskId?: number, continueShot?: boolean, tracked?: boolean): Promise<boolean>
   getGlobalAssetSync(payload: Record<string, any>): NodeAssetSyncStatus | null
   syncNodeGlobalAsset(nodeId: string): void
   openGlobalAssetDetail(assetId: number): void

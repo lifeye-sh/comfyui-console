@@ -124,9 +124,12 @@ from app.api.v2 import (  # noqa: E402
     global_assets as _v2_global_assets,
     short_drama as _v2_short_drama,
     short_drama_director as _v2_short_drama_director,
+    tela as _v2_tela,
+    prompt_assist as _v2_prompt_assist,
     image_providers as _v2_image_providers,
     structured_imports as _v2_structured_imports,
     assistant as _v2_assistant,
+    upgrade as _v2_upgrade,
 )
 
 api_prefix = "/api/v1"
@@ -156,9 +159,12 @@ app.include_router(_v2_short_drama_director.router, prefix="/api/v2")
 app.include_router(_v2_free_canvas.router, prefix="/api/v2")
 app.include_router(_v2_free_canvas_timeline.router, prefix="/api/v2")
 app.include_router(_v2_global_assets.router, prefix="/api/v2")
+app.include_router(_v2_tela.router, prefix="/api/v2")
+app.include_router(_v2_prompt_assist.router, prefix="/api/v2")
 app.include_router(_v2_image_providers.router, prefix="/api/v2")
 app.include_router(_v2_structured_imports.router, prefix="/api/v2")
 app.include_router(_v2_assistant.router, prefix="/api/v2")
+app.include_router(_v2_upgrade.router, prefix="/api/v2")
 
 
 @app.get("/health", tags=["meta"])

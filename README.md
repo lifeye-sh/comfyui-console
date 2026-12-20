@@ -8,6 +8,17 @@ V2 媒体工作台使用石墨灰界面、统一线性 SVG 图标，以及摄影
 
 **本机入口**　[媒体工作台](http://localhost/v2) · [自由画布](http://localhost/v2/canvas) · [角色合成台](http://localhost/gallery/studio) · [图库任务中心](http://localhost/v2/tasks?source=gallery) · [Docker 部署](#快速部署docker-compose)
 
+## v0.5.0 · Tela MCP、全站 AI 写词辅助、剪辑台与移动端全面升级（2026-12-20）
+
+- **全站独立 AI 提示词写词辅助**：将 AI 看图写词/扩写能力独立为通用模块（`/api/v2/prompt-assist/*`），接入独立生成页、自由画布（桌面/移动端）、素材库单/批量弹窗、角色场景库 AI 生图与提示词库；支持「手动预览写词」与「☑ 自动 AI 写词」双模式（后端异步逐条看图写词、双记录保留原始草稿与 AI 最终词、写词失败快速中止不浪费算力）；视频提示词支持输出格式风格选择：**`H3`（默认）/ `Seedance` / `WAN` / 通用电影视频**。
+- **Tela Studio MCP 集成与素材库视频处理**：新增「系统配置 → Tela MCP」工作站管理（数据库迁移 `0045_tela_mcp`），接入文生图/参考图生图/局部重绘/文生视频/图生视频/首尾帧/尾帧/多参考/人物替换/Viggle 编辑及遮罩追踪；素材库单个与批量图片、视频处理均全面集成 Tela Studio、ComfyUI（按工作流视频/图片参数自动筛选）与 Gemini Image。
+- **自由画布与剪辑台深度升级（桌面 + 移动端）**：
+  - 剪辑台新增横屏/竖屏布局切换、视频自适应显示、拖动时间轴自动暂停、全屏播放 HUD、多选片段批量移动/变速/静音/复制/删除、画面叠加层（贴图/花字文字/局部马赛克，支持画面直接拖拽缩放）与 FFmpeg 合成导出防卡死优化。
+  - 移动端剪辑台重构为全屏固定预览 + 五栏专业工作台（画面/音频/字幕/叠加/画幅）；自由画布移动端精简顶栏、优化底栏与一键适配视图。
+  - **右键上下文菜单**：素材库卡片、目录树与自由画布节点全面新增自适应边界右键菜单，智能区分单选与多选批量操作。
+- **图像编辑、素材库与功能菜单优化**：图片编辑器新增自由画板与矢量元素移动/缩放/删除；素材库新增后台异步批量缩放（实时进度条不卡界面）、标准/紧凑/列表视图切换、媒体与来源快捷筛选胶囊、移动端目录抽屉与完整缩略图展示；功能菜单新增侧栏快捷搜索、折叠侧栏悬浮菜单、祖先自动展开及移动端分组卡片网格。
+- **系统在线升级与独立 Docker 网络**：新增 `docker-compose.hub.yml` 与 `updater/` 升级伴随容器，支持管理员检测新版本与一键更新；Docker Compose 使用独立桥接网络 `comfyui-console-net`（默认 `10.88.100.0/24`）隔离多项目网络干扰。
+
 ## v0.4.0 · 全局资产库、视频时间轴与自由画布增强（2026-12-01）
 
 - **全站共享资产库**：自由画布新增全局「角色库 / 场景道具库」（数据库迁移 `0044_global_assets`），支持多造型/多状态变体、版本历史、AI 生图入库、老短剧资产一键导入及画布节点版本同步。
@@ -62,7 +73,7 @@ V2 媒体工作台使用石墨灰界面、统一线性 SVG 图标，以及摄影
 - 后端调度器在独立线程运行，登录和普通 API 请求不会被排队任务阻塞；管理员可在 V2“运行监控”查看心跳、节点与在途任务。
 - V2 默认仍由构建变量控制，部署时可选择只发布 V1、开放 V2，或按比例灰度开放。
 
-当前数据库迁移版本为 `0044_global_assets`。画布在撤销删除时复用原节点及连线的数据库 ID，并支持自由画布时间轴渲染与全站共享资产库。
+当前数据库迁移版本为 `0045_tela_mcp`。新增 Tela Studio MCP 工作站管理、全站独立 AI 提示词写词辅助（支持 H3/Seedance/WAN 视频风格与自动看图写词）、自由画布多轨剪辑台叠加层与移动端全屏剪辑工作台、素材库异步批量缩放与右键菜单，以及系统在线升级能力。
 
 ## 使用 AI 角色图库
 
@@ -204,7 +215,10 @@ alembic upgrade head
 - `0034_director_take_scopes`：按首帧、尾帧、关键帧和视频范围维护独立候选。
 - `0035_structured_drama_imports`：增加三文档分阶段导入记录和关联数据。
 - `0036_resource_size_bigint` 至 `0038_gallery_task_request`：扩展素材文件大小字段、保留历史图库引用，并为图库任务增加请求去重键。
-- `0042_canvas_node_undo` 增加节点与连线删除记录、待恢复任务产物记录，支持删除撤销时复用原有 ID。
+- `0042_canvas_node_undo`：增加节点与连线删除记录、待恢复任务产物记录，支持删除撤销时复用原有 ID。
+- `0043_free_canvas_timelines`：自由画布多轨视频剪辑时间轴与异步成片导出记录。
+- `0044_global_assets`：全站共享角色/场景/道具资产库及多变体版本表。
+- `0045_tela_mcp`：管理员可配置的 Tela Studio MCP 工作站连接表。
 
 禁止只替换代码而跳过迁移，否则会出现 `no such column` 或 `no such table`。
 
@@ -362,7 +376,7 @@ docker compose logs -f frontend pose-gallery
 健康检查预期返回：
 
 ```json
-{"status":"ok","app":"comfyui-console","version":"0.3.0"}
+{"status":"ok","app":"comfyui-console","version":"0.5.0"}
 ```
 
 ### 6. 停止或重启
@@ -401,7 +415,7 @@ docker compose exec -T backend alembic current
 docker compose ps
 ```
 
-v0.3.0 对应迁移 `0042_canvas_node_undo`。访问 `http://localhost:8000/health` 核对版本，再登录 `http://localhost/v2/canvas` 检查节点尺寸、保存状态和刷新后的内容。角色图库有代码更新时，可另外构建并更新 `pose-gallery` 服务。
+v0.5.0 对应迁移 `0045_tela_mcp`。访问 `http://localhost:8000/health` 核对版本为 `0.5.0`，再登录 `http://localhost/v2` 检查素材库、自由画布剪辑台、Tela MCP 与 AI 提示词写词辅助。角色图库有代码更新时，可另外构建并更新 `pose-gallery` 服务。
 
 数据库备份包含业务数据，应放在仓库外的受控位置。恢复时使用 PostgreSQL 逻辑备份及对应的素材备份。`0042` 的降级脚本会清理已删除的节点与连线记录，回退前需要评估这些历史数据。
 
@@ -589,7 +603,7 @@ Windows PowerShell 使用 `Copy-Item .env.example .env.local`。生产回退时�
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `COMFY_CONSOLE_APP_NAME` | `comfyui-console` | 应用名称 |
-| `COMFY_CONSOLE_VERSION` | `0.3.0` | API 显示版本 |
+| `COMFY_CONSOLE_VERSION` | `0.5.0` | API 显示版本 |
 | `COMFY_CONSOLE_DEBUG` | `true` | 调试模式，生产应设为 `false` |
 | `COMFY_CONSOLE_SHORT_DRAMA_ENABLED` | `true` | V2.1 短剧模块运行开关；关闭后状态接口会通知前端回退 |
 | `COMFY_CONSOLE_STORY_WORKER_POLL_SECONDS` | `1` | 独立 Story Worker 的队列轮询间隔（秒） |

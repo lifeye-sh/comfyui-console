@@ -8,7 +8,7 @@ from fastapi.responses import FileResponse
 
 from app.core.deps import CurrentUser, DBSession
 from app.models import Batch, GenerationType, Resource, Task, TaskResource
-from app.services import resource_service
+from app.services import resource_resize_jobs, resource_service
 from app.storage.local_fs import get_storage
 from app.schemas.schemas import ResourceOut, ResourcePatchIn
 from pydantic import BaseModel
@@ -33,6 +33,29 @@ class ResourceBatchCropIn(BaseModel):
 class ResourceBatchCropOut(BaseModel):
     created: list[ResourceOut]
     failed: list[dict]
+
+
+class ResourceBatchResizeIn(BaseModel):
+    resource_ids: list[int]
+    mode: str = "scale"
+    scale_percent: float | None = None
+    width: int | None = None
+    height: int | None = None
+    max_edge: int | None = None
+
+
+class ResourceBatchResizeJobOut(BaseModel):
+    job_id: str
+    status: str
+    mode: str
+    total: int
+    processed: int
+    progress: int
+    error: str | None = None
+    created: list[ResourceOut] = []
+    failed: list[dict] = []
+    created_at: str
+    finished_at: str | None = None
 
 
 class PurgeMissingPreview(BaseModel):
@@ -102,14 +125,16 @@ def batch_move(body: ResourceBatchMoveIn, user: CurrentUser, db: DBSession) -> d
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc))
 
 
-@router.post("/batch-crop", response_model=ResourceBatchCropOut)
-def batch_crop(body: ResourceBatchCropIn, user: CurrentUser, db: DBSession) -> ResourceBatchCropOut:
-    """Center-crop multiple images to one common ratio and preserve every source image."""
-    if body.aspect_ratio not in resource_service.CROP_RATIOS:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "不支持的图片比例")
+def _run_batch_image_transform(
+    db: DBSession,
+    user,
+    resource_ids: list[int],
+    transform_fn,
+    error_label: str,
+) -> ResourceBatchCropOut:
     created: list[ResourceOut] = []
     failed: list[dict] = []
-    for rid in dict.fromkeys(body.resource_ids):
+    for rid in dict.fromkeys(resource_ids):
         resource = resource_service.get(db, rid)
         if not resource or resource.deleted_at is not None:
             failed.append({"resource_id": rid, "reason": "资源不存在或已删除"})
@@ -121,14 +146,86 @@ def batch_crop(body: ResourceBatchCropIn, user: CurrentUser, db: DBSession) -> R
             failed.append({"resource_id": rid, "reason": "不是图片"})
             continue
         try:
-            cropped = resource_service.crop_image_resource(db, resource, body.aspect_ratio)
-            created.append(ResourceOut.model_validate(cropped))
+            transformed = transform_fn(resource)
+            created.append(ResourceOut.model_validate(transformed))
         except (ValueError, OSError) as exc:
-            failed.append({"resource_id": rid, "reason": str(exc) or "裁剪失败"})
+            failed.append({"resource_id": rid, "reason": str(exc) or error_label})
         except Exception as exc:  # noqa: BLE001
-            failed.append({"resource_id": rid, "reason": "裁剪失败"})
-            resource_service.logger.exception("图片裁剪失败 resource=%s: %s", rid, exc)
+            failed.append({"resource_id": rid, "reason": error_label})
+            resource_service.logger.exception("%s resource=%s: %s", error_label, rid, exc)
     return ResourceBatchCropOut(created=created, failed=failed)
+
+
+@router.post("/batch-crop", response_model=ResourceBatchCropOut)
+def batch_crop(body: ResourceBatchCropIn, user: CurrentUser, db: DBSession) -> ResourceBatchCropOut:
+    """Center-crop multiple images to one common ratio and preserve every source image."""
+    if body.aspect_ratio not in resource_service.CROP_RATIOS:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "不支持的图片比例")
+    return _run_batch_image_transform(
+        db,
+        user,
+        body.resource_ids,
+        lambda resource: resource_service.crop_image_resource(db, resource, body.aspect_ratio),
+        "裁剪失败",
+    )
+
+
+@router.post("/batch-resize", response_model=ResourceBatchCropOut)
+def batch_resize(body: ResourceBatchResizeIn, user: CurrentUser, db: DBSession) -> ResourceBatchCropOut:
+    """Resize multiple images by percentage, edge, or exact dimensions while preserving source files."""
+    try:
+        resource_service.validate_resize_params(
+            body.mode,
+            scale_percent=body.scale_percent,
+            width=body.width,
+            height=body.height,
+            max_edge=body.max_edge,
+        )
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc))
+    return _run_batch_image_transform(
+        db,
+        user,
+        body.resource_ids,
+        lambda resource: resource_service.resize_image_resource(
+            db,
+            resource,
+            body.mode,
+            scale_percent=body.scale_percent,
+            width=body.width,
+            height=body.height,
+            max_edge=body.max_edge,
+        ),
+        "缩放失败",
+    )
+
+
+@router.post("/batch-resize-async", response_model=ResourceBatchResizeJobOut, status_code=202)
+def batch_resize_async(body: ResourceBatchResizeIn, user: CurrentUser) -> ResourceBatchResizeJobOut:
+    """Queue asynchronous batch image resizing so large batches never block HTTP requests or UI."""
+    try:
+        snap = resource_resize_jobs.start_batch_resize_job(
+            user.id,
+            user.role == "admin",
+            body.resource_ids,
+            body.mode,
+            scale_percent=body.scale_percent,
+            width=body.width,
+            height=body.height,
+            max_edge=body.max_edge,
+        )
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc))
+    return ResourceBatchResizeJobOut(**snap)
+
+
+@router.get("/batch-resize-jobs/{job_id}", response_model=ResourceBatchResizeJobOut)
+def get_batch_resize_job(job_id: str, user: CurrentUser) -> ResourceBatchResizeJobOut:
+    """Poll status and outputs of an asynchronous batch image resize job."""
+    snap = resource_resize_jobs.get_batch_resize_job(job_id, user.id, user.role == "admin")
+    if not snap:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "批量缩放任务不存在")
+    return ResourceBatchResizeJobOut(**snap)
 
 
 @router.get("/{rid}/generation-info")

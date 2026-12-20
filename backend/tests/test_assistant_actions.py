@@ -303,3 +303,44 @@ class TestActionRoutes:
         monkeypatch.setattr(settings, "assistant_enabled", False)
         resp = client.post("/api/v2/assistant/actions/1/confirm", json={}, headers=_headers(_token()))
         assert resp.status_code == 404
+
+
+def test_iris_published_workflow_and_task_outputs():
+    from app.models import GenerationTypeConfigVersion, TaskResource, User
+    from app.assistant.tools import query
+    with SessionLocal() as db:
+        user = db.query(User).filter_by(role="admin").first()
+        image = _seed_image_resource(db, user.id)
+        gt, old = _seed_t2i_workflow(db)
+        version = WorkflowVersion(workflow_id=old.workflow_id, version=99, api_json={}, ui_json={},
+            param_schema=[{"key":"image","type":"image","required":True},
+                          {"key":"text","type":"textarea","required":True},
+                          {"key":"duration","type":"float","default":15,"required":True}])
+        db.add(version)
+        db.flush()
+        published = GenerationTypeConfigVersion(generation_type_id=gt.id, version=99, status="published",
+            config={"workflow_bindings":[{"workflow_version_id":version.id,"is_default":True}]})
+        db.add(published)
+        db.flush()
+        gt.published_config_version_id = published.id
+        db.flush()
+        assert query.get_config_draft(db,user,{"type_id":gt.id})["data"]["published_version_id"] == published.id
+        cap = query.get_generation_capability(db,user,{"code":gt.code})["data"]
+        assert cap["workflow_version_id"] == version.id and cap["slots"] == ["image"]
+        args = {"code":gt.code,"params":{"prompt":"hello"}}
+        failed = draft_generation(db,user,args)
+        assert not failed["ok"] and failed["code"] == "invalid_params" and failed["message"]
+        success = draft_generation(db,user,{**args,"inputs":{"input_image":[image.id]}})
+        assert success["ok"] and success["normalized_params"] == {"image":image.id,"text":"hello","duration":15}
+        batch = Batch(user_id=user.id, name="probe")
+        db.add(batch)
+        db.flush()
+        task = Task(batch_id=batch.id,user_id=user.id,generation_type_id=gt.id)
+        out = Resource(owner_id=user.id, filename="out.mp4", storage_key="test/output", size=1, media_type="video")
+        db.add_all([task,out])
+        db.flush()
+        db.add_all([TaskResource(task_id=task.id,resource_id=image.id,role="input"),
+                    TaskResource(task_id=task.id,resource_id=out.id,role="output")])
+        db.flush()
+        details = query.get_task(db,user,{"task_id":task.id})
+        assert [r["resource_id"] for r in details["data"]["outputs"]] == [out.id]

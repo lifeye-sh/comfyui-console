@@ -19,6 +19,7 @@ export const v2Routes: RouteRecordRaw = {
     { path: 'workflows', name: 'v2-workflows', component: () => import('@/views/WorkflowManageView.vue'), meta: { title: '工作流管理' } },
     { path: 'settings/generation-types', name: 'v2-generation-types', component: () => import('@/v2/features/generation-config/GenerationTypeListView.vue'), meta: { title: '生成类型配置', adminOnly: true } },    { path: 'settings/generation-types', name: 'v2-generation-types', component: () => import('@/v2/features/generation-config/GenerationTypeListView.vue'), meta: { title: '生成类型配置', adminOnly: true } },
     { path: 'settings/ai', name: 'v2-ai-settings', component: () => import('@/v2/features/settings/AIProviderSettingsView.vue'), meta: { title: 'AI 模型配置', adminOnly: true } },
+    { path: 'settings/tela', name: 'v2-tela', component: () => import('@/v2/features/settings/TelaSettingsView.vue'), meta: { title: 'Tela MCP', adminOnly: true } },
     { path: 'settings/image-providers', name: 'v2-image-providers', component: () => import('@/v2/features/settings/ImageProviderSettingsView.vue'), meta: { title: '图片模型配置', adminOnly: true } },
     { path: 'settings/generation-types/:id', name: 'v2-generation-type-editor', component: () => import('@/v2/features/generation-config/GenerationTypeConfigEditorView.vue'), meta: { title: '编辑生成类型', adminOnly: true } },
     { path: 'settings/nodes', name: 'v2-nodes', component: () => import('@/v2/features/runtime/RuntimeMonitorView.vue'), meta: { title: '运行监控', adminOnly: true } },

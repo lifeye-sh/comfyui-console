@@ -2,6 +2,7 @@
 import { computed, inject, ref } from 'vue'
 import type { Edge as FlowEdge, Node as FlowNode } from '@vue-flow/core'
 import GlassDrawer from '@/v2/components/GlassDrawer.vue'
+import PromptAssistBar from '@/v2/components/PromptAssistBar.vue'
 import { useCanvasMedia } from './useCanvasMedia'
 import { CANVAS_API_KEY, type CanvasNodeData } from './context'
 import GlobalAssetMentionPicker from './global-assets/GlobalAssetMentionPicker.vue'
@@ -22,6 +23,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   close: []
   attachAssistant: [node: FlowNode<CanvasNodeData>]
+  addToEditor: [node: FlowNode<CanvasNodeData>]
   duplicate: [nodeId: string]
 }>()
 
@@ -33,9 +35,26 @@ const payload = computed(() => (canvasData.value?.payload || {}) as Record<strin
 const resourceId = computed(() => (kind.value === 'content' ? Number(payload.value.resource_id) || null : null))
 const { mediaType, thumb, mediaUrl } = useCanvasMedia(resourceId)
 
+const executionProvider = computed(() => String(payload.value.execution_provider || 'comfyui'))
+const providerLabel = computed(() => {
+  if (executionProvider.value === 'tela') return `Tela Studio (${payload.value.tela?.mode || 'i2v'})`
+  if (executionProvider.value === 'gemini_image') return 'Gemini 图片生成'
+  return 'ComfyUI 工作流'
+})
+
+const canRunGenerator = computed(() => {
+  if (executionProvider.value === 'tela') return Boolean(payload.value.tela?.station_id || payload.value.tela?.mode)
+  if (executionProvider.value === 'gemini_image') return Boolean(payload.value.gemini?.provider_id)
+  return Boolean(payload.value.workflow_version_id)
+})
+
 const titleText = computed(() => {
   if (!props.node) return '节点详情'
-  if (kind.value === 'generator') return String(payload.value.workflow_name || '生成节点')
+  if (kind.value === 'generator') {
+    if (executionProvider.value === 'tela') return `Tela · ${payload.value.tela?.mode || '生成节点'}`
+    if (executionProvider.value === 'gemini_image') return 'Gemini 图片节点'
+    return String(payload.value.workflow_name || '生成节点')
+  }
   if (kind.value === 'note') return '便签节点'
   return String(payload.value.title || payload.value.filename || '内容节点')
 })
@@ -52,8 +71,9 @@ const incomingEdges = computed(() => {
     })
 })
 
+const runState = computed(() => (payload.value.run || {}) as Record<string, any>)
 const isRunning = computed(() => {
-  const st = payload.value.run?.status
+  const st = runState.value.status
   return ['RUNNING', 'PENDING', 'QUEUED', 'DISPATCHING', 'FINALIZING'].includes(String(st || ''))
 })
 
@@ -63,6 +83,20 @@ const mentionImageRefPrompt = ref(true)
 const mentionCanvasMedia = computed(() =>
   mentionOpen.value ? collectCanvasMediaItems(props.allNodes, props.edges, props.node?.id) : [],
 )
+
+const incomingImageIds = computed(() => {
+  if (!props.node) return []
+  return props.edges
+    .filter((e) => e.target === props.node!.id)
+    .map((e) => props.allNodes.find((n) => n.id === e.source)?.data?.canvas)
+    .filter((c) => c?.kind === 'content' && c.payload?.media_type === 'image' && Number(c.payload?.resource_id) > 0)
+    .map((c) => Number(c!.payload.resource_id))
+})
+
+function onPromptAssistApply(text: string) {
+  if (!props.node) return
+  api.updatePayload(props.node.id, { prompt: text }, { silent: true })
+}
 
 function onPromptInput(ev: Event) {
   if (!props.node) return
@@ -119,7 +153,15 @@ function removeCurrent() {
   <GlassDrawer :open="open && !!node" :title="titleText" @close="emit('close')">
     <div v-if="node" class="m-node-sheet">
       <div class="m-quick-actions">
-        <button type="button" @click="startConnect">连线输出到…</button>
+        <button type="button" @click="startConnect">🔗 连线到…</button>
+        <button
+          v-if="kind === 'content' && resourceId && ['image', 'video', 'audio'].includes(mediaType || 'image')"
+          type="button"
+          class="accent"
+          @click="emit('addToEditor', node); emit('close')"
+        >
+          ✂ 加入剪辑台
+        </button>
         <button
           v-if="kind === 'content' && resourceId && (mediaType === 'image' || mediaType === 'video')"
           type="button"
@@ -127,8 +169,8 @@ function removeCurrent() {
         >
           ✦ 加到小映
         </button>
-        <button type="button" @click="emit('duplicate', node.id); emit('close')">创建副本</button>
-        <button type="button" class="danger" @click="removeCurrent">删除节点</button>
+        <button type="button" @click="emit('duplicate', node.id); emit('close')">⧉ 创建副本</button>
+        <button type="button" class="danger" @click="removeCurrent">🗑 删除节点</button>
       </div>
 
       <template v-if="kind === 'content'">
@@ -149,24 +191,42 @@ function removeCurrent() {
       <template v-else-if="kind === 'generator'">
         <div class="m-field">
           <div class="m-field-head">
-            <span>工作流</span>
-            <button type="button" class="link-btn" @click="api.openWorkflowPicker(node.id); emit('close')">
+            <span>执行引擎</span>
+            <button
+              v-if="executionProvider === 'comfyui'"
+              type="button"
+              class="link-btn"
+              @click="api.openWorkflowPicker(node.id); emit('close')"
+            >
               {{ payload.workflow_version_id ? '切换工作流' : '选择工作流' }}
             </button>
           </div>
-          <div class="m-wf-name">{{ payload.workflow_name || '未绑定工作流' }}</div>
+          <div class="m-wf-name">
+            <span class="m-provider-tag">{{ providerLabel }}</span>
+            <small v-if="executionProvider === 'comfyui'">{{ payload.workflow_name || '未绑定工作流' }}</small>
+          </div>
         </div>
 
         <div class="m-field">
           <div class="m-field-head">
             <span>提示词</span>
-            <button type="button" class="link-btn" @click="mentionOpen = true">@ 引用画布媒体/角色场景</button>
+            <button type="button" class="link-btn" @click="mentionOpen = true">@ 引用媒体/角色</button>
           </div>
           <textarea
             :value="String(payload.prompt || '')"
             rows="4"
             placeholder="输入提示词…"
             @input="onPromptInput"
+          />
+          <PromptAssistBar
+            :model-value="String(payload.prompt || '')"
+            :execution-provider="executionProvider"
+            :mode="executionProvider === 'tela' ? (payload.tela?.mode || 'i2v') : (payload.generation_type_code || 'workflow')"
+            :image-ids="incomingImageIds"
+            :seconds="Number(payload.tela?.seconds ?? 5)"
+            :aspect="String(payload.tela?.aspect || '')"
+            :disabled="isRunning"
+            @apply="onPromptAssistApply"
           />
         </div>
         <GlobalAssetMentionPicker
@@ -190,12 +250,14 @@ function removeCurrent() {
               <button type="button" @click="disconnectEdge(e.id)">断开</button>
             </div>
           </div>
-          <p v-else class="m-muted">暂无输入连线，可点击目标/源节点的「连线输出到…」建立连接。</p>
+          <p v-else class="m-muted">暂无输入连线，可点击源节点的「连线到…」建立连接。</p>
         </div>
+
+        <p v-if="runState.error" class="m-err">{{ runState.error }}</p>
 
         <div class="m-footer">
           <button
-            v-if="payload.workflow_version_id"
+            v-if="canRunGenerator"
             type="button"
             class="primary-run"
             :disabled="isRunning"
@@ -203,7 +265,7 @@ function removeCurrent() {
           >
             {{ isRunning ? '运行中…' : '▶ 运行生成节点' }}
           </button>
-          <p v-else class="m-muted">请先选择工作流后再运行生成。</p>
+          <p v-else class="m-muted">请先选择工作流或在节点卡片上完成模型配置后再运行。</p>
         </div>
       </template>
 
@@ -223,17 +285,9 @@ function removeCurrent() {
 </template>
 
 <style scoped>
-.m-node-sheet {
-  display: grid;
-  gap: 16px;
-}
-.m-quick-actions {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-}
-.m-quick-actions button,
-.m-section-actions button {
+.m-node-sheet { display: grid; gap: 14px; }
+.m-quick-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.m-quick-actions button, .m-section-actions button {
   min-height: 42px;
   padding: 8px 12px;
   color: var(--ws-text);
@@ -242,6 +296,12 @@ function removeCurrent() {
   border-radius: 10px;
   font-size: 13px;
   cursor: pointer;
+}
+.m-quick-actions button.accent {
+  color: var(--ws-primary);
+  background: color-mix(in srgb, var(--ws-primary) 14%, var(--ws-surface-soft));
+  border-color: color-mix(in srgb, var(--ws-primary) 42%, var(--ws-border));
+  font-weight: 600;
 }
 .m-quick-actions button.danger {
   color: var(--ws-danger);
@@ -257,35 +317,12 @@ function removeCurrent() {
   background: var(--ws-bg-elevated);
   border: 1px solid var(--ws-border);
 }
-.m-preview img,
-.m-preview video {
-  max-width: 100%;
-  max-height: 38vh;
-  object-fit: contain;
-}
-.m-section-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-.m-section-actions button {
-  flex: 1 1 auto;
-  min-width: 110px;
-}
-.m-field {
-  display: grid;
-  gap: 8px;
-  font-size: 13px;
-}
-.m-field-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-.m-label {
-  font-size: 12px;
-  color: var(--ws-text-muted);
-}
+.m-preview img, .m-preview video { max-width: 100%; max-height: 38vh; object-fit: contain; }
+.m-section-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.m-section-actions button { flex: 1 1 auto; min-width: 110px; }
+.m-field { display: grid; gap: 7px; font-size: 13px; }
+.m-field-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.m-label { font-size: 12px; color: var(--ws-text-muted); }
 .link-btn {
   padding: 5px 10px;
   color: var(--ws-primary);
@@ -297,11 +334,15 @@ function removeCurrent() {
 }
 .m-wf-name {
   padding: 10px 12px;
+  display: grid;
+  gap: 4px;
   border-radius: 10px;
   background: var(--ws-surface-soft);
   border: 1px solid var(--ws-border);
   color: var(--ws-text);
 }
+.m-provider-tag { font-size: 12.5px; font-weight: 600; color: var(--ws-primary); }
+.m-wf-name small { font-size: 12px; color: var(--ws-text-muted); }
 .m-field textarea {
   width: 100%;
   padding: 10px 12px;
@@ -313,10 +354,7 @@ function removeCurrent() {
   line-height: 1.5;
   resize: vertical;
 }
-.m-edge-list {
-  display: grid;
-  gap: 6px;
-}
+.m-edge-list { display: grid; gap: 6px; }
 .m-edge-item {
   display: flex;
   align-items: center;
@@ -336,14 +374,9 @@ function removeCurrent() {
   border-radius: 7px;
   cursor: pointer;
 }
-.m-muted {
-  margin: 0;
-  color: var(--ws-text-muted);
-  font-size: 12px;
-}
-.m-footer {
-  padding-top: 6px;
-}
+.m-muted { margin: 0; color: var(--ws-text-muted); font-size: 12px; }
+.m-err { margin: 0; padding: 8px 10px; border-radius: 8px; background: color-mix(in srgb, var(--ws-danger) 12%, transparent); color: var(--ws-danger); font-size: 12px; }
+.m-footer { padding-top: 4px; }
 .primary-run {
   width: 100%;
   min-height: 46px;
@@ -355,8 +388,5 @@ function removeCurrent() {
   font-weight: 700;
   cursor: pointer;
 }
-.primary-run:disabled {
-  opacity: 0.55;
-  cursor: default;
-}
+.primary-run:disabled { opacity: .55; cursor: default; }
 </style>

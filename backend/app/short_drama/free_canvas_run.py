@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.models import (
     Batch,
+    GenerationType,
     FreeCanvasBoard,
     FreeCanvasEdge,
     FreeCanvasNode,
@@ -211,6 +212,94 @@ def run_nodes(
                 results.append({"node_id": node_id, "ok": False, "error": "只有生成节点可以运行"})
                 continue
             payload = node.payload or {}
+            if payload.get("take_locked") is True:
+                results.append({"node_id": node_id, "ok": False, "error": "选片已锁定，请先解锁再生成"})
+                continue
+            if payload.get("execution_provider") == "gemini_image":
+                from app.models.ai import ImageProviderConfig
+                from app.services.generation_type_service import get_select_options
+
+                options = payload.get("gemini")
+                pid = options.get("provider_id") if isinstance(options, dict) else None
+                provider = db.get(ImageProviderConfig, pid) if type(pid) is int and 0 < pid < 2**31 else None
+                kind = db.query(GenerationType).filter_by(code="mixed", enabled=True, deleted_at=None).first()
+                wires = upstream_by_node.get(node_id, [])
+                prompt = str(payload.get("prompt") or "").strip()
+                prompt_assist = payload.get("prompt_assist") if isinstance(payload.get("prompt_assist"), dict) and payload.get("prompt_assist", {}).get("enabled") else None
+                size = options.get("size") if isinstance(options, dict) else None
+                error = None
+                if not provider or not provider.enabled or not kind:
+                    error = "请选择可用的 Gemini Image 服务商并启用混合生图"
+                elif not prompt and not (prompt_assist and wires and prompt_assist.get("use_images", True) is not False):
+                    error = "请填写图片提示词"
+                elif size and size not in [o.get("value") for o in get_select_options(db, "image_size") if isinstance(o, dict)]:
+                    error = "请重新选择图片尺寸"
+                elif any(w.media_type != "image" or db.get(Resource, w.resource_id).owner_id != owner_id for w in wires):
+                    error = "Gemini Image 仅接受自己的图片素材"
+                if error:
+                    results.append({"node_id": node_id, "ok": False, "error": error})
+                    continue
+                params = {
+                    "__execution_provider": "gemini_image", "__provider_config_id": pid,
+                    "prompt": prompt, "size": size or None,
+                    "reference_resource_ids": [w.resource_id for w in wires],
+                    CANVAS_REF_KEY: {"board_id": board.id, "node_id": node.id,
+                                     "node_key": str(node.id), "client_id": payload.get("canvas_client_id")},
+                }
+                if prompt_assist:
+                    params["__prompt_assist"] = {**prompt_assist, "mode": "gemini_image", "prompt_key": "prompt"}
+                rows.append(BatchRowIn(row_no=len(rows), generation_type_id=kind.id, params=params))
+                results.append({"node_id": node_id, "ok": True})
+                continue
+            if payload.get("execution_provider") == "tela":
+                from app.services.tela_service import MODES, SWAPS, check_inputs, generation_params, TelaError
+
+                wires = list(upstream_by_node.get(node_id, []))
+                options = payload.get("tela") or {}
+                try:
+                    if not isinstance(options, dict) or not options.get("station"):
+                        raise TelaError("请选择 Tela 工作站")
+                    mode = str(options.get("mode", "i2v"))
+                    if mode not in MODES:
+                        raise TelaError("请选择有效的 Tela 模式")
+                    kind = db.query(GenerationType).filter_by(code=mode, enabled=True, deleted_at=None).first()
+                    if not kind:
+                        raise TelaError("请启用" + MODES[mode])
+                    if mode in SWAPS:
+                        wires.sort(key=lambda w: w.media_type != "video")
+                    if mode in ("start_end", "image_inpaint", "video_inpaint") and options.get("reverse") is True:
+                        wires[:2] = wires[1::-1]
+                    check_inputs(mode, [w.media_type for w in wires])
+                    if mode == "multiref":
+                        wires.sort(key=lambda w: ("image", "video", "audio").index(w.media_type))
+                    count = options.get("candidates", 1)
+                    if type(count) is not int or not 1 <= count <= 8:
+                        raise TelaError("候选数量应为 1 至 8")
+                    prompt_assist = payload.get("prompt_assist") if isinstance(payload.get("prompt_assist"), dict) and payload.get("prompt_assist", {}).get("enabled") else None
+                    gen_input = {**options, "prompt": payload.get("prompt")}
+                    if prompt_assist:
+                        gen_input["__prompt_assist"] = {**prompt_assist, "mode": mode, "prompt_key": "prompt"}
+                    params = generation_params(gen_input)
+                except TelaError as exc:
+                    results.append({"node_id": node_id, "ok": False, "error": str(exc)})
+                    continue
+                params.update({
+                    "__execution_provider": "tela", "__provider_config_id": options["station"],
+                    "mode": mode, "media_ids": [w.resource_id for w in wires],
+                    CANVAS_REF_KEY: {"board_id": board.id, "node_id": node.id,
+                                     "node_key": str(node.id), "client_id": payload.get("canvas_client_id")},
+                })
+                if prompt_assist:
+                    params["__prompt_assist"] = {**prompt_assist, "mode": mode, "prompt_key": "prompt"}
+                for index in range(count):
+                    candidate = params.copy()
+                    if count > 1:
+                        candidate["__candidate_index"] = index
+                        if params["seed"] != -1:
+                            candidate["seed"] = (params["seed"] + index) % (2**31)
+                    rows.append(BatchRowIn(row_no=len(rows), generation_type_id=kind.id, params=candidate))
+                results.append({"node_id": node_id, "ok": True})
+                continue
             version_id = int(payload.get("workflow_version_id") or 0)
             version = _workflow_version_active(db, version_id) if version_id else None
             if not version:
@@ -285,6 +374,12 @@ def run_nodes(
             params[CANVAS_REF_KEY] = {"board_id": board.id, "node_id": node.id, "node_key": str(node.id)}
             if payload.get("canvas_client_id"):
                 params[CANVAS_REF_KEY]["client_id"] = payload["canvas_client_id"]
+            prompt_assist = payload.get("prompt_assist") if isinstance(payload.get("prompt_assist"), dict) and payload.get("prompt_assist", {}).get("enabled") else None
+            if prompt_assist:
+                params["__prompt_assist"] = {
+                    **prompt_assist,
+                    "prompt_key": _prompt_text_key(schema) or "prompt",
+                }
             rows.append(
                 BatchRowIn(
                     row_no=len(rows),
@@ -332,16 +427,18 @@ def run_nodes(
     by_ref = {}
     for t in tasks:
         ref = (t.params or {}).get(CANVAS_REF_KEY) or {}
-        by_ref[ref.get("node_id")] = t
+        by_ref.setdefault(ref.get("node_id"), []).append(t)
     for node_id in unique_ids:
         node = nodes_by_id.get(node_id)
         if not node or node.kind != "generator":
             continue
-        task = by_ref.get(node_id)
+        group = by_ref.get(node_id, [])
+        task = group[-1] if group else None
         payload = dict(node.payload or {})
         if task:
             payload["run"] = {
                 "task_id": task.id,
+                **({"candidate_task_ids": [t.id for t in group]} if len(group) > 1 else {}),
                 "batch_id": batch.id,
                 "status": task.status,
                 "error": task.error or (None if task.status != "DRAFT" else "参数校验未通过，未入队"),
@@ -586,13 +683,22 @@ def apply_completed_outputs(db: Session, task: Task) -> dict[str, Any] | None:
             continue
         out = existing_outputs.get(rid)
         if out is None:
+            index = (task.params or {}).get("__candidate_index")
+            multiple = type(index) is int and 0 <= index < 8
+            x = node.pos_x + (max(420, int(node.width or 0) + 50))
+            y = node.pos_y + (index * 420 if multiple else len(recorded) * 180)
+            # Retain older takes when another batch finishes at the same location.
+            if (task.params or {}).get("__execution_provider") in ("tela", "gemini_image") or payload.get("shot_group"):
+                while any(abs(other.pos_x - x) < 260 and abs(other.pos_y - y) < 400
+                          for other in nodes_by_id.values()):
+                    y += 420
             out = FreeCanvasNode(
                 board_id=board.id, kind="content",
-                pos_x=node.pos_x + 280, pos_y=node.pos_y + len(recorded) * 180,
+                pos_x=x, pos_y=y,
                 width=220, height=180, payload={
                     "source": "run_output", "resource_id": rid,
                     "media_type": _resource_media_type(db, rid) or "image",
-                    "title": payload.get("title") or "生成产物", "run_task_id": task.id,
+                    "title": f"候选 {index + 1}" if multiple else payload.get("title") or "生成产物", "run_task_id": task.id,
                 },
             )
             db.add(out)
