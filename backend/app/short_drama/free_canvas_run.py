@@ -566,23 +566,17 @@ def listen_task_outputs() -> None:
 _listener_attached = False
 
 
-async def _on_task_event(payload: dict[str, Any]) -> None:
-    event_type = str(payload.get("type") or "")
-    if event_type not in ("completed", "failed"):
-        return
-    task_id = int(payload.get("task_id") or 0)
-    if not task_id:
-        return
+def _handle_task_event_sync(task_id: int, event_type: str, payload: dict[str, Any]) -> tuple[int | None, dict[str, Any] | None]:
     from app.db import SessionLocal
 
     db = SessionLocal()
     try:
         task = db.get(Task, task_id)
         if not task:
-            return
+            return None, None
         ref = (task.params or {}).get(CANVAS_REF_KEY)
         if not isinstance(ref, dict) or not ref.get("board_id") or not ref.get("node_id"):
-            return
+            return None, None
         receipt = None
         if task.status == "CANCELLED":
             _mark_failed(db, task, None)
@@ -592,12 +586,27 @@ async def _on_task_event(payload: dict[str, Any]) -> None:
             receipt = apply_completed_outputs(db, task)
         owner_id = task.user_id
         db.commit()
-        await publish_output_receipt(owner_id, receipt)
+        return owner_id, receipt
     except Exception:  # noqa: BLE001 — 回写失败绝不影响任务主链路
         db.rollback()
         logger.exception("free-canvas output writeback failed task=%s", task_id)
+        return None, None
     finally:
         db.close()
+
+
+async def _on_task_event(payload: dict[str, Any]) -> None:
+    import asyncio
+
+    event_type = str(payload.get("type") or "")
+    if event_type not in ("completed", "failed"):
+        return
+    task_id = int(payload.get("task_id") or 0)
+    if not task_id:
+        return
+    owner_id, receipt = await asyncio.to_thread(_handle_task_event_sync, task_id, event_type, payload)
+    if owner_id is not None and receipt is not None:
+        await publish_output_receipt(owner_id, receipt)
 
 
 def _mark_failed(db: Session, task: Task, message: str | None) -> None:
@@ -897,15 +906,25 @@ def _extract_edge_frame(db: Session, owner_id: int, board_id: int, node_id: int,
     storage = get_storage()
     saved_keys: list[str] = []
     try:
+        # 先无锁检查是否已有同方向帧节点，避免无谓执行 ffmpeg。
+        for candidate in board.nodes:
+            if candidate.kind == "content" and (candidate.payload or {}).get(payload_ref_key) == video.id:
+                base_version = board.lock_version
+                return {"node": node_out(db, candidate), "resource_id": candidate.payload["resource_id"],
+                        "created": False, "base_version": base_version, "lock_version": base_version}
+
+        # 耗时的 ffmpeg 抽帧与缩略图生成在获取画布行锁之前完成，避免持锁长达 60s 阻塞画布写操作。
+        frame_res = _ensure_edge_frame_resource(db, video, edge, saved_keys=saved_keys)
+
         lock_board_for_write(db, board_id)
         db.refresh(board)
         base_version = board.lock_version
         for candidate in board.nodes:
             if candidate.kind == "content" and (candidate.payload or {}).get(payload_ref_key) == video.id:
+                db.commit()
                 return {"node": node_out(db, candidate), "resource_id": candidate.payload["resource_id"],
                         "created": False, "base_version": base_version, "lock_version": base_version}
 
-        frame_res = _ensure_edge_frame_resource(db, video, edge, saved_keys=saved_keys)
         existing_node = (
             db.query(FreeCanvasNode)
             .filter(
@@ -916,6 +935,7 @@ def _extract_edge_frame(db: Session, owner_id: int, board_id: int, node_id: int,
         )
         for n in existing_node:
             if n.payload and int((n.payload or {}).get("resource_id") or 0) == int(frame_res.id):
+                db.commit()
                 return {"node": node_out(db, n), "resource_id": int(frame_res.id), "created": False}
 
         stem = os.path.splitext(os.path.basename(video.filename or f"video_{video.id}"))[0][:180]

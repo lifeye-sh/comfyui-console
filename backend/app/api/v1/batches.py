@@ -32,6 +32,23 @@ def list_(
     return [BatchOut.model_validate(b) for b in items]
 
 
+@router.get("/statuses")
+def statuses_(
+    user: CurrentUser,
+    db: DBSession,
+    ids: str = "",
+) -> dict[int, dict]:
+    """批量获取多个批次的执行进度汇总（单次 SQL 聚合）。"""
+    parsed = [int(x) for x in ids.split(",") if x.strip().isdigit()][:200]
+    if not parsed:
+        return {}
+    q = db.query(Batch.id).filter(Batch.id.in_(parsed))
+    if user.role != "admin":
+        q = q.filter(Batch.user_id == user.id)
+    allowed_ids = [row[0] for row in q.all()]
+    return batch_service.batch_status_summaries(db, allowed_ids)
+
+
 @router.get("/{bid}", response_model=BatchOut)
 def get_one(bid: int, user: CurrentUser, db: DBSession) -> BatchOut:
     b = batch_service.get(db, bid)

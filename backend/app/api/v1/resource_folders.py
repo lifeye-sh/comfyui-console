@@ -30,7 +30,8 @@ def folder_out(folder) -> dict:
 @router.get("/tree")
 def tree(user: CurrentUser, db: DBSession) -> list[dict]:
     resource_folder_service.ensure_unorganized_folder(db, user.id)
-    db.commit()
+    if db.new or db.dirty:
+        db.commit()
     return resource_folder_service.tree(db, user.id)
 
 

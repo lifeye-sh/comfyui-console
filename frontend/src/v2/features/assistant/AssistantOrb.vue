@@ -59,9 +59,17 @@ watch(
     ctxStore.requestOpen = false
     if (!open.value) {
       open.value = true
+      ctxStore.panelOpen = true
       if (isCanvasDock.value) ctxStore.canvasDockOpen = true
       void bootstrap()
     }
+  },
+)
+
+watch(
+  () => ctxStore.toggleSignal,
+  () => {
+    toggle()
   },
 )
 
@@ -150,10 +158,11 @@ const retryAfterMin = ref(0)
 const historyOpen = ref(false)
 const historyRows = ref<{ id: number; title: string; updated_at: string | null }[]>([])
 const orbState = ref<'idle' | 'thinking' | 'acting' | 'attention'>('idle')
+watch(orbState, (val) => {
+  ctxStore.orbState = val
+}, { immediate: true })
 const planProgress = ref<{ done: number; total: number } | null>(null)
 const lastError = ref<{ message: string; retryContent: string } | null>(null)
-let hideTimer: number | null = null
-let lastScrollY = typeof window !== 'undefined' ? window.scrollY : 0
 
 interface ActionCard {
   action_id: number
@@ -220,6 +229,7 @@ let aborter: AbortController | null = null
 
 function toggle(): void {
   open.value = !open.value
+  ctxStore.panelOpen = open.value
   if (isCanvasDock.value) ctxStore.canvasDockOpen = open.value
   if (open.value) {
     void bootstrap()
@@ -231,8 +241,6 @@ function toggle(): void {
 watch(isCanvasDock, (dock) => {
   ctxStore.canvasDockOpen = dock ? open.value : false
 })
-
-const fabHidden = ref(false)
 
 /** 历史会话抽屉（docs/v4 §4.6：最近 20 会话按 updated_at 倒序）。 */
 async function openHistory(): Promise<void> {
@@ -619,9 +627,27 @@ async function cancelAction(line: ChatLine): Promise<void> {
   }
 }
 
+const markdownRenderCache = new Map<string, string>()
+function renderMarkdownCached(content: string): string {
+  const hit = markdownRenderCache.get(content)
+  if (hit !== undefined) return hit
+  const html = renderAssistantMarkdown(content)
+  if (markdownRenderCache.size >= 200) {
+    const firstKey = markdownRenderCache.keys().next().value
+    if (firstKey !== undefined) markdownRenderCache.delete(firstKey)
+  }
+  markdownRenderCache.set(content, html)
+  return html
+}
+
+let scrollRafId = 0
 function scrollBottom(): void {
-  void nextTick(() => {
-    listEl.value?.scrollTo({ top: listEl.value.scrollHeight })
+  if (scrollRafId) return
+  scrollRafId = requestAnimationFrame(() => {
+    scrollRafId = 0
+    void nextTick(() => {
+      listEl.value?.scrollTo({ top: listEl.value.scrollHeight })
+    })
   })
 }
 
@@ -633,16 +659,6 @@ function onKeydown(event: KeyboardEvent): void {
 }
 
 onBeforeUnmount(() => aborter?.abort())
-
-/* F 期移动端：滚动时隐藏悬浮球，停止 1.5s 后复现（docs/v4 §4.7）。 */
-function onWindowScroll(): void {
-  const y = window.scrollY
-  if (Math.abs(y - lastScrollY) > 24) {
-    fabHidden.value = true
-    if (hideTimer !== null) window.clearTimeout(hideTimer)
-    hideTimer = window.setTimeout(() => { fabHidden.value = false; lastScrollY = y }, 1500)
-  }
-}
 
 async function confirmPlanStepAction(line: ChatLine, actionId: number, approve: boolean): Promise<void> {
   if (stepActionBusy.value === actionId) return
@@ -684,49 +700,30 @@ let unsubWs: (() => void) | null = null
 
 onMounted(() => {
   loadPanelRect()
-  lastScrollY = window.scrollY
-  window.addEventListener('scroll', onWindowScroll, { passive: true })
   syncVisualViewport()
   window.visualViewport?.addEventListener('resize', syncVisualViewport)
   unsubWs = onWsEvent(handlePlanWsEvent)
 })
 
 onUnmounted(() => {
-  window.removeEventListener('scroll', onWindowScroll)
   window.visualViewport?.removeEventListener('resize', syncVisualViewport)
   window.removeEventListener('mousemove', onPanelDragMove)
   window.removeEventListener('mouseup', stopPanelDrag)
-  if (hideTimer !== null) window.clearTimeout(hideTimer)
   unsubWs?.()
+  ctxStore.panelOpen = false
+  ctxStore.orbState = 'idle'
   ctxStore.canvasDockOpen = false
 })
 </script>
 
 <template>
   <div
+    v-if="open"
     class="iris-fab-wrap"
-    :class="{ hidden: fabHidden && !open && !isCanvasDock, 'is-canvas-dock': isCanvasDock, 'dock-open': isCanvasDock && open }"
+    :class="{ 'is-canvas-dock': isCanvasDock, 'dock-open': isCanvasDock }"
     :style="wrapInlineStyle"
   >
-    <button
-      v-if="!open"
-      class="iris-fab"
-      :class="{ 'iris-dock-tab': isCanvasDock }"
-      type="button"
-      aria-label="打开 AI 助手"
-      @click="toggle"
-    >
-      <span class="iris-orb" aria-hidden="true">
-        <span class="iris-core" />
-        <span class="iris-arc iris-arc-a" />
-        <span class="iris-arc iris-arc-b" />
-        <span v-if="orbState === 'acting'" class="iris-progress-ring" aria-hidden="true" />
-      </span>
-      <span class="iris-label">{{ isCanvasPage ? 'Iris 编排' : '助手' }}</span>
-    </button>
-
     <section
-      v-else
       class="iris-panel"
       :class="{ 'iris-panel-dock': isCanvasPage }"
       :style="panelInlineStyle"
@@ -835,7 +832,7 @@ onUnmounted(() => {
               <span v-else-if="line.plan.status === 'failed'" class="iris-action-state failed">计划已停止（失败策略：{{ line.plan.failure_policy }}）</span>
               <span v-else-if="line.plan.status === 'cancelled'" class="iris-action-state">计划已终止</span>
             </div>
-            <div v-if="line.role === 'assistant'" class="iris-text iris-md" v-html="renderAssistantMarkdown(line.content)" />
+            <div v-if="line.role === 'assistant'" class="iris-text iris-md" v-html="renderMarkdownCached(line.content)" />
             <span v-else class="iris-text">{{ line.content }}</span>
           </div>
         </div>

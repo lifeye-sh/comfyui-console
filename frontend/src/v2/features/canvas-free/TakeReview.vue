@@ -2,7 +2,7 @@
 import { computed, inject, ref, watch } from 'vue'
 import { useVueFlow } from '@vue-flow/core'
 import { CANVAS_API_KEY } from './context'
-import { getThumbObjectUrlCached } from './canvasResourceCache'
+import { getGridThumbObjectUrlCached } from './canvasResourceCache'
 import { assetKindLabel } from './global-assets/useGlobalAssetStore'
 import VideoCompareDialog from './VideoCompareDialog.vue'
 
@@ -52,7 +52,7 @@ const total = computed(() => prompts.value.length * (props.payload.execution_pro
 const valid = computed(() => prompts.value.length > 0 && prompts.value.length <= 12 && prompts.value.every(p => p.length <= 10000))
 watch(() => tab.value === 'review' ? outputs.value.map(t => t.data.resource_id) : [], ids => {
   for (const id of ids) if (!thumbs.value[id]) {
-    getThumbObjectUrlCached(id).then(url => { thumbs.value[id] = url }).catch(() => {})
+    getGridThumbObjectUrlCached(id).then(url => { thumbs.value[id] = url }).catch(() => {})
   }
 })
 function open(which: 'review'|'shots') {

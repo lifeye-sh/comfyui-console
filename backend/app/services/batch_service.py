@@ -6,6 +6,7 @@ import io
 from datetime import datetime, timezone
 from typing import Optional
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.models import Batch, GenerationType, ImageProviderConfig, Resource, Task, Workflow, WorkflowVersion
@@ -294,11 +295,8 @@ def list_batches(db: Session, templates: bool = False, limit: int = 50, offset: 
     return q.order_by(Batch.id.desc()).offset(offset).limit(limit).all(), total
 
 
-def batch_status_summary(batch: Batch) -> dict:
-    counts: dict[str, int] = {}
-    for t in batch.tasks:
-        counts[t.status] = counts.get(t.status, 0) + 1
-    total = len(batch.tasks)
+def _summarize_counts(counts: dict[str, int]) -> dict:
+    total = sum(counts.values())
     done = counts.get("SUCCESS", 0)
     failed = counts.get("FAILED", 0)
     cancelled = counts.get("CANCELLED", 0)
@@ -309,3 +307,28 @@ def batch_status_summary(batch: Batch) -> dict:
     else:
         state = "RUNNING"
     return {"state": state, "total": total, "success": done, "failed": failed, "cancelled": cancelled}
+
+
+def batch_status_summary(batch: Batch) -> dict:
+    counts: dict[str, int] = {}
+    for t in batch.tasks:
+        counts[t.status] = counts.get(t.status, 0) + 1
+    return _summarize_counts(counts)
+
+
+def batch_status_summaries(db: Session, batch_ids: list[int]) -> dict[int, dict]:
+    """单次 SQL GROUP BY 聚合多个批次的执行状态，替代前端 N+1 /batches/{id}/status 风暴。"""
+    unique_ids = list(dict.fromkeys(int(bid) for bid in batch_ids if bid))
+    if not unique_ids:
+        return {}
+    rows = (
+        db.query(Task.batch_id, Task.status, func.count(Task.id))
+        .filter(Task.batch_id.in_(unique_ids))
+        .group_by(Task.batch_id, Task.status)
+        .all()
+    )
+    grouped: dict[int, dict[str, int]] = {bid: {} for bid in unique_ids}
+    for bid, st, cnt in rows:
+        if bid in grouped:
+            grouped[bid][st] = int(cnt)
+    return {bid: _summarize_counts(counts) for bid, counts in grouped.items()}

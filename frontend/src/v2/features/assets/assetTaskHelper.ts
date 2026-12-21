@@ -158,9 +158,9 @@ export function defaultTelaOptions(mode: string): TelaBatchOptions {
   return {
     station: null,
     prompt: '',
-    aspect: '16:9',
-    megapixels: isImage ? '4mp' : '0.5',
-    seconds: 5,
+    aspect: isImage ? '16:9' : '9:16',
+    megapixels: isImage ? '4mp' : '0.98',
+    seconds: 15,
     seed: -1,
     candidates: 1,
     checkpoint: 'auto',
@@ -459,13 +459,13 @@ export function buildTelaTaskParamsList(
     __provider_config_id: stationId,
     mode,
     prompt,
-    aspect: options.aspect || '16:9',
-    megapixels: options.megapixels || (isImage ? '4mp' : '0.5'),
+    aspect: options.aspect || (isImage ? '16:9' : '9:16'),
+    megapixels: options.megapixels || (isImage ? '4mp' : '0.98'),
     seed: normalizedSeed,
   }
 
   if (!isImage && !isSwap) {
-    baseParams.seconds = Math.min(30, Math.max(1, Math.trunc(Number(options.seconds || 5))))
+    baseParams.seconds = Math.min(30, Math.max(1, Math.trunc(Number(options.seconds || 15))))
   }
   if (isSwap) {
     baseParams.swap_engine = mode === 'viggle_edit' ? 'viggle_edit' : options.swap_engine || 'ref2va'

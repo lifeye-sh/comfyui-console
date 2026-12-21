@@ -236,8 +236,7 @@ const totalSceneProps = computed(() => props.store.items.value.filter((i) => i.k
   padding: 9px 12px;
   border-radius: 999px;
   border: 1px solid var(--ws-border-strong);
-  background: color-mix(in srgb, var(--ws-surface) 92%, transparent);
-  backdrop-filter: blur(14px);
+  background: var(--ws-surface);
   color: var(--ws-text);
   font-size: 12px;
   font-weight: 600;
@@ -262,8 +261,7 @@ const totalSceneProps = computed(() => props.store.items.value.filter((i) => i.k
   z-index: 28;
   display: grid;
   grid-template-rows: auto auto auto auto minmax(0, 1fr);
-  background: color-mix(in srgb, var(--ws-surface) 94%, transparent);
-  backdrop-filter: blur(18px);
+  background: var(--ws-surface);
   border: 1px solid var(--ws-border-strong);
   border-radius: 14px;
   color: var(--ws-text);

@@ -123,17 +123,26 @@ class StoryWorker:
     def _process(self, job_id: int) -> None:
         with SessionLocal() as db:
             job = db.get(CreativeJob, job_id)
-            if not job or job.status != "running": return
-            if job.job_type == "parse_document":
-                return self._process_parse(job_id)
+            if not job or job.status != "running":
+                return
+            job_type = job.job_type
+        if job_type == "parse_document":
+            return self._process_parse(job_id)
+        with SessionLocal() as db:
+            job = db.get(CreativeJob, job_id)
+            if not job or job.status != "running":
+                return
             try:
                 from app.short_drama.ai_service import process_ai_job
                 process_ai_job(db, job, self._set_progress)
             except Exception as exc:  # noqa: BLE001
-                db.rollback(); job=db.get(CreativeJob,job_id)
-                if job:self._fail(db,job,str(exc) or exc.__class__.__name__)
+                db.rollback()
+                job = db.get(CreativeJob, job_id)
+                if job:
+                    self._fail(db, job, str(exc) or exc.__class__.__name__)
 
     def _process_parse(self, job_id: int) -> None:
+        # 短会话 1：校验并提取存储键与文件名，随后释放 DB 连接再执行文件读取与文档解析
         with SessionLocal() as db:
             job = db.get(CreativeJob, job_id)
             if not job or job.status != "running":
@@ -145,25 +154,38 @@ class StoryWorker:
             document.status = "parsing"
             document.error = None
             _append_log(job, "info", "开始读取素材库中的原始文档")
+            resource = db.get(Resource, document.resource_id)
+            resource_key = resource.storage_key if resource and resource.owner_id == job.owner_id else None
+            doc_id = document.id
+            doc_filename = document.filename
             db.commit()
-            try:
-                resource = db.get(Resource, document.resource_id)
-                resource_key = resource.storage_key if resource and resource.owner_id == job.owner_id else None
-                if not resource_key:
-                    raise ParserError("素材文件不存在")
-                content = get_storage().read(resource_key)
+
+        try:
+            if not resource_key:
+                raise ParserError("素材文件不存在")
+            content = get_storage().read(resource_key)
+            with SessionLocal() as db:
+                job = db.get(CreativeJob, job_id)
+                document = db.get(SourceDocument, doc_id)
+                if not job or not document:
+                    return
                 if not self._set_progress(db, job, 25, "原始文档读取完成，正在解析结构"):
                     document.status = "cancelled"
                     db.commit()
                     return
-                parsed = parse_document(content, document.filename)
+            parsed = parse_document(content, doc_filename)
+            with SessionLocal() as db:
+                job = db.get(CreativeJob, job_id)
+                document = db.get(SourceDocument, doc_id)
+                if not job or not document:
+                    return
                 if not self._set_progress(db, job, 60, f"已识别 {len(parsed.chapters)} 个章节，正在保存"):
                     document.status = "cancelled"
                     db.commit()
                     return
                 self._replace_content(db, job, document, parsed)
-            except Exception as exc:  # noqa: BLE001
-                db.rollback()
+        except Exception as exc:  # noqa: BLE001
+            with SessionLocal() as db:
                 job = db.get(CreativeJob, job_id)
                 if job:
                     self._fail(db, job, str(exc) or exc.__class__.__name__)

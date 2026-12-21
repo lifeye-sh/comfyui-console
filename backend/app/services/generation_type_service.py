@@ -670,7 +670,9 @@ def save_select_options(db: Session, key: str, options: list[dict], default_valu
 
 
 def menu_tree(db: Session) -> dict:
-    """输出菜单结构，options_from 的参数自动填充 settings 里的选项。"""
+    """输出菜单结构（批量预加载配置/工作流/版本，不加载 api_json/ui_json，避免百次 N+1 查询）。"""
+    from sqlalchemy.orm import defer
+
     from app.models import GenerationTypeConfigVersion
     from app.services.generation_type_config_service import build_default_config, build_runtime_workflows
     from app.services.tela_service import MODES as TELA_MODES
@@ -687,22 +689,96 @@ def menu_tree(db: Session) -> dict:
                     return True
         return False
 
+    # 1. 一次性预加载所有启用类型、已发布配置、活跃工作流、所需工作流版本（跳过大 JSON）与选项默认值
+    enabled_types = list_types(db, enabled_only=True)
     select_options = get_all_select_options(db)
-    out: dict[str, list[dict]] = {}
-    for t in list_types(db, enabled_only=True):
-        version = (
-            db.get(GenerationTypeConfigVersion, t.published_config_version_id)
-            if t.published_config_version_id
-            else None
+
+    published_ids = {t.published_config_version_id for t in enabled_types if t.published_config_version_id}
+    config_versions: dict[int, GenerationTypeConfigVersion] = {}
+    if published_ids:
+        for cv in db.query(GenerationTypeConfigVersion).filter(GenerationTypeConfigVersion.id.in_(published_ids)).all():
+            config_versions[cv.id] = cv
+
+    active_workflows = db.query(Workflow).filter(Workflow.status == "active").order_by(Workflow.id).all()
+    workflows_by_id: dict[int, Workflow] = {wf.id: wf for wf in active_workflows}
+    workflows_by_type: dict[int, list[Workflow]] = {}
+    for wf in active_workflows:
+        if wf.generation_type_id is not None:
+            workflows_by_type.setdefault(wf.generation_type_id, []).append(wf)
+
+    # 补查可能非 active 的 default_workflow_id（保持原有语义）
+    missing_default_wf_ids = {
+        t.default_workflow_id
+        for t in enabled_types
+        if t.default_workflow_id and t.default_workflow_id not in workflows_by_id
+    }
+    if missing_default_wf_ids:
+        for wf in db.query(Workflow).filter(Workflow.id.in_(missing_default_wf_ids)).all():
+            workflows_by_id[wf.id] = wf
+
+    # 收集所有需要的 WorkflowVersion ID 并一次轻查询（defer 巨型 api_json / ui_json）
+    version_ids: set[int] = set()
+    configs_by_type_id: dict[int, dict] = {}
+    for t in enabled_types:
+        cv = config_versions.get(t.published_config_version_id) if t.published_config_version_id else None
+        cfg = cv.config if cv else build_default_config(db, t)
+        configs_by_type_id[t.id] = cfg
+        bindings = cfg.get("workflow_bindings") if isinstance(cfg, dict) else []
+        if isinstance(bindings, list) and bindings:
+            for b in bindings:
+                if isinstance(b, dict) and b.get("workflow_version_id"):
+                    version_ids.add(int(b["workflow_version_id"]))
+        else:
+            for wf in workflows_by_type.get(t.id, []):
+                if wf.current_version_id:
+                    version_ids.add(int(wf.current_version_id))
+        if t.default_workflow_id:
+            dwf = workflows_by_id.get(t.default_workflow_id)
+            if dwf and dwf.current_version_id:
+                version_ids.add(int(dwf.current_version_id))
+
+    versions_by_id: dict[int, WorkflowVersion] = {}
+    if version_ids:
+        rows = (
+            db.query(WorkflowVersion)
+            .options(defer(WorkflowVersion.api_json), defer(WorkflowVersion.ui_json))
+            .filter(WorkflowVersion.id.in_(version_ids))
+            .all()
         )
-        config = version.config if version else build_default_config(db, t)
-        runtime_workflows = build_runtime_workflows(db, t, config)
+        versions_by_id = {v.id: v for v in rows}
+
+    # 批量读取所有 *_default 设置，消除循环内逐个 db.get(Setting)
+    default_keys = {f"{k}_default" for k in select_options}
+    for t in enabled_types:
+        default_keys.add(f"{t.media_type}_size_default")
+    default_settings: dict[str, int | str | None] = {}
+    if default_keys:
+        for row in db.query(Setting).filter(Setting.key.in_(default_keys)).all():
+            default_settings[row.key] = row.value
+
+    def _cached_default(key: str) -> int | str | None:
+        dkey = f"{key}_default"
+        if dkey in default_settings:
+            return default_settings[dkey]
+        return DEFAULT_SELECT_VALUES.get(key)
+
+    out: dict[str, list[dict]] = {}
+    for t in enabled_types:
+        config = configs_by_type_id[t.id]
+        runtime_workflows = build_runtime_workflows(
+            db,
+            t,
+            config,
+            prefetched_workflows=workflows_by_id,
+            prefetched_versions=versions_by_id,
+            prefetched_workflows_by_type=workflows_by_type,
+        )
 
         param_schema: list = []
         if t.default_workflow_id:
-            wf = db.get(Workflow, t.default_workflow_id)
+            wf = workflows_by_id.get(t.default_workflow_id)
             if wf and wf.current_version_id:
-                v = db.get(WorkflowVersion, wf.current_version_id)
+                v = versions_by_id.get(wf.current_version_id)
                 if v:
                     param_schema = v.param_schema or []
         if not param_schema:
@@ -717,8 +793,9 @@ def menu_tree(db: Session) -> dict:
         for p in param_schema:
             item = dict(p)
             if item.get("options_from"):
-                item["options"] = select_options.get(item["options_from"], [])
-                configured_default = get_select_default(db, item["options_from"])
+                opt_key = item["options_from"]
+                item["options"] = select_options.get(opt_key, [])
+                configured_default = _cached_default(opt_key)
                 if configured_default is not None:
                     item["default"] = configured_default
             resolved.append(item)
@@ -732,7 +809,7 @@ def menu_tree(db: Session) -> dict:
             "param_template": normalize_param_template(t.param_template, t.code),
             "param_schema": resolved,
             "size_options": select_options.get(f"{t.media_type}_size", []),
-            "size_default": get_select_default(db, f"{t.media_type}_size"),
+            "size_default": _cached_default(f"{t.media_type}_size"),
             "workflow_count": len(runtime_workflows),
             "has_image_workflow": _has_param(runtime_workflows, "image"),
             "has_single_image_workflow": _has_param(runtime_workflows, "image", single_only=True),

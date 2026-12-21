@@ -822,7 +822,7 @@ def _probe(path: str) -> dict[str, Any]:
     try:
         proc = subprocess.run(
             ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", "-show_format", path],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20, check=False,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20, check=False,
         )
         info = json.loads(proc.stdout or "{}") if proc.returncode == 0 else {}
     except (subprocess.TimeoutExpired, json.JSONDecodeError, OSError):
@@ -1539,34 +1539,44 @@ def run_render_job(render_id: int) -> None:
     from app.services.resource_folder_service import ensure_upload_folder
     from app.storage.local_fs import get_storage
 
-    db = SessionLocal()
     workdir = tempfile.mkdtemp(prefix=f"timeline_{render_id}_")
     try:
-        job = db.get(FreeCanvasTimelineRender, render_id)
-        if not job or job.status != "queued":
-            return
-        with _lock:
-            if job.id in _cancelled:
-                job.status = "cancelled"
-                job.finished_at = _now()
-                db.commit()
-                _publish(job)
+        # 短会话 1：置 running 并提取快照/选项，随后释放 DB 连接进行长耗时 FFmpeg 渲染
+        with SessionLocal() as db:
+            job = db.get(FreeCanvasTimelineRender, render_id)
+            if not job or job.status != "queued":
                 return
-        job.status = "running"
-        job.started_at = _now()
-        job.progress = 1
-        db.commit()
-        _publish(job)
+            with _lock:
+                if job.id in _cancelled:
+                    job.status = "cancelled"
+                    job.finished_at = _now()
+                    db.commit()
+                    _publish(job)
+                    return
+            job.status = "running"
+            job.started_at = _now()
+            job.progress = 1
+            db.commit()
+            _publish(job)
+            job_id = job.id
+            board_id = job.board_id
+            timeline_id = job.timeline_id
+            owner_id = job.user_id
+            snapshot_json = dict(job.snapshot_json or {})
+            export_options = dict(job.export_options or {})
+            board = db.get(FreeCanvasBoard, board_id)
+            board_title = board.title if board else "画布"
 
         storage = get_storage()
         path_cache: dict[int, str] = {}
 
         def resolve_path(rid: int) -> str:
             if rid not in path_cache:
-                r = db.get(Resource, rid)
-                if not r or r.deleted_at is not None or not storage.exists(r.storage_key):
-                    raise RuntimeError(f"素材 #{rid} 文件不存在")
-                path_cache[rid] = storage.abs_path(r.storage_key)
+                with SessionLocal() as rdb:
+                    r = rdb.get(Resource, rid)
+                    if not r or r.deleted_at is not None or not storage.exists(r.storage_key):
+                        raise RuntimeError(f"素材 #{rid} 文件不存在")
+                    path_cache[rid] = storage.abs_path(r.storage_key)
             return path_cache[rid]
 
         last = {"p": 1, "t": 0.0}
@@ -1577,25 +1587,28 @@ def run_render_job(render_id: int) -> None:
             if p <= last["p"] or (p - last["p"] < 2 and now - last["t"] < 0.8):
                 return
             last.update(p=p, t=now)
-            job.progress = p
             try:
-                db.commit()
+                with SessionLocal() as pdb:
+                    p_job = pdb.get(FreeCanvasTimelineRender, render_id)
+                    if not p_job:
+                        return
+                    p_job.progress = p
+                    pdb.commit()
+                    _publish(p_job)
             except Exception:  # noqa: BLE001
-                db.rollback()
                 return
-            _publish(job)
 
         out_path, w, h, total_ms = render_timeline_file(
-            job.id, job.snapshot_json or {}, job.export_options or {}, resolve_path, workdir, report,
+            job_id, snapshot_json, export_options, resolve_path, workdir, report,
         )
 
-        board = db.get(FreeCanvasBoard, job.board_id)
+        # 纯磁盘/CPU 阶段（无 DB 连接占用）：计算哈希、写盘、生成缩略图
         hasher = hashlib.sha256()
         with open(out_path, "rb") as f_hash:
             while chunk := f_hash.read(1024 * 1024):
                 hasher.update(chunk)
         sha = hasher.hexdigest()
-        title = f"{board.title if board else '画布'}-{(job.export_options or {}).get('title') or '剪辑'}"
+        title = f"{board_title}-{export_options.get('title') or '剪辑'}"
         filename = f"{_safe_filename(title)}_{sha[:8]}.mp4"
         key = f"resources/{datetime.now(timezone.utc):%Y-%m}/{sha[:16]}/{filename}"
         with open(out_path, "rb") as fh:
@@ -1607,52 +1620,57 @@ def run_render_job(render_id: int) -> None:
             storage.save_bytes(thumb, thumb_key)
         except Exception:  # noqa: BLE001
             thumb_key = None
-        owner_id = job.user_id
-        resource = Resource(
-            owner_id=owner_id,
-            folder_id=ensure_upload_folder(db, owner_id).id if owner_id else None,
-            media_type="video",
-            direction="output",
-            filename=filename,
-            mime="video/mp4",
-            size=os.path.getsize(out_path),
-            sha256=sha,
-            storage_key=key,
-            thumb_key=thumb_key,
-            width=w,
-            height=h,
-            duration=max(1, round(total_ms / 1000)),
-            visibility="private",
-            meta={"timeline_export": {"board_id": job.board_id, "timeline_id": job.timeline_id, "render_id": job.id}},
-        )
-        db.add(resource)
-        db.flush()
-        job.output_resource_id = resource.id
-        job.status = "completed"
-        job.progress = 100
-        job.finished_at = _now()
-        db.commit()
-        _publish(job)
-    except RenderCancelled:
-        db.rollback()
-        job = db.get(FreeCanvasTimelineRender, render_id)
-        if job:
-            job.status = "cancelled"
+        out_size = os.path.getsize(out_path)
+
+        # 短会话 2：登记资源并标记完成
+        with SessionLocal() as db:
+            job = db.get(FreeCanvasTimelineRender, render_id)
+            if not job:
+                return
+            resource = Resource(
+                owner_id=owner_id,
+                folder_id=ensure_upload_folder(db, owner_id).id if owner_id else None,
+                media_type="video",
+                direction="output",
+                filename=filename,
+                mime="video/mp4",
+                size=out_size,
+                sha256=sha,
+                storage_key=key,
+                thumb_key=thumb_key,
+                width=w,
+                height=h,
+                duration=max(1, round(total_ms / 1000)),
+                visibility="private",
+                meta={"timeline_export": {"board_id": board_id, "timeline_id": timeline_id, "render_id": job_id}},
+            )
+            db.add(resource)
+            db.flush()
+            job.output_resource_id = resource.id
+            job.status = "completed"
+            job.progress = 100
             job.finished_at = _now()
             db.commit()
             _publish(job)
+    except RenderCancelled:
+        with SessionLocal() as db:
+            job = db.get(FreeCanvasTimelineRender, render_id)
+            if job:
+                job.status = "cancelled"
+                job.finished_at = _now()
+                db.commit()
+                _publish(job)
     except Exception as exc:  # noqa: BLE001
         logger.exception("timeline render %s failed", render_id)
-        db.rollback()
-        job = db.get(FreeCanvasTimelineRender, render_id)
-        if job:
-            job.status = "failed"
-            job.error_message = str(exc)[:2000]
-            job.finished_at = _now()
-            db.commit()
-            _publish(job)
+        with SessionLocal() as db:
+            job = db.get(FreeCanvasTimelineRender, render_id)
+            if job:
+                job.status = "failed"
+                job.error_message = str(exc)[:2000]
+                job.finished_at = _now()
+                db.commit()
+                _publish(job)
     finally:
         with _lock:
             _cancelled.discard(render_id)
         shutil.rmtree(workdir, ignore_errors=True)
-        db.close()

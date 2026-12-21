@@ -1,4 +1,4 @@
-import { computed, onScopeDispose, ref } from 'vue'
+import { computed, markRaw, onScopeDispose, ref, shallowRef } from 'vue'
 import {
   freeCanvasTimelineApi,
   type FreeCanvasTimeline,
@@ -224,9 +224,12 @@ export function useTimelineStore() {
   const editorFullscreen = ref(false)
   const exportModalOpen = ref(false)
 
-  // Undo / Redo
-  const undoStack = ref<SnapshotState[]>([])
-  const redoStack = ref<SnapshotState[]>([])
+  // Undo / Redo（shallowRef + markRaw 避免 Vue 递归深度代理 50 份完整时间线历史快照）
+  const undoStack = shallowRef<SnapshotState[]>([])
+  const redoStack = shallowRef<SnapshotState[]>([])
+  let lastMutateLabel = ''
+  let lastMutateAt = 0
+  const MUTATE_COALESCE_MS = 450
 
   // Canvas <-> Timeline smart replacement candidates
   const replacementCandidates = ref<Map<string, ClipReplacementCandidate>>(new Map())
@@ -420,13 +423,13 @@ export function useTimelineStore() {
   }
 
   function captureSnapshot(label: string): SnapshotState {
-    return {
+    return markRaw({
       label,
       aspectRatio: aspectRatio.value,
       fps: fps.value,
       resolutionPreset: resolutionPreset.value,
       timeline: cloneTimelineJson(timeline.value),
-    }
+    })
   }
 
   function restoreSnapshot(snap: SnapshotState) {
@@ -442,8 +445,14 @@ export function useTimelineStore() {
   }
 
   function mutate(label: string, fn: (draft: TimelineJson) => void) {
-    undoStack.value = [...undoStack.value.slice(-(MAX_UNDO - 1)), captureSnapshot(label)]
-    redoStack.value = []
+    const now = performance.now()
+    // 450ms 内相同标签的高频连续变更（如滑块拖动）合并为同一步撤销，跳过重复整时间线深拷贝
+    if (label !== lastMutateLabel || now - lastMutateAt > MUTATE_COALESCE_MS || undoStack.value.length === 0) {
+      undoStack.value = [...undoStack.value.slice(-(MAX_UNDO - 1)), captureSnapshot(label)]
+      redoStack.value = []
+    }
+    lastMutateLabel = label
+    lastMutateAt = now
     const next = cloneTimelineJson(timeline.value)
     fn(next)
     timeline.value = next
@@ -451,16 +460,22 @@ export function useTimelineStore() {
   }
 
   function undo(): boolean {
-    const prev = undoStack.value.pop()
-    if (!prev) return false
+    if (!undoStack.value.length) return false
+    const prev = undoStack.value[undoStack.value.length - 1]
+    undoStack.value = undoStack.value.slice(0, -1)
+    lastMutateLabel = ''
+    lastMutateAt = 0
     redoStack.value = [...redoStack.value, captureSnapshot(prev.label)]
     restoreSnapshot(prev)
     return true
   }
 
   function redo(): boolean {
-    const next = redoStack.value.pop()
-    if (!next) return false
+    if (!redoStack.value.length) return false
+    const next = redoStack.value[redoStack.value.length - 1]
+    redoStack.value = redoStack.value.slice(0, -1)
+    lastMutateLabel = ''
+    lastMutateAt = 0
     undoStack.value = [...undoStack.value, captureSnapshot(next.label)]
     restoreSnapshot(next)
     return true

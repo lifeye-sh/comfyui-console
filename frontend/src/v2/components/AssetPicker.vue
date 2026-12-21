@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import { resourceApi, resourceFolderApi } from '@/api/modules'
 import V2Button from './V2Button.vue'
 import V2Field from './V2Field.vue'
@@ -71,20 +71,31 @@ function ancestors(id: number | null) {
   }
   expanded.value = next
 }
+let pickerInitializing = false
 async function init() {
-  if (!props.open) return
-  filterType.value = 'all'
-  mobileFoldersOpen.value = false
-  tree.value = await resourceFolderApi.tree()
-  const key = `task_results:${localDateKey()}`
-  folderId.value =
-    flat.value.find((v) => v.system_key === key)?.id ??
-    flat.value.find((v) => v.system_key === 'uploads')?.id ??
-    flat.value[0]?.id ??
-    null
-  ancestors(folderId.value)
-  selected.value = new Set()
-  selectedItems.value = new Map()
+  if (!props.open) {
+    clear()
+    items.value = []
+    return
+  }
+  pickerInitializing = true
+  try {
+    filterType.value = 'all'
+    mobileFoldersOpen.value = false
+    tree.value = await resourceFolderApi.tree()
+    if (!props.open) return
+    const key = `task_results:${localDateKey()}`
+    folderId.value =
+      flat.value.find((v) => v.system_key === key)?.id ??
+      flat.value.find((v) => v.system_key === 'uploads')?.id ??
+      flat.value[0]?.id ??
+      null
+    ancestors(folderId.value)
+    selected.value = new Set()
+    selectedItems.value = new Map()
+  } finally {
+    pickerInitializing = false
+  }
   await load()
 }
 async function load() {
@@ -166,12 +177,17 @@ async function upload(files: FileList | null) {
     if (uploadInput.value) uploadInput.value.value = ''
   }
 }
-watch(() => props.open, init)
-watch([folderId, filterType, () => props.mediaType], load)
+watch(() => props.open, init, { immediate: true })
+watch([folderId, filterType, () => props.mediaType], () => {
+  if (!pickerInitializing) void load()
+})
 let timer: ReturnType<typeof setTimeout> | null = null
 watch(keyword, () => {
   if (timer) clearTimeout(timer)
   timer = setTimeout(load, 300)
+})
+onUnmounted(() => {
+  if (timer) clearTimeout(timer)
 })
 </script>
 
@@ -250,7 +266,7 @@ watch(keyword, () => {
       </div>
     </Transition>
   </Teleport>
-  <MediaViewer :open="!!preview" :output="preview" @close="preview = null" />
+  <MediaViewer v-if="preview" :open="!!preview" :output="preview" @close="preview = null" />
 </template>
 
 <style scoped>

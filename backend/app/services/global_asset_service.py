@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import threading
+import time
 from typing import Any
 
 from sqlalchemy import func, select
@@ -98,38 +100,70 @@ def _validate_kind(kind: str) -> str:
     return k
 
 
-def is_resource_shared_in_global_assets(db: Session, resource_id: int) -> bool:
-    """检查素材是否被任一未删除的全站共享资产/变体/版本引用。"""
-    if (
-        db.query(GlobalAsset.id)
-        .filter(GlobalAsset.deleted_at.is_(None), GlobalAsset.primary_resource_id == resource_id)
-        .first()
-        is not None
+_SHARED_RESOURCE_CACHE_TTL_SEC = 15.0
+_SHARED_RESOURCE_CACHE_LOCK = threading.Lock()
+_SHARED_RESOURCE_CACHE: dict[int, tuple[float, frozenset[int]]] = {}
+
+
+def _bind_cache_key(db: Session) -> int:
+    bind = db.get_bind()
+    engine = getattr(bind, "engine", bind)
+    return id(engine)
+
+
+def invalidate_shared_resource_cache(db: Session | None = None) -> None:
+    with _SHARED_RESOURCE_CACHE_LOCK:
+        if db is None:
+            _SHARED_RESOURCE_CACHE.clear()
+        else:
+            _SHARED_RESOURCE_CACHE.pop(_bind_cache_key(db), None)
+
+
+def _load_shared_resource_ids(db: Session) -> frozenset[int]:
+    ids: set[int] = set()
+    for primary_id, ref_ids in (
+        db.query(GlobalAsset.primary_resource_id, GlobalAsset.reference_resource_ids)
+        .filter(GlobalAsset.deleted_at.is_(None))
+        .all()
     ):
-        return True
-    if (
-        db.query(GlobalAssetVariant.id)
-        .filter(GlobalAssetVariant.deleted_at.is_(None), GlobalAssetVariant.primary_resource_id == resource_id)
-        .first()
-        is not None
+        if primary_id:
+            ids.add(int(primary_id))
+        for rid in ref_ids or ():
+            if rid:
+                ids.add(int(rid))
+    for primary_id, ref_ids in (
+        db.query(GlobalAssetVariant.primary_resource_id, GlobalAssetVariant.reference_resource_ids)
+        .filter(GlobalAssetVariant.deleted_at.is_(None))
+        .all()
     ):
-        return True
-    if (
-        db.query(GlobalAssetVersion.id)
+        if primary_id:
+            ids.add(int(primary_id))
+        for rid in ref_ids or ():
+            if rid:
+                ids.add(int(rid))
+    for (rid,) in (
+        db.query(GlobalAssetVersion.resource_id)
         .join(GlobalAsset, GlobalAsset.id == GlobalAssetVersion.asset_id)
-        .filter(GlobalAsset.deleted_at.is_(None), GlobalAssetVersion.resource_id == resource_id)
-        .first()
-        is not None
+        .filter(GlobalAsset.deleted_at.is_(None))
+        .all()
     ):
-        return True
-    # 检查 JSON 数组字段 reference_resource_ids（兼顾 SQLite 与 Postgres）
-    for row in db.query(GlobalAsset.reference_resource_ids).filter(GlobalAsset.deleted_at.is_(None)).all():
-        if resource_id in (row[0] or []):
-            return True
-    for row in db.query(GlobalAssetVariant.reference_resource_ids).filter(GlobalAssetVariant.deleted_at.is_(None)).all():
-        if resource_id in (row[0] or []):
-            return True
-    return False
+        if rid:
+            ids.add(int(rid))
+    return frozenset(ids)
+
+
+def is_resource_shared_in_global_assets(db: Session, resource_id: int) -> bool:
+    """检查素材是否被任一未删除的全站共享资产/变体/版本引用（15s 内存集合缓存避免每次看图全表扫 JSON）。"""
+    key = _bind_cache_key(db)
+    now = time.monotonic()
+    with _SHARED_RESOURCE_CACHE_LOCK:
+        cached = _SHARED_RESOURCE_CACHE.get(key)
+        if cached and now - cached[0] < _SHARED_RESOURCE_CACHE_TTL_SEC:
+            return resource_id in cached[1]
+    shared_ids = _load_shared_resource_ids(db)
+    with _SHARED_RESOURCE_CACHE_LOCK:
+        _SHARED_RESOURCE_CACHE[key] = (time.monotonic(), shared_ids)
+    return resource_id in shared_ids
 
 
 def variant_out(variant: GlobalAssetVariant) -> dict[str, Any]:
@@ -380,6 +414,7 @@ def create_asset(
     if primary_rid is not None:
         _record_adopt_version(db, asset, resource_id=primary_rid, user_id=user_id, purpose="initial")
     db.commit()
+    invalidate_shared_resource_cache(db)
     return get_asset(db, asset.id)
 
 
@@ -442,6 +477,7 @@ def update_asset(
         asset.version = int(asset.version or 1) + 1
     asset.updated_by = user_id
     db.commit()
+    invalidate_shared_resource_cache(db)
     return get_asset(db, asset.id)
 
 
@@ -450,6 +486,7 @@ def delete_asset(db: Session, user_id: int, asset_id: int) -> None:
     asset.deleted_at = datetime.now(timezone.utc)
     asset.updated_by = user_id
     db.commit()
+    invalidate_shared_resource_cache(db)
 
 
 def create_variant(
@@ -509,6 +546,7 @@ def create_variant(
         )
     asset.updated_by = user_id
     db.commit()
+    invalidate_shared_resource_cache(db)
     db.refresh(var)
     return variant_out(var)
 
@@ -584,6 +622,7 @@ def update_variant(
     var.updated_by = user_id
     asset.updated_by = user_id
     db.commit()
+    invalidate_shared_resource_cache(db)
     db.refresh(var)
     return variant_out(var)
 
@@ -605,6 +644,7 @@ def delete_variant(db: Session, user_id: int, asset_id: int, variant_id: int) ->
     var.updated_by = user_id
     asset.updated_by = user_id
     db.commit()
+    invalidate_shared_resource_cache(db)
 
 
 def add_version(
@@ -660,6 +700,7 @@ def add_version(
     if adopt:
         return adopt_version(db, user_id, asset.id, ver.id)
     db.commit()
+    invalidate_shared_resource_cache(db)
     return get_asset(db, asset.id)
 
 
@@ -702,6 +743,7 @@ def adopt_version(db: Session, user_id: int, asset_id: int, version_id: int) -> 
 
     asset.updated_by = user_id
     db.commit()
+    invalidate_shared_resource_cache(db)
     return get_asset(db, asset.id)
 
 

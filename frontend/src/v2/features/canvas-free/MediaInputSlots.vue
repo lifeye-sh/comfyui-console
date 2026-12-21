@@ -3,7 +3,7 @@ import { computed, inject, nextTick, ref, watch } from 'vue'
 import { Handle, Position, useVueFlow, type Connection } from '@vue-flow/core'
 import { CANVAS_API_KEY } from './context'
 import { resolveMediaSlots, type InputWire, type Slot } from './mediaSlots'
-import { getResourceMetaCached, getThumbObjectUrlCached } from './canvasResourceCache'
+import { getGridThumbObjectUrlCached, getResourceMetaCached } from './canvasResourceCache'
 import VideoFramePickerModal, { type VideoFrameOverride } from './VideoFramePickerModal.vue'
 
 const props = defineProps<{
@@ -54,7 +54,7 @@ watch(() => previewItems.value.map(i => i.id + ':' + i.media_type).join(','), as
   if (!missingIds.length) return
   await Promise.all(missingIds.map(async (id) => {
     try {
-      const url = await getThumbObjectUrlCached(id)
+      const url = await getGridThumbObjectUrlCached(id)
       if (active) thumbs.value = { ...thumbs.value, [id]: url }
     } catch { /* 缩略图可选 */ }
   }))
@@ -181,6 +181,7 @@ function onFramePickerConfirm(cfg: VideoFrameOverride) {
     </button>
   </section>
   <VideoFramePickerModal
+    v-if="framePicker.open"
     :open="framePicker.open"
     :resource-id="framePicker.resourceId"
     :slot-label="framePicker.slotLabel"

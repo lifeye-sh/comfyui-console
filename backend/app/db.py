@@ -13,23 +13,36 @@ from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.config import settings
 
-_connect_args = (
-    {"check_same_thread": False} if settings.database_url.startswith("sqlite") else {}
-)
+_is_sqlite = settings.database_url.startswith("sqlite")
+_connect_args = {"check_same_thread": False} if _is_sqlite else {}
+_engine_kwargs: dict = {
+    "connect_args": _connect_args,
+    "pool_pre_ping": not _is_sqlite,
+}
+if not _is_sqlite:
+    # 生产 PostgreSQL 连接池：扩容避免后台长任务/SSE/并发媒体请求挤爆默认 5+10 连接池
+    _engine_kwargs.update(
+        pool_size=20,
+        max_overflow=30,
+        pool_recycle=1800,
+        pool_timeout=15,
+    )
 
-engine = create_engine(
-    settings.database_url,
-    connect_args=_connect_args,
-    pool_pre_ping=not settings.database_url.startswith("sqlite"),
-)
+engine = create_engine(settings.database_url, **_engine_kwargs)
 
-if settings.database_url.startswith("sqlite"):
-    # SQLite 默认关闭外键约束，ondelete=CASCADE 形同虚设：删除父行会留下孤儿数据，
-    # 后续 INSERT 复用 rowid 时会撞唯一约束（如确认拍摄清单重建镜头时）。
+if _is_sqlite:
+    _is_memory_sqlite = ":memory:" in settings.database_url
+    # SQLite 默认关闭外键约束，且回滚日志模式下并发读写易触发锁阻塞。
     @event.listens_for(engine, "connect")
-    def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record):  # noqa: ANN001
+    def _configure_sqlite_connection(dbapi_connection, _connection_record):  # noqa: ANN001
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.execute("PRAGMA busy_timeout=30000")
+        cursor.execute("PRAGMA temp_store=MEMORY")
+        if not _is_memory_sqlite:
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA synchronous=NORMAL")
+            cursor.execute("PRAGMA cache_size=-64000")
         cursor.close()
 
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)

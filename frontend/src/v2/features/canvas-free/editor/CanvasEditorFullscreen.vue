@@ -361,6 +361,7 @@ const rulerTicks = computed(() => {
   return ticks
 })
 
+const playheadEl = ref<HTMLElement | null>(null)
 const playheadLeft = computed(() => props.currentTimeMs * pxPerMs.value)
 
 // ---- Ruler scrubbing ----
@@ -441,9 +442,44 @@ function onTimelineMarqueeStart(e: PointerEvent) {
   const startX = e.clientX
   const startY = e.clientY
   let active = false
+  let rafId = 0
+  let latestEvent: PointerEvent | null = null
+
+  // 框选开始时一次性快照所有元素矩形，避免 pointermove 期间每像素 DOM 查询与强制回流
+  const baseOverlayIds = additive ? [...props.store.selectedOverlayIds.value] : []
+  let cachedSurfaceRect: DOMRect | null = null
+  let cachedVideoRects: Array<{ id: string; rect: DOMRect }> = []
+  let cachedAudioRects: Array<{ trackId: string; clipId: string; rect: DOMRect }> = []
+  let cachedSubtitleRects: Array<{ id: string; rect: DOMRect }> = []
+  let cachedOverlayRects: Array<{ id: string; rect: DOMRect }> = []
+
+  const captureRects = () => {
+    cachedSurfaceRect = surface.getBoundingClientRect()
+    cachedVideoRects = []
+    scroll.querySelectorAll<HTMLElement>('.tl-clip[data-clip-id]').forEach((el) => {
+      const cid = el.dataset.clipId
+      if (cid) cachedVideoRects.push({ id: cid, rect: el.getBoundingClientRect() })
+    })
+    cachedAudioRects = []
+    scroll.querySelectorAll<HTMLElement>('.audio-clip[data-clip-id][data-track-id]').forEach((el) => {
+      const cid = el.dataset.clipId
+      const tid = el.dataset.trackId
+      if (cid && tid) cachedAudioRects.push({ trackId: tid, clipId: cid, rect: el.getBoundingClientRect() })
+    })
+    cachedSubtitleRects = []
+    scroll.querySelectorAll<HTMLElement>('.sub-clip[data-sub-id]').forEach((el) => {
+      const sid = el.dataset.subId
+      if (sid) cachedSubtitleRects.push({ id: sid, rect: el.getBoundingClientRect() })
+    })
+    cachedOverlayRects = []
+    scroll.querySelectorAll<HTMLElement>('.ov-clip[data-ov-id]').forEach((el) => {
+      const oid = el.dataset.ovId
+      if (oid) cachedOverlayRects.push({ id: oid, rect: el.getBoundingClientRect() })
+    })
+  }
 
   const updateFromEvent = (ev: PointerEvent) => {
-    const sRect = surface.getBoundingClientRect()
+    const sRect = cachedSurfaceRect || surface.getBoundingClientRect()
     const x1 = Math.min(startX, ev.clientX)
     const x2 = Math.max(startX, ev.clientX)
     const y1 = Math.min(startY, ev.clientY)
@@ -461,27 +497,22 @@ function onTimelineMarqueeStart(e: PointerEvent) {
       baseAudioRefs.map((r) => [encodeAudioRefKey(r.trackId, r.clipId), r]),
     )
     const subtitleIds = new Set<string>(baseSubtitleIds)
+    const overlayIds = new Set<string>(baseOverlayIds)
 
-    scroll.querySelectorAll<HTMLElement>('.tl-clip[data-clip-id]').forEach((el) => {
-      const cid = el.dataset.clipId
-      if (cid && rectsIntersect(box, el.getBoundingClientRect())) videoIds.add(cid)
-    })
-    scroll.querySelectorAll<HTMLElement>('.audio-clip[data-clip-id][data-track-id]').forEach((el) => {
-      const cid = el.dataset.clipId
-      const tid = el.dataset.trackId
-      if (cid && tid && rectsIntersect(box, el.getBoundingClientRect())) {
-        audioMap.set(encodeAudioRefKey(tid, cid), { trackId: tid, clipId: cid })
+    for (const item of cachedVideoRects) {
+      if (rectsIntersect(box, item.rect)) videoIds.add(item.id)
+    }
+    for (const item of cachedAudioRects) {
+      if (rectsIntersect(box, item.rect)) {
+        audioMap.set(encodeAudioRefKey(item.trackId, item.clipId), { trackId: item.trackId, clipId: item.clipId })
       }
-    })
-    scroll.querySelectorAll<HTMLElement>('.sub-clip[data-sub-id]').forEach((el) => {
-      const sid = el.dataset.subId
-      if (sid && rectsIntersect(box, el.getBoundingClientRect())) subtitleIds.add(sid)
-    })
-    const overlayIds = new Set<string>(additive ? [...props.store.selectedOverlayIds.value] : [])
-    scroll.querySelectorAll<HTMLElement>('.ov-clip[data-ov-id]').forEach((el) => {
-      const oid = el.dataset.ovId
-      if (oid && rectsIntersect(box, el.getBoundingClientRect())) overlayIds.add(oid)
-    })
+    }
+    for (const item of cachedSubtitleRects) {
+      if (rectsIntersect(box, item.rect)) subtitleIds.add(item.id)
+    }
+    for (const item of cachedOverlayRects) {
+      if (rectsIntersect(box, item.rect)) overlayIds.add(item.id)
+    }
 
     props.store.setMarqueeSelection({
       videoIds: [...videoIds],
@@ -497,11 +528,22 @@ function onTimelineMarqueeStart(e: PointerEvent) {
       active = true
       suppressNextLaneClick = true
       if (props.playing) props.compositor.pause()
+      captureRects()
     }
-    updateFromEvent(ev)
+    latestEvent = ev
+    if (!rafId) {
+      rafId = requestAnimationFrame(() => {
+        rafId = 0
+        if (latestEvent) updateFromEvent(latestEvent)
+      })
+    }
   }
 
   const onUp = () => {
+    if (rafId) {
+      cancelAnimationFrame(rafId)
+      rafId = 0
+    }
     window.removeEventListener('pointermove', onMove)
     window.removeEventListener('pointerup', onUp)
     marqueeBox.value = null
@@ -983,7 +1025,13 @@ onMounted(() => {
   window.addEventListener('keydown', onEditorKey, true)
   document.addEventListener('fullscreenchange', onDocumentFullscreenChange)
   unsubCompositor = props.compositor.onUpdate((st) => {
-    canvasSize.value = { width: st.canvasWidth, height: st.canvasHeight }
+    if (canvasSize.value.width !== st.canvasWidth || canvasSize.value.height !== st.canvasHeight) {
+      canvasSize.value = { width: st.canvasWidth, height: st.canvasHeight }
+    }
+    // 60fps 播放游标走合成层 transform 直写，不触发 Vue 全树重渲染
+    if (playheadEl.value) {
+      playheadEl.value.style.transform = `translate3d(${st.currentTimeMs * pxPerMs.value + 96}px, 0, 0)`
+    }
   })
 })
 onBeforeUnmount(() => {
@@ -1354,7 +1402,7 @@ onBeforeUnmount(() => {
             </div>
 
             <!-- Playhead Line -->
-            <div class="playhead" :style="{ left: `${playheadLeft + 96}px` }">
+            <div ref="playheadEl" class="playhead" :style="{ transform: `translate3d(${playheadLeft + 96}px, 0, 0)` }">
               <div class="ph-cap" />
             </div>
 
@@ -2235,9 +2283,11 @@ onBeforeUnmount(() => {
 }
 .playhead {
   position: absolute;
+  left: 0;
   top: 0;
   bottom: 0;
   width: 2px;
+  will-change: transform;
   z-index: 16;
   background: var(--ws-primary);
   pointer-events: none;

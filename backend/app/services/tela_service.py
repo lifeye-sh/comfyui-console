@@ -26,14 +26,15 @@ class TelaError(Exception):
 
 class Video(BaseModel):
     prompt: str = Field(min_length=1, max_length=10000)
-    seconds: int = Field(default=5, ge=1, le=30)
-    aspect: Literal["16:9", "9:16", "1:1"] = "16:9"
-    megapixels: Literal["0.5", "0.7", "0.98", "1.5"] = "0.5"
+    seconds: int = Field(default=15, ge=1, le=30)
+    aspect: Literal["16:9", "9:16", "1:1"] = "9:16"
+    megapixels: Literal["0.5", "0.7", "0.98", "1.5"] = "0.98"
     seed: int = Field(default=-1, ge=-1, le=2147483647)
     checkpoint: str = Field(default="auto", min_length=1, max_length=256, pattern=r"^[^/\\:]+$")
 
 
 class Image(Video):
+    aspect: Literal["16:9", "9:16", "1:1"] = "16:9"
     megapixels: Literal["4mp", "8mp", "16mp"] = "4mp"
     color_match: Literal["off", "reinhard"] = "off"
 

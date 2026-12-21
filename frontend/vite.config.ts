@@ -44,6 +44,22 @@ export default defineConfig({
       '@': path.resolve(projectRoot, 'src'),
     },
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return
+          if (id.includes('@vue-flow')) return 'vendor-vueflow'
+          if (id.includes('naive-ui') || id.includes('vueuc') || id.includes('vooks') || id.includes('seemly')) {
+            return 'vendor-naive'
+          }
+          if (id.includes('vue-router') || id.includes('pinia') || id.includes('@vue/') || id.includes('/vue/')) {
+            return 'vendor-vue'
+          }
+        },
+      },
+    },
+  },
   server: {
     host: '0.0.0.0',
     port: 4444,

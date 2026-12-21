@@ -1,6 +1,7 @@
 """Three-stage Markdown import endpoints for short-drama production data."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status
@@ -25,6 +26,18 @@ async def _markdown(file: UploadFile) -> tuple[str, str]:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "文件必须使用UTF-8编码") from exc
 
 
+def _markdown_sync(file: UploadFile) -> tuple[str, str]:
+    if not file.filename or not file.filename.lower().endswith(".md"):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "请选择Markdown（.md）数据文件")
+    raw = file.file.read(10 * 1024 * 1024 + 1)
+    if len(raw) > 10 * 1024 * 1024:
+        raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "Markdown文件不能超过10MB")
+    try:
+        return file.filename, raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "文件必须使用UTF-8编码") from exc
+
+
 @router.post("/projects/{project_id}/structured-imports/preview", response_model=StructuredImportPreviewOut)
 async def preview_structured_import(
     project_id: int,
@@ -37,9 +50,10 @@ async def preview_structured_import(
         structured_import_service.list_imports(db, user.id, project_id)
     except structured_import_service.StructuredImportError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+    db.close()  # 权限校验完成即释放连接，后续大 Markdown 解析不占 DB 连接
     filename, content = await _markdown(file)
     try:
-        parsed = structured_import_service.parse_content(data_type, content)
+        parsed = await asyncio.to_thread(structured_import_service.parse_content, data_type, content)
     except structured_import_service.StructuredImportError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
     normalized = content.replace("\r\n", "\n").lstrip("\ufeff")
@@ -47,7 +61,7 @@ async def preview_structured_import(
 
 
 @router.post("/projects/{project_id}/structured-imports/apply", response_model=StructuredImportApplyOut, status_code=status.HTTP_201_CREATED)
-async def apply_structured_import(
+def apply_structured_import(
     project_id: int,
     user: CurrentUser,
     db: DBSession,
@@ -55,7 +69,7 @@ async def apply_structured_import(
     batch_key: str | None = Form(default=None),
     file: UploadFile = File(...),
 ) -> StructuredImportApplyOut:
-    filename, content = await _markdown(file)
+    filename, content = _markdown_sync(file)
     try:
         item, counts, idempotent = structured_import_service.apply_import(db, user.id, project_id, data_type, filename, content, batch_key)
     except structured_import_service.StructuredImportError as exc:

@@ -42,11 +42,18 @@ async def probe_node(node_id: int, admin: AdminUser, db: DBSession) -> dict:
     node = db.get(Node, node_id)
     if not node:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "节点不存在")
+    # 探测最长可能等待 8s，先提取连接参数并释放数据库连接，避免阻塞连接池
+    probe_target = Node(id=node.id, base_url=node.base_url, ws_url=node.ws_url)
+    db.rollback()
     try:
-        info = await node_service.probe_node(node)
-        node_service.mark_seen(db, node, "online")
+        info = await node_service.probe_node(probe_target)
+        node = db.get(Node, node_id)
+        if node:
+            node_service.mark_seen(db, node, "online")
         return {"ok": True, "info": info}
     except Exception as e:  # noqa: BLE001
         error = node_service.probe_error_message(e)
-        node_service.mark_probe_failed(db, node, error, offline_after=1)
+        node = db.get(Node, node_id)
+        if node:
+            node_service.mark_probe_failed(db, node, error, offline_after=1)
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"节点探测失败：{error}") from e

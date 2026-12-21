@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import subprocess
+import threading
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -19,6 +20,13 @@ from app.models import Resource
 from app.storage.local_fs import get_storage
 
 logger = logging.getLogger(__name__)
+
+# 按 resource_id 分片的进程内锁，防止并发冷请求对同一视频/图片重复拉起多个 ffmpeg/Pillow 任务。
+_THUMB_STRIPE_LOCKS = [threading.Lock() for _ in range(64)]
+
+
+def _thumb_lock(resource_id: int | None) -> threading.Lock:
+    return _THUMB_STRIPE_LOCKS[int(resource_id or 0) % len(_THUMB_STRIPE_LOCKS)]
 
 MAX_SIZE = 2 * 1024 * 1024 * 1024  # 2GB
 UPLOAD_CHUNK_SIZE = 1024 * 1024
@@ -68,28 +76,31 @@ def ensure_grid_thumbnail(db: Session, resource: Resource) -> bool:
     grid_key = grid_thumb_storage_key(resource.storage_key)
     if storage.exists(grid_key):
         return True
-    try:
-        if storage.exists(resource.thumb_key):
-            with Image.open(io.BytesIO(storage.read(resource.thumb_key))) as img:
-                thumb = img.copy()
-        elif storage.exists(resource.storage_key):
-            if resource.media_type == "video":
-                thumb_data = build_video_thumbnail(storage.abs_path(resource.storage_key))
-                thumb = Image.open(io.BytesIO(thumb_data))
+    with _thumb_lock(resource.id):
+        if storage.exists(grid_key):
+            return True
+        try:
+            if storage.exists(resource.thumb_key):
+                with Image.open(io.BytesIO(storage.read(resource.thumb_key))) as img:
+                    thumb = img.copy()
+            elif storage.exists(resource.storage_key):
+                if resource.media_type == "video":
+                    thumb_data = build_video_thumbnail(storage.abs_path(resource.storage_key))
+                    thumb = Image.open(io.BytesIO(thumb_data))
+                else:
+                    thumb = Image.open(io.BytesIO(storage.read(resource.storage_key)))
             else:
-                thumb = Image.open(io.BytesIO(storage.read(resource.storage_key)))
-        else:
+                return False
+            thumb.thumbnail(GRID_THUMBNAIL_SIZE)
+            if thumb.mode not in ("RGB", "L"):
+                thumb = thumb.convert("RGB")
+            output = io.BytesIO()
+            thumb.save(output, format="JPEG", quality=82, optimize=True, progressive=True)
+            storage.save_bytes(output.getvalue(), grid_key)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("列表网格缩略图生成失败 resource=%s: %s", resource.id, exc)
             return False
-        thumb.thumbnail(GRID_THUMBNAIL_SIZE)
-        if thumb.mode not in ("RGB", "L"):
-            thumb = thumb.convert("RGB")
-        output = io.BytesIO()
-        thumb.save(output, format="JPEG", quality=82, optimize=True, progressive=True)
-        storage.save_bytes(output.getvalue(), grid_key)
-        return True
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("列表网格缩略图生成失败 resource=%s: %s", resource.id, exc)
-        return False
 
 
 def infer_media_type(filename: str, mime: str, fallback: str = "image") -> str:
@@ -499,24 +510,31 @@ def ensure_thumbnail(db: Session, resource: Resource) -> bool:
         db.refresh(resource)
         return True
 
-    try:
-        if resource.media_type == "video":
-            thumb_data = build_video_thumbnail(storage.abs_path(resource.storage_key))
-            width = height = None
-        else:
-            data = storage.read(resource.storage_key)
-            thumb_data, width, height = build_image_thumbnail(data)
-        storage.save_bytes(thumb_data, current_thumb_key)
-        resource.thumb_key = current_thumb_key
-        resource.width = resource.width or width
-        resource.height = resource.height or height
-        db.commit()
-        db.refresh(resource)
-        return True
-    except Exception as exc:  # noqa: BLE001
-        db.rollback()
-        logger.warning("历史媒体缩略图补全失败 resource=%s: %s", resource.id, exc)
-        return False
+    with _thumb_lock(resource.id):
+        if storage.exists(current_thumb_key):
+            if resource.thumb_key != current_thumb_key:
+                resource.thumb_key = current_thumb_key
+                db.commit()
+                db.refresh(resource)
+            return True
+        try:
+            if resource.media_type == "video":
+                thumb_data = build_video_thumbnail(storage.abs_path(resource.storage_key))
+                width = height = None
+            else:
+                data = storage.read(resource.storage_key)
+                thumb_data, width, height = build_image_thumbnail(data)
+            storage.save_bytes(thumb_data, current_thumb_key)
+            resource.thumb_key = current_thumb_key
+            resource.width = resource.width or width
+            resource.height = resource.height or height
+            db.commit()
+            db.refresh(resource)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            db.rollback()
+            logger.warning("历史媒体缩略图补全失败 resource=%s: %s", resource.id, exc)
+            return False
 
 
 async def upload_resource(
@@ -535,9 +553,13 @@ async def upload_resource(
         hasher.update(chunk)
     sha = hasher.hexdigest()
     await file.seek(0)
-    existing = db.query(Resource).filter(
-        Resource.sha256 == sha, Resource.owner_id == owner_id, Resource.deleted_at.is_(None)
-    ).first()
+
+    def _find_existing() -> Resource | None:
+        return db.query(Resource).filter(
+            Resource.sha256 == sha, Resource.owner_id == owner_id, Resource.deleted_at.is_(None)
+        ).first()
+
+    existing = await run_in_threadpool(_find_existing)
     if existing:
         return existing
 
@@ -548,36 +570,40 @@ async def upload_resource(
     await run_in_threadpool(storage.save_file, file.file, key)
 
     mime = file.content_type or "application/octet-stream"
-    width = height = None
-    thumb_key: Optional[str] = None
-    if media_type == "image" and mime.startswith("image/"):
-        try:
-            thumb_data, width, height = build_image_thumbnail_from_source(storage.abs_path(key))
-            thumb_key = thumbnail_storage_key(key)
-            storage.save_bytes(thumb_data, thumb_key)
-        except Exception as e:  # noqa: BLE001
-            logger.warning("缩略图生成失败: %s", e)
 
-    from app.services.resource_folder_service import ensure_upload_folder
-    r = Resource(
-        owner_id=owner_id,
-        folder_id=ensure_upload_folder(db, owner_id).id if owner_id else None,
-        media_type=media_type,
-        direction=direction,
-        filename=safe_name,
-        mime=mime,
-        size=size,
-        sha256=sha,
-        storage_key=key,
-        thumb_key=thumb_key,
-        width=width,
-        height=height,
-        visibility="private",
-    )
-    db.add(r)
-    db.commit()
-    db.refresh(r)
-    return r
+    def _finalize_upload() -> Resource:
+        width = height = None
+        thumb_key: Optional[str] = None
+        if media_type == "image" and mime.startswith("image/"):
+            try:
+                thumb_data, width, height = build_image_thumbnail_from_source(storage.abs_path(key))
+                thumb_key = thumbnail_storage_key(key)
+                storage.save_bytes(thumb_data, thumb_key)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("缩略图生成失败: %s", e)
+
+        from app.services.resource_folder_service import ensure_upload_folder
+        r = Resource(
+            owner_id=owner_id,
+            folder_id=ensure_upload_folder(db, owner_id).id if owner_id else None,
+            media_type=media_type,
+            direction=direction,
+            filename=safe_name,
+            mime=mime,
+            size=size,
+            sha256=sha,
+            storage_key=key,
+            thumb_key=thumb_key,
+            width=width,
+            height=height,
+            visibility="private",
+        )
+        db.add(r)
+        db.commit()
+        db.refresh(r)
+        return r
+
+    return await run_in_threadpool(_finalize_upload)
 
 
 def get(db: Session, rid: int) -> Optional[Resource]:

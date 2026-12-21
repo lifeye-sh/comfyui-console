@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ from app.services import database_service
 UPGRADE_SETTING_KEY = "system_upgrade_config"
 UPGRADE_STATE_FILE = BACKEND_DIR / "data" / "upgrade" / "state.json"
 CACHE_TTL_SECONDS = 300.0
+ERROR_CACHE_TTL_SECONDS = 300.0
 SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 
 _release_cache: dict[str, Any] = {
@@ -151,7 +153,7 @@ def _fetch_github_releases(client: httpx.Client, github_repo: str) -> tuple[bool
             f"https://api.github.com/repos/{github_repo}/releases",
             params={"per_page": 15},
             headers={"Accept": "application/vnd.github+json"},
-            timeout=4.0,
+            timeout=2.5,
         )
         if resp.status_code >= 400:
             return False, {}
@@ -200,17 +202,35 @@ def check_releases(
     github_notes: dict[str, dict[str, Any]] = {}
 
     own_client = http_client is None
-    client = http_client or httpx.Client(timeout=8.0)
-    try:
+    if own_client:
+        def _fetch_hub_one(repo_name: str) -> dict[str, dict[str, Any]]:
+            with httpx.Client(timeout=3.5) as c:
+                return _fetch_docker_hub_tags(c, repo_name)
+
+        def _fetch_gh() -> tuple[bool, dict[str, dict[str, Any]]]:
+            with httpx.Client(timeout=2.5) as c:
+                return _fetch_github_releases(c, cfg["github_repo"])
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_backend = pool.submit(_fetch_hub_one, cfg["backend_repo"])
+            f_frontend = pool.submit(_fetch_hub_one, cfg["frontend_repo"])
+            f_github = pool.submit(_fetch_gh)
+            try:
+                backend_tags = f_backend.result()
+                frontend_tags = f_frontend.result()
+            except Exception as exc:  # noqa: BLE001
+                hub_error = f"查询 Docker Hub 版本列表失败：{exc}"
+            try:
+                github_reachable, github_notes = f_github.result()
+            except Exception:  # noqa: BLE001
+                github_reachable, github_notes = False, {}
+    else:
         try:
-            backend_tags = _fetch_docker_hub_tags(client, cfg["backend_repo"])
-            frontend_tags = _fetch_docker_hub_tags(client, cfg["frontend_repo"])
+            backend_tags = _fetch_docker_hub_tags(http_client, cfg["backend_repo"])
+            frontend_tags = _fetch_docker_hub_tags(http_client, cfg["frontend_repo"])
         except Exception as exc:  # noqa: BLE001
             hub_error = f"查询 Docker Hub 版本列表失败：{exc}"
-        github_reachable, github_notes = _fetch_github_releases(client, cfg["github_repo"])
-    finally:
-        if own_client:
-            client.close()
+        github_reachable, github_notes = _fetch_github_releases(http_client, cfg["github_repo"])
 
     common_names = set(backend_tags.keys()) & set(frontend_tags.keys())
     semver_tags: list[tuple[tuple[int, int, int], str]] = []
@@ -258,9 +278,10 @@ def check_releases(
         "checked_at": datetime.now(timezone.utc).isoformat(),
         "config": cfg,
     }
-    if http_client is None and not hub_error:
+    if http_client is None:
+        ttl = ERROR_CACHE_TTL_SECONDS if hub_error else CACHE_TTL_SECONDS
         _release_cache["key"] = cache_key
-        _release_cache["expires_at"] = now + CACHE_TTL_SECONDS
+        _release_cache["expires_at"] = now + ttl
         _release_cache["data"] = result
     return result
 

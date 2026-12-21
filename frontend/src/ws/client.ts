@@ -1,8 +1,25 @@
 let ws: WebSocket | null = null
 let reconnectTimer: number | null = null
+let heartbeatTimer: number | null = null
 let previousOpenedToken: string | null = null
 let currentToken: string | null = null
 const subscribedProjects = new Set<number>()
+
+function stopHeartbeat() {
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer)
+    heartbeatTimer = null
+  }
+}
+
+function startHeartbeat() {
+  stopHeartbeat()
+  heartbeatTimer = window.setInterval(() => {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      sendRaw({ type: 'ping' })
+    }
+  }, 30000)
+}
 
 const handlers = new Set<(e: any) => void>()
 
@@ -57,6 +74,7 @@ export function connectWs() {
   ws = new WebSocket(`${protocol}://${location.host}/ws/events?token=${encodeURIComponent(token)}`)
 
   ws.onopen = () => {
+    startHeartbeat()
     if (previousOpenedToken === token) handlers.forEach(h => h({ type: 'connection.restored' }))
     previousOpenedToken = token
     // 重连后恢复项目订阅
@@ -68,6 +86,7 @@ export function connectWs() {
   ws.onmessage = (event) => {
     try {
       const data = JSON.parse(event.data)
+      if (data?.type === 'pong') return
       handlers.forEach((h) => h(data))
       // 任务完成/失败时弹出通知
       if (data.task_id && (data.type === 'task.completed' || data.type === 'task.failed')) {
@@ -79,6 +98,7 @@ export function connectWs() {
   }
 
   ws.onclose = () => {
+    stopHeartbeat()
     ws = null
     if (reconnectTimer) return
     reconnectTimer = window.setTimeout(() => {
@@ -89,6 +109,7 @@ export function connectWs() {
 }
 
 export function disconnectWs() {
+  stopHeartbeat()
   if (reconnectTimer) {
     clearTimeout(reconnectTimer)
     reconnectTimer = null

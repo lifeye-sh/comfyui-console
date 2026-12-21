@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { batchApi, genTypeApi } from '@/api/modules'
 import GlassCard from '@/v2/components/GlassCard.vue'
 import GlassDrawer from '@/v2/components/GlassDrawer.vue'
@@ -11,8 +11,9 @@ import { toast } from '@/v2/composables/useFeedback'
 type Batch={id:number;name:string;generation_type_id:number|null;source:string;submitted_at:string|null}
 type Summary={state:string;total:number;success:number;failed:number;cancelled:number}
 const batches=ref<Batch[]>([]);const types=ref<GenerationTypeItem[]>([]);const summaries=ref<Record<number,Summary>>({});const selected=ref<Batch|null>(null);const rows=ref<TaskItem[]>([]);const loading=ref(false);const retrying=ref(false)
-function typeName(id:number|null){return types.value.find(v=>v.id===id)?.name||'未分类'} function progress(s:Summary){return s.total?Math.round((s.success+s.failed+s.cancelled)*100/s.total):0}
-async function load(){loading.value=true;try{const [list,menu]=await Promise.all([batchApi.list(),genTypeApi.menu()]);batches.value=list;types.value=flattenGenerationMenu(menu);await Promise.all(list.map(async(b:Batch)=>{try{summaries.value[b.id]=await batchApi.status(b.id)}catch{}}))}finally{loading.value=false}}
+const typeNameMap=computed(()=>new Map(types.value.map(v=>[v.id,v.name])))
+function typeName(id:number|null){return (id!=null?typeNameMap.value.get(id):undefined)||'未分类'} function progress(s:Summary){return s.total?Math.round((s.success+s.failed+s.cancelled)*100/s.total):0}
+async function load(){loading.value=true;try{const [list,menu]=await Promise.all([batchApi.list({limit:60}),genTypeApi.menu()]);batches.value=list;types.value=flattenGenerationMenu(menu);const ids=(list as Batch[]).map(b=>b.id);summaries.value=ids.length?await batchApi.statuses(ids).catch(()=>({})):{}}finally{loading.value=false}}
 async function open(batch:Batch){selected.value=batch;rows.value=await batchApi.rows(batch.id)} async function retry(){if(!selected.value)return;retrying.value=true;try{const result=await batchApi.retryFailed(selected.value.id);toast.success(`已重新排队 ${result.retried} 项失败任务`);await open(selected.value);await load()}finally{retrying.value=false}}
 onMounted(load)
 </script>

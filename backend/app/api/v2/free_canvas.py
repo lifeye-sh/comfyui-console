@@ -41,6 +41,10 @@ class BoardPatchIn(BaseModel):
     lock_version: int | None = None
 
 
+class BoardViewportIn(BaseModel):
+    viewport: dict[str, Any]
+
+
 class LabelCreateIn(BaseModel):
     name: str
     color: str | None = None
@@ -124,7 +128,17 @@ def patch_board(board_id: int, body: BoardPatchIn, user: CurrentUser, db: DBSess
         )
     except (svc.BoardNotFoundError, svc.BoardConflictError, ProjectNotFoundError) as exc:
         raise _translate(exc) from exc
-    return _board_payload(db, user.id, board.id)
+    return svc.board_out(board)
+
+
+@router.patch("/boards/{board_id}/viewport")
+def patch_board_viewport(board_id: int, body: BoardViewportIn, user: CurrentUser, db: DBSession) -> dict[str, Any]:
+    """轻量保存画布视口，不重传整板、不抬升 lock_version。"""
+    _require_canvas()
+    try:
+        return svc.update_viewport(db, user.id, board_id, body.viewport)
+    except (svc.BoardNotFoundError, ProjectNotFoundError) as exc:
+        raise _translate(exc) from exc
 
 
 @router.delete("/boards/{board_id}", status_code=204, response_model=None)

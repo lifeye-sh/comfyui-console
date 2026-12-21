@@ -20,11 +20,13 @@ import {
 } from '@/v2/app/menu'
 import { setUiPreference, isAIAssistantEnabled, isV5CanvasEnabled } from '@/v2/app/featureFlags'
 import AssistantOrb from '@/v2/features/assistant/AssistantOrb.vue'
+import { useAssistantContextStore } from '@/v2/stores/assistantContext'
 import '@/v2/styles/base.css'
 
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
+const assistantCtx = useAssistantContextStore()
 const collapsed = ref(localStorage.getItem('v2-sidebar-collapsed') === 'true')
 const expanded = ref(new Set(['creation', 'creation-image', 'creation-video', 'tasks', 'assets']))
 const generationMenu = ref<Partial<GenerationMenu>>({})
@@ -45,6 +47,7 @@ const showUpgradeBadge = computed(() =>
 const isCanvasRoute = computed(() => /^\/v2\/canvas(\/\d+)?$/.test(route.path))
 const dramaWorkspace = computed(() => isCanvasRoute.value)
 const canvasEnabled = computed(() => isV5CanvasEnabled())
+const aiAssistantEnabled = computed(() => isAIAssistantEnabled())
 
 const menu = computed(() => filterV2Menu(buildV2Menu(generationMenu.value), auth.user?.role))
 const filteredMenu = computed(() => filterMenuByQuery(menu.value, menuQuery.value))
@@ -312,6 +315,18 @@ function logout() { disconnectWs(); auth.logout(); router.push('/login') }
         </div>
         <div class="top-actions">
           <button
+            v-if="aiAssistantEnabled"
+            type="button"
+            class="iris-top-btn"
+            :class="{ active: assistantCtx.panelOpen, busy: assistantCtx.orbState === 'thinking' || assistantCtx.orbState === 'acting' }"
+            :aria-pressed="assistantCtx.panelOpen"
+            title="打开 / 收起 Iris AI 助手"
+            @click="assistantCtx.toggleAssistant()"
+          >
+            <span class="iris-mini-orb" aria-hidden="true" />
+            <span>Iris 助手</span>
+          </button>
+          <button
             v-if="canvasEnabled"
             type="button"
             class="quick-canvas-pill"
@@ -361,6 +376,18 @@ function logout() { disconnectWs(); auth.logout(); router.push('/login') }
         <strong>{{ currentLabel }}</strong>
       </div>
       <div class="top-actions">
+        <button
+          v-if="aiAssistantEnabled"
+          type="button"
+          class="iris-top-btn m-iris-btn"
+          :class="{ active: assistantCtx.panelOpen, busy: assistantCtx.orbState === 'thinking' || assistantCtx.orbState === 'acting' }"
+          :aria-pressed="assistantCtx.panelOpen"
+          aria-label="Iris 助手"
+          @click="assistantCtx.toggleAssistant()"
+        >
+          <span class="iris-mini-orb" aria-hidden="true" />
+          <span>Iris</span>
+        </button>
         <button
           v-if="canvasEnabled"
           type="button"
@@ -823,6 +850,46 @@ function logout() { disconnectWs(); auth.logout(); router.push('/login') }
   cursor: pointer;
 }
 .quick-canvas-pill:hover { background: color-mix(in srgb, var(--ws-primary) 18%, var(--ws-surface-soft)); }
+.iris-top-btn {
+  height: 34px;
+  padding: 0 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, #a7d8d1 40%, var(--v2-border));
+  background: color-mix(in srgb, #5fa6c9 12%, var(--ws-surface-soft));
+  color: var(--ws-text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.18s ease, background 0.18s ease;
+}
+.iris-top-btn:hover {
+  border-color: #a7d8d1;
+  background: color-mix(in srgb, #5fa6c9 22%, var(--ws-surface-soft));
+}
+.iris-top-btn.active {
+  border-color: #a7d8d1;
+  background: color-mix(in srgb, #a7d8d1 24%, var(--ws-surface-soft));
+  color: #eafffb;
+}
+.iris-mini-orb {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: radial-gradient(circle at 32% 28%, #eafffb 0%, #a7d8d1 42%, #5fa6c9 72%, #1d2b32 100%);
+  box-shadow: 0 0 8px color-mix(in srgb, #a7d8d1 65%, transparent);
+}
+.iris-top-btn.busy .iris-mini-orb {
+  animation: iris-top-pulse 1.2s ease-in-out infinite;
+}
+@keyframes iris-top-pulse {
+  0%, 100% { transform: scale(1); box-shadow: 0 0 8px color-mix(in srgb, #a7d8d1 65%, transparent); }
+  50% { transform: scale(1.16); box-shadow: 0 0 14px #a7d8d1; }
+}
 .upgrade-pill {
   padding: 6px 11px;
   border-radius: 999px;
@@ -1076,6 +1143,11 @@ function logout() { disconnectWs(); auth.logout(); router.push('/login') }
     font-weight: 600;
     cursor: pointer;
     white-space: nowrap;
+  }
+  .m-iris-btn {
+    height: 34px;
+    padding: 0 9px;
+    gap: 5px;
   }
   .mobile-header .avatar-button { width: 34px; height: 34px; border-radius: 10px; }
   .mobile-tabs {

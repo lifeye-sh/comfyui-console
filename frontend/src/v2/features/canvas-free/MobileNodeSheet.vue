@@ -223,8 +223,8 @@ function removeCurrent() {
             :execution-provider="executionProvider"
             :mode="executionProvider === 'tela' ? (payload.tela?.mode || 'i2v') : (payload.generation_type_code || 'workflow')"
             :image-ids="incomingImageIds"
-            :seconds="Number(payload.tela?.seconds ?? 5)"
-            :aspect="String(payload.tela?.aspect || '')"
+            :seconds="Number(payload.tela?.seconds ?? 15)"
+            :aspect="String(payload.tela?.aspect || (executionProvider === 'tela' && !['t2i', 'ref_image', 'image_inpaint'].includes(payload.tela?.mode || 'i2v') ? '9:16' : ''))"
             :disabled="isRunning"
             @apply="onPromptAssistApply"
           />

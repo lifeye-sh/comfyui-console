@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 自由画布主视图（RFC §13）：画布=第一事实源；节点 content/generator/note；连线即数据流；无门禁无审批。
 // 顶栏仅 ‹ 返回 + 画布切换 + 标题 + 保存状态；底部入口浮条（上传图片/素材库/新建生成节点/便签）。
-import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, reactive, ref, shallowRef, watch, type Ref } from 'vue'
+import { computed, inject, markRaw, nextTick, onBeforeUnmount, onMounted, provide, reactive, ref, shallowRef, watch, type Ref } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import { VueFlow, useVueFlow, type Connection, type Edge as FlowEdge, type Node as FlowNode, type NodeMouseEvent, type GraphNode, type Styles } from '@vue-flow/core'
 import '@vue-flow/core/dist/style.css'
@@ -51,6 +51,7 @@ import GlobalAssetFormModal from './global-assets/GlobalAssetFormModal.vue'
 import CaptureGlobalAssetModal from './global-assets/CaptureGlobalAssetModal.vue'
 import LegacyDramaImportModal from './global-assets/LegacyDramaImportModal.vue'
 import { useAssistantContextStore } from '@/v2/stores/assistantContext'
+import { isAIAssistantEnabled } from '@/v2/app/featureFlags'
 import { useDevice } from '@/v2/composables/useDevice'
 import { confirmDialog, toast } from '@/v2/composables/useFeedback'
 import GlassDrawer from '@/v2/components/GlassDrawer.vue'
@@ -66,6 +67,7 @@ import MobileTimelineSheet from './editor/MobileTimelineSheet.vue'
 const route = useRoute()
 const router = useRouter()
 const assistantCtx = useAssistantContextStore()
+const aiAssistantEnabled = computed(() => isAIAssistantEnabled())
 const historyPanelOpen = ref(false)
 const globalAssetStore = createGlobalAssetStore()
 const captureModal = ref<{ open: boolean; resourceId: number | null; initialPrompt: string }>({
@@ -277,6 +279,7 @@ const canvasApi: CanvasApi = {
     captureModal.value = { open: true, resourceId: rid, initialPrompt: promptDraft }
   },
   get globalAssets() {
+    void globalAssetStore.ensureLoaded()
     return globalAssetStore.items.value
   },
   get globalAssetThumbs() {
@@ -784,10 +787,10 @@ async function savePending() {
       unsavedGraph.value = hasGraphChanges(pending)
     }
     if (view) {
-      const patched = await freeCanvasApi.patchBoard(boardId, { viewport: view, lock_version: lockVersion.value })
+      // 仅更新视口单列，避免重传整张画布并避免与并发编辑/生成抢 lock_version 触发 409
+      await freeCanvasApi.patchViewport(boardId, view)
       if (board.value?.id !== boardId) return
-      lockVersion.value = patched.lock_version
-      board.value = patched
+      board.value.viewport = view
     }
     consecutive409 = 0
     loadError.value = ''
@@ -2001,10 +2004,11 @@ async function runFromCanvas(nodeIdStrings: string[]) {
         executionProvider: ep,
         mode: ep === 'tela' ? np.tela?.mode || 'i2v' : np.generation_type_code,
       })
+      const telaIsImage = ep === 'tela' && ['t2i', 'ref_image', 'image_inpaint'].includes(String(np.tela?.mode || 'i2v'))
       const nextAssist = buildPromptAssistPayload(sharedPromptAssistPrefs, {
         mode,
-        seconds: ep === 'tela' ? Number(np.tela?.seconds ?? 5) : Number(np.params?.duration ?? 5),
-        aspect: ep === 'tela' ? String(np.tela?.aspect || '16:9') : undefined,
+        seconds: ep === 'tela' ? Number(np.tela?.seconds ?? 15) : Number(np.params?.duration ?? 5),
+        aspect: ep === 'tela' ? String(np.tela?.aspect || (telaIsImage ? '16:9' : '9:16')) : undefined,
       }) || null
       if (JSON.stringify(np.prompt_assist || null) !== JSON.stringify(nextAssist)) {
         targetNode.data.canvas.payload = { ...np, prompt_assist: nextAssist }
@@ -2475,7 +2479,12 @@ function guardMobile(): boolean {
 }
 
 
-const nodeTypes = { content: ContentNode, generator: GeneratorNode, note: NoteNode }
+const DEFAULT_SELECTION_KEYS: string[] = ['Shift', 'Control', 'Meta']
+const nodeTypes = markRaw({
+  content: markRaw(ContentNode),
+  generator: markRaw(GeneratorNode),
+  note: markRaw(NoteNode),
+})
 
 /* ── AI 助手上下文同步与前端画布命令桥接（Phase 4） ─────────── */
 function syncCanvasContextToAssistant() {
@@ -2880,11 +2889,25 @@ const compositorState = reactive({
   durationMs: 0,
   buffering: false,
 })
+let lastCompositorTimeSyncAt = 0
 const offCompositor = timelineCompositor.onUpdate((st) => {
-  compositorState.currentTimeMs = st.currentTimeMs
-  compositorState.playing = st.playing
-  compositorState.durationMs = st.durationMs
-  compositorState.buffering = st.buffering
+  const statusChanged =
+    compositorState.playing !== st.playing ||
+    compositorState.buffering !== st.buffering ||
+    compositorState.durationMs !== st.durationMs
+  if (statusChanged) {
+    compositorState.playing = st.playing
+    compositorState.durationMs = st.durationMs
+    compositorState.buffering = st.buffering
+  }
+  // 剪辑台全关闭时无需驱动根组件时间刷新；播放中节流至 ~8fps（全屏游标由内部 60fps DOM transform 驱动）
+  const editorVisible = timelineStore.editorDockOpen.value || timelineStore.editorFullscreen.value
+  if (!editorVisible && !statusChanged) return
+  const now = performance.now()
+  if (!st.playing || statusChanged || now - lastCompositorTimeSyncAt >= 120) {
+    lastCompositorTimeSyncAt = now
+    compositorState.currentTimeMs = st.currentTimeMs
+  }
 })
 
 watch(
@@ -3052,10 +3075,16 @@ function attachSelectionToAssistant() {
   if (items.length) assistantCtx.addAttachments(items, true)
 }
 
+watch(
+  [() => globalAssetStore.drawerOpen.value, () => globalAssetStore.mobileSheetOpen.value],
+  ([drawer, sheet]) => {
+    if (drawer || sheet) void globalAssetStore.ensureLoaded()
+  },
+)
+
 onMounted(() => {
   assistantCtx.registerCanvasBridge(handleAssistantCanvasOp)
   assistantCtx.registerTimelineBridge(timelineStore.applyAssistantTimelineOp)
-  void globalAssetStore.loadAll()
 })
 
 onBeforeUnmount(() => {
@@ -3157,6 +3186,18 @@ onBeforeUnmount(() => {
       <button class="reload" type="button" :disabled="loading || refreshing" title="重新加载整块画布" @click="reloadBoard">
         {{ refreshing ? '⟳' : '⟳' }}<span class="btn-txt">{{ refreshing ? ' 加载中…' : ' 重载画布' }}</span>
       </button>
+      <button
+        v-if="aiAssistantEnabled"
+        class="iris-bar-btn"
+        type="button"
+        :class="{ active: assistantCtx.panelOpen, busy: assistantCtx.orbState === 'thinking' || assistantCtx.orbState === 'acting' }"
+        :aria-pressed="assistantCtx.panelOpen"
+        title="打开 / 收起 Iris 画布编排助手"
+        @click="assistantCtx.toggleAssistant()"
+      >
+        <span class="iris-mini-orb" aria-hidden="true" />
+        <span class="btn-txt">Iris 助手</span>
+      </button>
     </header>
 
     <p v-if="nameError" class="err-strip" role="alert">{{ nameError }}</p>
@@ -3171,7 +3212,7 @@ onBeforeUnmount(() => {
         v-model:nodes="flowNodes"
         v-model:edges="flowEdges"
         :node-types="(nodeTypes as any)"
-        :default-viewport="{ x: viewport.x, y: viewport.y, zoom: viewport.zoom }"
+        :default-viewport="viewport"
         :fit-view-on-init="!board.viewport && board.nodes.length > 0"
         :min-zoom="0.2"
         :max-zoom="2"
@@ -3181,7 +3222,7 @@ onBeforeUnmount(() => {
         :nodes-connectable="!isMobileReadonly"
         :disable-keyboard-a11y="isMobileReadonly"
         :delete-key-code="null"
-        :selection-key-code="boxSelect ? true : ['Shift', 'Control', 'Meta']"
+        :selection-key-code="boxSelect ? true : DEFAULT_SELECTION_KEYS"
         :pan-on-drag="boxSelect ? [1] : true"
         @node-click="onCanvasNodeClick"
         @node-context-menu="onNodeContextMenu"
@@ -3342,12 +3383,14 @@ onBeforeUnmount(() => {
         @delete-label="onLabelDelete"
       />
       <WorkflowPickerModal
+        v-if="pickerOpen"
         :open="pickerOpen"
         :current-version-id="pickerCurrentVersion"
         @close="pickerOpen = false"
         @pick="onWorkflowPick"
       />
       <AssetPicker
+        v-if="!!assetPicker"
         :open="!!assetPicker"
         media-type="all"
         :multiple="assetPicker?.mode === 'insert'"
@@ -3355,6 +3398,7 @@ onBeforeUnmount(() => {
         @close="assetPicker = null"
       />
       <MobileNodeSheet
+        v-if="!!mobileInspectorNode"
         :open="!!mobileInspectorNode"
         :node="mobileInspectorNode"
         :edges="flowEdges"
@@ -3364,7 +3408,7 @@ onBeforeUnmount(() => {
         @add-to-editor="(n) => { void addNodesToEditor([n]); timelineStore.editorDockOpen.value = true }"
         @duplicate="duplicateSelection()"
       />
-      <GlassDrawer :open="mobileAddOpen" title="添加画布节点" @close="mobileAddOpen = false">
+      <GlassDrawer v-if="mobileAddOpen" :open="mobileAddOpen" title="添加画布节点" @close="mobileAddOpen = false">
         <div class="mobile-add-list">
           <button type="button" @click="mobileAddOpen = false; uploadInput?.click()">↑ 上传本地图片/视频</button>
           <button type="button" @click="mobileAddOpen = false; assetPicker = { mode: 'insert' }">🗀 从素材库添加</button>
@@ -3375,6 +3419,7 @@ onBeforeUnmount(() => {
       </GlassDrawer>
 
       <CanvasEditorFullscreen
+        v-if="!isPhoneMode && timelineStore.editorFullscreen.value"
         :open="!isPhoneMode && timelineStore.editorFullscreen.value"
         :store="timelineStore"
         :compositor="timelineCompositor"
@@ -3390,6 +3435,7 @@ onBeforeUnmount(() => {
       />
 
       <ExportRenderModal
+        v-if="timelineStore.exportModalOpen.value"
         :open="timelineStore.exportModalOpen.value"
         :store="timelineStore"
         @close="timelineStore.exportModalOpen.value = false"
@@ -3404,6 +3450,7 @@ onBeforeUnmount(() => {
       />
 
       <MobileGlobalAssetSheet
+        v-if="isPhoneMode && globalAssetStore.mobileSheetOpen.value"
         :open="isPhoneMode && globalAssetStore.mobileSheetOpen.value"
         :store="globalAssetStore"
         :selected-generator-count="selectedGenerators.length"
@@ -3412,6 +3459,7 @@ onBeforeUnmount(() => {
       />
 
       <GlobalAssetFormModal
+        v-if="globalAssetStore.detailModalOpen.value"
         :open="globalAssetStore.detailModalOpen.value"
         :store="globalAssetStore"
         :asset-id="globalAssetStore.detailAssetId.value"
@@ -3421,6 +3469,7 @@ onBeforeUnmount(() => {
       />
 
       <CaptureGlobalAssetModal
+        v-if="captureModal.open"
         :open="captureModal.open"
         :store="globalAssetStore"
         :resource-id="captureModal.resourceId"
@@ -3430,12 +3479,14 @@ onBeforeUnmount(() => {
       />
 
       <LegacyDramaImportModal
+        v-if="globalAssetStore.legacyImportModalOpen.value"
         :open="globalAssetStore.legacyImportModalOpen.value"
         :store="globalAssetStore"
         @close="globalAssetStore.legacyImportModalOpen.value = false"
       />
 
       <MobileTimelineSheet
+        v-if="isPhoneMode && timelineStore.editorDockOpen.value"
         :open="isPhoneMode && timelineStore.editorDockOpen.value"
         :store="timelineStore"
         :compositor="timelineCompositor"
@@ -3578,6 +3629,46 @@ onBeforeUnmount(() => {
 .reload:hover {
   color: var(--ws-primary);
   border-color: color-mix(in srgb, var(--ws-primary) 40%, var(--ws-border));
+}
+.iris-bar-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  color: var(--ws-text);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  background: color-mix(in srgb, #5fa6c9 14%, var(--ws-surface-soft));
+  border: 1px solid color-mix(in srgb, #a7d8d1 42%, var(--ws-border));
+  border-radius: 8px;
+  white-space: nowrap;
+  transition: border-color 0.18s ease, background 0.18s ease;
+}
+.iris-bar-btn:hover {
+  border-color: #a7d8d1;
+  background: color-mix(in srgb, #5fa6c9 24%, var(--ws-surface-soft));
+}
+.iris-bar-btn.active {
+  border-color: #a7d8d1;
+  background: color-mix(in srgb, #a7d8d1 24%, var(--ws-surface-soft));
+  color: #eafffb;
+}
+.iris-mini-orb {
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: radial-gradient(circle at 32% 28%, #eafffb 0%, #a7d8d1 42%, #5fa6c9 72%, #1d2b32 100%);
+  box-shadow: 0 0 8px color-mix(in srgb, #a7d8d1 65%, transparent);
+}
+.iris-bar-btn.busy .iris-mini-orb {
+  animation: iris-bar-pulse 1.2s ease-in-out infinite;
+}
+@keyframes iris-bar-pulse {
+  0%, 100% { transform: scale(1); box-shadow: 0 0 8px color-mix(in srgb, #a7d8d1 65%, transparent); }
+  50% { transform: scale(1.16); box-shadow: 0 0 14px #a7d8d1; }
 }
 .err-strip {
   position: absolute;
@@ -3987,6 +4078,12 @@ onBeforeUnmount(() => {
     padding: 0;
     display: grid;
     place-items: center;
+  }
+  .bar .iris-bar-btn {
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    justify-content: center;
   }
   .dock {
     left: 8px;

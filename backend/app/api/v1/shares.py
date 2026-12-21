@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, DBSession
 from app.models import Share
 from app.services import share_service
 from app.storage.local_fs import get_storage
+from app.storage.range_response import build_range_file_response
 from app.schemas.schemas import ShareCreateIn, ShareOut
 
 router = APIRouter(prefix="/shares", tags=["shares"])
@@ -61,7 +62,7 @@ def access_share(token: str, db: DBSession, password: str | None = None) -> dict
 
 
 @public_router.get("/s/{token}/file")
-def download_share(token: str, db: DBSession, password: str | None = None):
+def download_share(token: str, request: Request, db: DBSession, password: str | None = None):
     share = share_service.get_share_by_token(db, token)
     if not share:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "分享已过期或不存在")
@@ -73,9 +74,16 @@ def download_share(token: str, db: DBSession, password: str | None = None):
     resource = db.get(Resource, share.resource_id)
     if not resource:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "资源不存在")
-    import io
-    data = get_storage().read(resource.storage_key)
-    return StreamingResponse(io.BytesIO(data), media_type=resource.mime)
+    storage = get_storage()
+    if not storage.exists(resource.storage_key):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "资源文件不存在")
+    return build_range_file_response(
+        storage.abs_path(resource.storage_key),
+        request,
+        storage_root=getattr(storage, "root", None),
+        media_type=resource.mime,
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
 
 
 __all__ = ["router", "public_router"]

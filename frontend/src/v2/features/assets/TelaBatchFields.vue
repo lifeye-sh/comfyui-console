@@ -428,7 +428,7 @@ async function onMaskSaved(blob: Blob) {
           max="30"
           :value="modelValue.seconds"
           :disabled="disabled"
-          @change="patch({ seconds: Math.min(30, Math.max(1, Number(($event.target as HTMLInputElement).value) || 5)) })"
+          @change="patch({ seconds: Math.min(30, Math.max(1, Number(($event.target as HTMLInputElement).value) || 15)) })"
         />
       </V2Field>
     </div>

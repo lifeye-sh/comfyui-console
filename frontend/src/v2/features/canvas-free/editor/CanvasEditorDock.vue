@@ -206,11 +206,10 @@ function selectClip(clipId: string, e?: MouseEvent) {
   gap: 8px;
   padding: 10px 12px;
   color: var(--ws-text);
-  background: color-mix(in srgb, var(--ws-surface-strong) 94%, #000);
+  background: var(--ws-surface-strong);
   border: 1px solid color-mix(in srgb, var(--ws-primary) 42%, var(--ws-border-strong));
   border-radius: 14px;
   box-shadow: 0 20px 56px rgba(0, 0, 0, 0.58);
-  backdrop-filter: blur(16px);
 }
 .dock-head {
   display: flex;

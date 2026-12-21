@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import { getThumbObjectUrlCached } from '../canvasResourceCache'
+import { getGridThumbObjectUrlCached } from '../canvasResourceCache'
 
 const props = defineProps<{ resourceId: number; mediaType: 'video' | 'image' | 'audio' }>()
 const src = ref('')
@@ -11,7 +11,7 @@ watch(
     src.value = ''
     if (!rid || mt === 'audio') return
     try {
-      src.value = await getThumbObjectUrlCached(rid)
+      src.value = await getGridThumbObjectUrlCached(rid)
     } catch {
       src.value = ''
     }

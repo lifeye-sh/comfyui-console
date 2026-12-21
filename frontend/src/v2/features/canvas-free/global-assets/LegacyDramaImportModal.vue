@@ -49,7 +49,7 @@ async function loadPreview() {
 
 watch(() => props.open, (isOpen) => {
   if (isOpen) void loadPreview()
-})
+}, { immediate: true })
 
 const totalSelected = computed(() => selectedChars.value.size + selectedLocs.value.size + selectedProps.value.size)
 

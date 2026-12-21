@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
@@ -34,6 +35,7 @@ from app.schemas.assistant import (
 )
 
 router = APIRouter(prefix="/assistant", tags=["assistant"])
+_SSE_EXECUTOR = ThreadPoolExecutor(max_workers=16, thread_name_prefix="assistant-sse")
 
 
 @router.get("/meta", response_model=MetaOut)
@@ -280,9 +282,8 @@ async def _stream_turn(
     attachment_ids: list[int],
     user_id: int,
 ):
-    """真流式异步 SSE 生成器：单线程执行 run_turn_stream 并经 asyncio.Queue 实时推送事件。"""
+    """真流式异步 SSE 生成器：有界线程池执行 run_turn_stream 并经 asyncio.Queue 实时推送事件。"""
     import asyncio
-    import threading
     from app.db import SessionLocal
     from app.assistant import plans as plans_svc
     from app.assistant.service import (
@@ -395,7 +396,7 @@ async def _stream_turn(
             db.close()
             loop.call_soon_threadsafe(queue.put_nowait, None)
 
-    threading.Thread(target=worker, daemon=True).start()
+    _SSE_EXECUTOR.submit(worker)
     while True:
         chunk = await queue.get()
         if chunk is None:
@@ -442,15 +443,18 @@ def post_message(
     attachment_ids = _extract_attachment_ids(body.attachments)
     wants_stream = body.stream or "text/event-stream" in (request.headers.get("accept") or "")
     if wants_stream:
+        conversation_id_val = conversation.id
+        user_id_val = user.id
         db.commit()  # 提前提交 _prepare_turn 中更新的会话标题，供独立流式线程读取
+        db.close()   # 立即归还连接池，不在整个 SSE 流式周期内白占一条 DB 连接
         return StreamingResponse(
             _stream_turn(
-                conversation.id,
+                conversation_id_val,
                 content,
                 body.context_page,
                 body.workspace_context,
                 attachment_ids,
-                user.id,
+                user_id_val,
             ),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},

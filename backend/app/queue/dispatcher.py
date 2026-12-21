@@ -13,6 +13,7 @@ import hashlib
 import threading
 from datetime import datetime, timedelta, timezone
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.comfy.client import ComfyUIClient
@@ -135,9 +136,15 @@ class Dispatcher:
     def status(self) -> dict:
         db = self._session_factory()
         try:
-            counts = {state: db.query(Task).filter(Task.status == state).count() for state in (
-                "PENDING", "DISPATCHING", "QUEUED", "RUNNING", "FAILED"
-            )}
+            tracked = ("PENDING", "DISPATCHING", "QUEUED", "RUNNING", "FAILED")
+            rows = (
+                db.query(Task.status, func.count(Task.id))
+                .filter(Task.status.in_(tracked))
+                .group_by(Task.status)
+                .all()
+            )
+            row_map = {str(st): int(cnt) for st, cnt in rows}
+            counts = {state: row_map.get(state, 0) for state in tracked}
         finally:
             db.close()
         thread = self._thread
@@ -224,13 +231,25 @@ class Dispatcher:
             db.close()
 
     async def _probe_nodes(self, db: Session) -> None:
-        for node in db.query(Node).order_by(Node.id).all():
+        nodes = db.query(Node).order_by(Node.id).all()
+        if not nodes:
+            return
+        targets = [(node, self._get_client(node)) for node in nodes]
+
+        async def _probe_one(node: Node, client: ComfyUIClient) -> tuple[Node, Exception | None]:
             try:
-                await self._get_client(node).probe()
-                node_service.mark_seen(db, node, "online")
+                await client.probe()
+                return node, None
             except Exception as exc:  # noqa: BLE001
+                return node, exc
+
+        # 并发探测所有节点，避免多个离线节点串行超时 8s × N 阻塞调度周期
+        results = await asyncio.gather(*(_probe_one(node, client) for node, client in targets))
+        for node, exc in results:
+            if exc is None:
+                node_service.mark_seen(db, node, "online")
+            else:
                 node_service.mark_probe_failed(db, node, node_service.probe_error_message(exc))
-            await asyncio.sleep(0)
 
     # ---------- 提交 ----------
     def _cleanup_gemini_jobs(self) -> None:
@@ -293,143 +312,199 @@ class Dispatcher:
             self._submitted += 1
 
     async def _run_gemini_task(self, task_id: int) -> None:
-        db = self._session_factory()
-        try:
-            task = db.get(Task, task_id)
-            if not task or task.status != "PENDING":
-                return
-            await self._dispatch_gemini_image(db, task)
-        finally:
-            db.close()
+        await self._dispatch_gemini_image(task_id)
 
     async def _submit_pending(self, db: Session) -> None:
         """Submit only ComfyUI tasks; Gemini has its own independent lane."""
-        for _ in range(self._max_submissions_per_tick):
-            t = next((task for task in db.query(Task).filter(Task.status == "PENDING").order_by(Task.priority.desc(), Task.id).all()
-                      if (task.params or {}).get("__execution_provider") not in ("gemini_image", "tela")), None)
-            if not t:
+        pending_tasks = [
+            task
+            for task in db.query(Task).filter(Task.status == "PENDING").order_by(Task.priority.desc(), Task.id).all()
+            if (task.params or {}).get("__execution_provider") not in ("gemini_image", "tela")
+        ]
+        submitted = 0
+        for t in pending_tasks:
+            if submitted >= self._max_submissions_per_tick:
                 return
             node = self._pick_node(db, t)
             if not node:
                 return  # 无可用节点，等下一轮
             await self._dispatch(db, t, node)
             self._submitted += 1
+            submitted += 1
             # Some local ComfyUI calls finish immediately. Explicitly give the
             # web server a chance to service pending HTTP requests between jobs.
             await asyncio.sleep(0)
 
-    async def _dispatch_gemini_image(self, db: Session, t: Task) -> None:
-        """Execute Gemini image generation/edit while preserving the normal task/resource lifecycle."""
-        from app.services import image_provider_service
+    async def _dispatch_gemini_image(self, task_id: int) -> None:
+        """Execute Gemini image generation/edit using short-lived DB sessions (no connection held across HTTP)."""
+        from app.services import generation_type_service, image_provider_service
+        from app.services.prompt_assist_service import apply_task_prompt_assist, has_pending_prompt_assist
         from app.services.resource_folder_service import ensure_task_result_folder
         from app.services.resource_service import build_image_thumbnail, thumbnail_storage_key
 
-        t.status = "RUNNING"
-        t.started_at = datetime.now(timezone.utc)
-        db.commit()
-        await self._publish(t.id, "status", 5, {"status": "RUNNING", "provider": "gemini_image"}, owner_id=t.user_id)
+        owner_id: int | None = None
         try:
-            provider_id = int((t.params or {}).get("__provider_config_id") or 0)
-            config = image_provider_service.get_enabled(db, provider_id)
-            from app.services import generation_type_service
-            maintained_sizes = {
-                str(item.get("value")) for item in generation_type_service.get_select_options(db, "image_size")
-                if isinstance(item, dict) and item.get("value")
-            }
-            requested_size = str(
-                (t.params or {}).get("size")
-                or generation_type_service.get_select_default(db, "image_size")
-                or "1024x1024"
-            )
-            if requested_size not in maintained_sizes:
-                raise RuntimeError(f"图片尺寸不在系统维护项中：{requested_size}")
-            reference_ids = [int(value) for value in ((t.params or {}).get("reference_resource_ids") or []) if value]
-            references: list[tuple[bytes, str]] = []
-            for resource_id in reference_ids:
-                resource = db.get(Resource, resource_id)
-                if not resource or resource.media_type != "image":
-                    raise RuntimeError(f"参考图片不存在或类型不正确：#{resource_id}")
-                if t.user_id and resource.owner_id not in (None, t.user_id):
-                    raise RuntimeError(f"无权使用参考图片：#{resource_id}")
-                references.append((await asyncio.to_thread(get_storage().read, resource.storage_key), resource.mime or "image/png"))
-                if not db.query(TaskResource.id).filter(TaskResource.task_id == t.id, TaskResource.resource_id == resource.id, TaskResource.role == "input").first():
-                    db.add(TaskResource(task_id=t.id, resource_id=resource.id, role="input", slot_key="reference_resource_ids"))
-            from app.services.prompt_assist_service import apply_task_prompt_assist, has_pending_prompt_assist
-            if has_pending_prompt_assist(t.params):
-                await self._publish(t.id, "progress", 12, {"stage": "prompt_assist", "mode": "edit" if references else "generate"}, owner_id=t.user_id)
-                await asyncio.to_thread(
-                    apply_task_prompt_assist,
-                    db,
-                    t,
-                    execution_provider="gemini_image",
-                    image_ids=reference_ids,
-                    prompt_key="prompt",
+            # 短会话 1：锁定 RUNNING、读取配置与参考图元信息、登记输入关联后立即归还连接
+            with self._session_factory() as db:
+                t = db.get(Task, task_id)
+                if not t or t.status != "PENDING":
+                    return
+                owner_id = t.user_id
+                t.status = "RUNNING"
+                t.started_at = datetime.now(timezone.utc)
+                db.commit()
+
+                params = dict(t.params or {})
+                generation_type_id = t.generation_type_id
+                provider_id = int(params.get("__provider_config_id") or 0)
+                config = image_provider_service.get_enabled(db, provider_id)
+                # 预取所有标量属性并脱离会话，避免关闭连接后触发懒加载
+                _ = (
+                    config.id,
+                    config.provider,
+                    config.base_url,
+                    config.model,
+                    config.api_key_encrypted,
+                    config.timeout_seconds,
                 )
-            await self._publish(t.id, "progress", 20, {"mode": "edit" if references else "generate"}, owner_id=t.user_id)
+                db.expunge(config)
+
+                maintained_sizes = {
+                    str(item.get("value")) for item in generation_type_service.get_select_options(db, "image_size")
+                    if isinstance(item, dict) and item.get("value")
+                }
+                requested_size = str(
+                    params.get("size")
+                    or generation_type_service.get_select_default(db, "image_size")
+                    or "1024x1024"
+                )
+                if requested_size not in maintained_sizes:
+                    raise RuntimeError(f"图片尺寸不在系统维护项中：{requested_size}")
+                reference_ids = [int(value) for value in (params.get("reference_resource_ids") or []) if value]
+                ref_specs: list[tuple[str, str]] = []
+                existing_input_ids = {
+                    rid
+                    for (rid,) in db.query(TaskResource.resource_id).filter(
+                        TaskResource.task_id == task_id,
+                        TaskResource.role == "input",
+                    ).all()
+                }
+                for resource_id in reference_ids:
+                    resource = db.get(Resource, resource_id)
+                    if not resource or resource.media_type != "image":
+                        raise RuntimeError(f"参考图片不存在或类型不正确：#{resource_id}")
+                    if owner_id and resource.owner_id not in (None, owner_id):
+                        raise RuntimeError(f"无权使用参考图片：#{resource_id}")
+                    ref_specs.append((resource.storage_key, resource.mime or "image/png"))
+                    if resource.id not in existing_input_ids:
+                        db.add(TaskResource(task_id=task_id, resource_id=resource.id, role="input", slot_key="reference_resource_ids"))
+                        existing_input_ids.add(resource.id)
+                db.commit()
+
+            await self._publish(task_id, "status", 5, {"status": "RUNNING", "provider": "gemini_image"}, owner_id=owner_id)
+
+            references: list[tuple[bytes, str]] = []
+            for storage_key, mime in ref_specs:
+                references.append((await asyncio.to_thread(get_storage().read, storage_key), mime))
+
+            prompt_text = str(params.get("prompt") or "").strip()
+            if has_pending_prompt_assist(params):
+                await self._publish(task_id, "progress", 12, {"stage": "prompt_assist", "mode": "edit" if references else "generate"}, owner_id=owner_id)
+
+                def _run_prompt_assist() -> str:
+                    with self._session_factory() as assist_db:
+                        t_row = assist_db.get(Task, task_id)
+                        if not t_row:
+                            return prompt_text
+                        apply_task_prompt_assist(
+                            assist_db,
+                            t_row,
+                            execution_provider="gemini_image",
+                            image_ids=reference_ids,
+                            prompt_key="prompt",
+                        )
+                        return str((t_row.params or {}).get("prompt") or "").strip()
+
+                prompt_text = await asyncio.to_thread(_run_prompt_assist)
+
+            await self._publish(task_id, "progress", 20, {"mode": "edit" if references else "generate"}, owner_id=owner_id)
             generated = await image_provider_service.generate(
                 config,
-                str((t.params or {}).get("prompt") or "").strip(),
+                prompt_text,
                 references,
                 requested_size,
             )
-            sha = hashlib.sha256(generated.data).hexdigest()
-            ext = mimetypes.guess_extension(generated.mime) or ".png"
-            filename = f"gemini_{'edit' if references else 'generate'}_{t.id}{ext}"
-            key = f"resources/{datetime.now(timezone.utc):%Y-%m}/{sha[:16]}/{filename}"
-            storage = get_storage()
-            storage.save_bytes(generated.data, key)
-            thumb_data, width, height = build_image_thumbnail(generated.data)
-            thumb_key = thumbnail_storage_key(key)
-            storage.save_bytes(thumb_data, thumb_key)
-            generation_type = db.get(GenerationType, t.generation_type_id) if t.generation_type_id else None
-            resource = Resource(
-                owner_id=t.user_id,
-                folder_id=ensure_task_result_folder(db, t.user_id, t.id, generation_type.name if generation_type else "Gemini 图片").id if t.user_id else None,
-                media_type="image", direction="output", filename=filename, mime=generated.mime,
-                size=len(generated.data), sha256=sha, storage_key=key, thumb_key=thumb_key,
-                width=width, height=height, visibility="private",
-                meta={"provider": "gemini_image", "provider_config_id": config.id, "model": config.model, "image_size": requested_size, "mode": "edit" if references else "generate", "note": generated.note},
-            )
-            db.add(resource)
-            db.flush()
-            db.add(TaskResource(task_id=t.id, resource_id=resource.id, role="output"))
-            asset_context = (t.params or {}).get("__asset_context")
-            if isinstance(asset_context, dict) and t.user_id:
-                try:
-                    from app.short_drama import phase1_service
-                    snapshot = {"provider": "gemini_image", "provider_config_id": config.id, "model": config.model, "image_size": requested_size, "purpose": asset_context.get("purpose", "default"), "reference_resource_ids": reference_ids}
-                    creator = phase1_service.auto_link_turnaround if asset_context.get("purpose") in {"asset_turnaround", "character_turnaround"} else phase1_service.create_asset_version
-                    creator(db, t.user_id, int(asset_context["project_id"]), str(asset_context["entity_type"]), int(asset_context["entity_id"]),
-                        resource_id=resource.id, source_task_id=t.id, prompt=str((t.params or {}).get("prompt") or ""), generation_snapshot=snapshot)
-                except Exception as asset_exc:  # result is still valid even if project-candidate linking needs repair
-                    logger.warning("Gemini 输出关联项目资产失败 task=%s: %s", t.id, asset_exc)
-            t.status = "SUCCESS"
-            t.error = None
-            t.finished_at = datetime.now(timezone.utc)
-            db.commit()
-            # Gemini frames use the same candidate registration and repair path as ComfyUI.
-            if db.query(ShotTaskLink.id).filter(ShotTaskLink.task_id == t.id).first():
-                from app.short_drama import production_service
-                try:
-                    production_service.reconcile_task_outputs(db, t.id)
-                except Exception as sync_exc:
-                    db.rollback()
-                    production_service.mark_sync_failed(db, t.id, str(sync_exc))
-                    logger.exception("Gemini shot output sync failed task=%s", t.id)
-            await self._publish(t.id, "completed", 100, {"status": "SUCCESS", "resource_id": resource.id}, owner_id=t.user_id)
+
+            def _save_generated_files() -> tuple[str, str, str, str, int, int]:
+                sha_val = hashlib.sha256(generated.data).hexdigest()
+                ext_val = mimetypes.guess_extension(generated.mime) or ".png"
+                fname = f"gemini_{'edit' if references else 'generate'}_{task_id}{ext_val}"
+                storage_key = f"resources/{datetime.now(timezone.utc):%Y-%m}/{sha_val[:16]}/{fname}"
+                storage = get_storage()
+                storage.save_bytes(generated.data, storage_key)
+                thumb_bytes, w, h = build_image_thumbnail(generated.data)
+                t_key = thumbnail_storage_key(storage_key)
+                storage.save_bytes(thumb_bytes, t_key)
+                return sha_val, fname, storage_key, t_key, w, h
+
+            sha, filename, key, thumb_key, width, height = await asyncio.to_thread(_save_generated_files)
+
+            # 短会话 2：落库资源、关联资产、置 SUCCESS 并同步分镜候选
+            with self._session_factory() as db:
+                t = db.get(Task, task_id)
+                if not t:
+                    return
+                generation_type = db.get(GenerationType, generation_type_id) if generation_type_id else None
+                resource = Resource(
+                    owner_id=owner_id,
+                    folder_id=ensure_task_result_folder(db, owner_id, task_id, generation_type.name if generation_type else "Gemini 图片").id if owner_id else None,
+                    media_type="image", direction="output", filename=filename, mime=generated.mime,
+                    size=len(generated.data), sha256=sha, storage_key=key, thumb_key=thumb_key,
+                    width=width, height=height, visibility="private",
+                    meta={"provider": "gemini_image", "provider_config_id": config.id, "model": config.model, "image_size": requested_size, "mode": "edit" if references else "generate", "note": generated.note},
+                )
+                db.add(resource)
+                db.flush()
+                resource_id_val = resource.id
+                db.add(TaskResource(task_id=task_id, resource_id=resource_id_val, role="output"))
+                asset_context = (t.params or {}).get("__asset_context")
+                if isinstance(asset_context, dict) and owner_id:
+                    try:
+                        from app.short_drama import phase1_service
+                        snapshot = {"provider": "gemini_image", "provider_config_id": config.id, "model": config.model, "image_size": requested_size, "purpose": asset_context.get("purpose", "default"), "reference_resource_ids": reference_ids}
+                        creator = phase1_service.auto_link_turnaround if asset_context.get("purpose") in {"asset_turnaround", "character_turnaround"} else phase1_service.create_asset_version
+                        creator(db, owner_id, int(asset_context["project_id"]), str(asset_context["entity_type"]), int(asset_context["entity_id"]),
+                            resource_id=resource_id_val, source_task_id=task_id, prompt=prompt_text, generation_snapshot=snapshot)
+                    except Exception as asset_exc:  # result is still valid even if project-candidate linking needs repair
+                        logger.warning("Gemini 输出关联项目资产失败 task=%s: %s", task_id, asset_exc)
+                t.status = "SUCCESS"
+                t.error = None
+                t.finished_at = datetime.now(timezone.utc)
+                db.commit()
+                # Gemini frames use the same candidate registration and repair path as ComfyUI.
+                if db.query(ShotTaskLink.id).filter(ShotTaskLink.task_id == task_id).first():
+                    from app.short_drama import production_service
+                    try:
+                        production_service.reconcile_task_outputs(db, task_id)
+                    except Exception as sync_exc:
+                        db.rollback()
+                        production_service.mark_sync_failed(db, task_id, str(sync_exc))
+                        logger.exception("Gemini shot output sync failed task=%s", task_id)
+            await self._publish(task_id, "completed", 100, {"status": "SUCCESS", "resource_id": resource_id_val}, owner_id=owner_id)
             self._completed += 1
         except Exception as exc:  # noqa: BLE001
-            db.rollback()
-            task = db.get(Task, t.id)
-            if task:
-                task.status = "FAILED"
-                task.error = str(exc)
-                task.retries += 1
-                task.finished_at = datetime.now(timezone.utc)
-                db.commit()
-            await self._publish(t.id, "failed", 0, {"error": str(exc)}, owner_id=t.user_id)
+            with self._session_factory() as db:
+                task = db.get(Task, task_id)
+                if task:
+                    owner_id = owner_id if owner_id is not None else task.user_id
+                    task.status = "FAILED"
+                    task.error = str(exc)
+                    task.retries += 1
+                    task.finished_at = datetime.now(timezone.utc)
+                    db.commit()
+            await self._publish(task_id, "failed", 0, {"error": str(exc)}, owner_id=owner_id)
             self._failed += 1
-            logger.warning("Gemini Image 任务 %s 失败: %s", t.id, exc)
+            logger.warning("Gemini Image 任务 %s 失败: %s", task_id, exc)
 
     def _pick_node(self, db: Session, t: Task) -> Node | None:
         """按标签匹配 + 加权打分选最优节点。返回 None 表示无可用节点。"""
@@ -437,15 +512,20 @@ class Dispatcher:
         if not nodes:
             return None
 
+        node_ids = [n.id for n in nodes]
+        in_flight_rows = (
+            db.query(Task.node_id, func.count(Task.id))
+            .filter(Task.node_id.in_(node_ids), Task.status.in_(["QUEUED", "RUNNING"]))
+            .group_by(Task.node_id)
+            .all()
+        )
+        in_flight_map = {nid: int(cnt) for nid, cnt in in_flight_rows}
+
         # 任务所需标签（来自工作流版本的 output_mapping 或 generation_type 的 tags）
         # M3 简化：暂不做严格标签匹配，只做负载打分
         candidates = []
         for node in nodes:
-            in_flight = (
-                db.query(Task)
-                .filter(Task.node_id == node.id, Task.status.in_(["QUEUED", "RUNNING"]))
-                .count()
-            )
+            in_flight = in_flight_map.get(node.id, 0)
             if in_flight >= node.max_concurrent:
                 continue
             # 打分：空闲并发越多越好，在途任务越少越好
@@ -472,13 +552,23 @@ class Dispatcher:
             from app.services.prompt_assist_service import apply_task_prompt_assist, has_pending_prompt_assist
             if has_pending_prompt_assist(t.params):
                 await self._publish(t.id, "status", 2, {"status": "RUNNING", "stage": "prompt_assist"}, owner_id=t.user_id)
-                await asyncio.to_thread(
-                    apply_task_prompt_assist,
-                    db,
-                    t,
-                    execution_provider="comfyui",
-                    param_schema=wv.param_schema,
-                )
+                param_schema_copy = wv.param_schema
+                task_id_val = t.id
+
+                def _run_comfy_prompt_assist() -> None:
+                    with self._session_factory() as assist_db:
+                        t_row = assist_db.get(Task, task_id_val)
+                        if not t_row:
+                            return
+                        apply_task_prompt_assist(
+                            assist_db,
+                            t_row,
+                            execution_provider="comfyui",
+                            param_schema=param_schema_copy,
+                        )
+
+                await asyncio.to_thread(_run_comfy_prompt_assist)
+                db.refresh(t)
             prompt = build_prompt(wv.api_json, wv.param_schema, t.params)
             prompt = await self._upload_inputs(db, client, prompt, wv.param_schema, t)
             client_id = f"console-node{node.id}-task{t.id}"
@@ -942,31 +1032,35 @@ class Dispatcher:
         subfolder = item.get("subfolder", "")
         type_ = item.get("type", "output")
         data = await client.get_view_bytes(fname, subfolder=subfolder, type_=type_)
-        self._archive_output(db, t, fname, media_type, data)
+        sha = await asyncio.to_thread(lambda: hashlib.sha256(data).hexdigest())
+        if self._output_exists(db, t.id, sha, fname):
+            return
+        meta = await asyncio.to_thread(self._write_output_files, t.id, fname, media_type, data, sha)
+        self._persist_output_record(db, t, fname, data, sha, meta)
 
-    def _archive_output(self, db: Session, t: Task, fname: str, media_type: str, data: bytes) -> None:
-        from app.services.resource_service import build_image_thumbnail, infer_media_type, probe_media_metadata, thumbnail_storage_key
-        from app.services.resource_folder_service import ensure_task_result_folder
-        import hashlib, os
-        sha = hashlib.sha256(data).hexdigest()
-        existing = (
-            db.query(Resource)
+    @staticmethod
+    def _output_exists(db: Session, task_id: int, sha: str, fname: str) -> bool:
+        return (
+            db.query(Resource.id)
             .join(TaskResource, TaskResource.resource_id == Resource.id)
             .filter(
-                TaskResource.task_id == t.id,
+                TaskResource.task_id == task_id,
                 TaskResource.role == "output",
                 Resource.sha256 == sha,
                 Resource.filename == fname,
                 Resource.deleted_at.is_(None),
             )
             .first()
+            is not None
         )
-        if existing:
-            return
+
+    @staticmethod
+    def _write_output_files(task_id: int, fname: str, media_type: str, data: bytes, sha: str) -> dict:
+        from app.services.resource_service import build_image_thumbnail, infer_media_type, probe_media_metadata, thumbnail_storage_key
+
         ext = os.path.splitext(fname)[1] or ""
         key = f"resources/{datetime.now(timezone.utc):%Y-%m}/{sha[:16]}/{fname}"
         storage = get_storage()
-        storage.save_bytes(data, key)
         mime = mimetypes.guess_type(fname)[0] or {
             "image": "image/png",
             "video": "video/mp4",
@@ -974,6 +1068,10 @@ class Dispatcher:
             "text": "text/plain",
         }.get(media_type, "application/octet-stream")
         media_type = infer_media_type(fname, mime, media_type)
+        if media_type == "text" and not ext:
+            key = key + ".txt"
+            mime = "text/plain"
+        storage.save_bytes(data, key)
         thumb_key = None
         width = height = duration = None
         if media_type == "image":
@@ -982,39 +1080,55 @@ class Dispatcher:
                 thumb_key = thumbnail_storage_key(key)
                 storage.save_bytes(thumb_data, thumb_key)
             except Exception as exc:  # noqa: BLE001
-                logger.warning("输出图片缩略图生成失败 task=%s file=%s: %s", t.id, fname, exc)
+                logger.warning("输出图片缩略图生成失败 task=%s file=%s: %s", task_id, fname, exc)
         elif media_type in ("video", "audio"):
             try:
                 width, height, duration = probe_media_metadata(storage.abs_path(key))
             except Exception as exc:  # noqa: BLE001
-                logger.warning("输出媒体元数据读取失败 task=%s file=%s: %s", t.id, fname, exc)
-        elif media_type == "text":
-            # 文本输出（如图片反推、翻译结果），写入 .txt 文件，无需缩略图
-            if not ext:
-                key = key + ".txt"
-                mime = "text/plain"
+                logger.warning("输出媒体元数据读取失败 task=%s file=%s: %s", task_id, fname, exc)
+        return {
+            "key": key,
+            "mime": mime,
+            "media_type": media_type,
+            "thumb_key": thumb_key,
+            "width": width,
+            "height": height,
+            "duration": duration,
+        }
+
+    @staticmethod
+    def _persist_output_record(db: Session, t: Task, fname: str, data: bytes, sha: str, meta: dict) -> None:
+        from app.services.resource_folder_service import ensure_task_result_folder
+
         generation_type = db.get(GenerationType, t.generation_type_id) if t.generation_type_id else None
         r = Resource(
             owner_id=t.user_id,
             folder_id=ensure_task_result_folder(
                 db, t.user_id, t.id, generation_type.name if generation_type else "未知类型"
             ).id if t.user_id else None,
-            media_type=media_type,
+            media_type=meta["media_type"],
             direction="output",
             filename=fname,
-            mime=mime,
+            mime=meta["mime"],
             size=len(data),
             sha256=sha,
-            storage_key=key,
-            thumb_key=thumb_key,
-            width=width,
-            height=height,
-            duration=duration,
+            storage_key=meta["key"],
+            thumb_key=meta["thumb_key"],
+            width=meta["width"],
+            height=meta["height"],
+            duration=meta["duration"],
             visibility="private",
         )
         db.add(r)
         db.flush()
         db.add(TaskResource(task_id=t.id, resource_id=r.id, role="output"))
+
+    def _archive_output(self, db: Session, t: Task, fname: str, media_type: str, data: bytes) -> None:
+        sha = hashlib.sha256(data).hexdigest()
+        if self._output_exists(db, t.id, sha, fname):
+            return
+        meta = self._write_output_files(t.id, fname, media_type, data, sha)
+        self._persist_output_record(db, t, fname, data, sha, meta)
 
 
 dispatcher = Dispatcher()

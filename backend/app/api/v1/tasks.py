@@ -256,9 +256,8 @@ def delete_task(tid: int, user: CurrentUser, db: DBSession) -> None:
 
 @router.get("/{tid}/outputs")
 def get_outputs(tid: int, user: CurrentUser, db: DBSession) -> list[dict]:
-    """获取任务的输出资源列表。"""
+    """获取任务的输出资源列表（单次批量查库，不在读接口同步触发 ffprobe）。"""
     from app.models import TaskResource, Resource
-    from app.services.resource_service import ensure_media_metadata
     t = task_service.get(db, tid)
     if not t:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "任务不存在")
@@ -268,11 +267,15 @@ def get_outputs(tid: int, user: CurrentUser, db: DBSession) -> list[dict]:
         TaskResource.task_id == tid,
         TaskResource.role == "output",
     ).order_by(TaskResource.id).all()
+    if not trs:
+        return []
+    rids = [tr.resource_id for tr in trs]
+    rows = db.query(Resource).filter(Resource.id.in_(rids), Resource.deleted_at.is_(None)).all()
+    by_id = {r.id: r for r in rows}
     result = []
     for tr in trs:
-        r = db.get(Resource, tr.resource_id)
-        if r and not r.deleted_at:
-            ensure_media_metadata(db, r)
+        r = by_id.get(tr.resource_id)
+        if r:
             result.append({
                 "id": r.id,
                 "filename": r.filename,
@@ -289,7 +292,7 @@ def get_outputs(tid: int, user: CurrentUser, db: DBSession) -> list[dict]:
 @router.post("/{tid}/recheck", response_model=dict)
 async def recheck_task(tid: int, user: CurrentUser, db: DBSession) -> dict:
     """再检查失败任务：重新获取 ComfyUI history，若找到则回收输出；若仍丢失则按文件名规律搜索输出文件。"""
-    import hashlib
+    import asyncio, hashlib
     from app.models import Node, Resource, ShotTaskLink, TaskResource, GenerationType
     from app.services.resource_service import build_image_thumbnail, thumbnail_storage_key
     from app.storage.local_fs import get_storage
@@ -338,8 +341,10 @@ async def recheck_task(tid: int, user: CurrentUser, db: DBSession) -> dict:
             await publish_output_receipt(owner_id, receipt)
             return receipt is not None
 
-        hist = await client.get_history(t.prompt_id)
-        entry = hist.get(t.prompt_id)
+        prompt_id = t.prompt_id
+        db.rollback()  # 释放连接池后再执行远程 HTTP 探查
+        hist = await client.get_history(prompt_id)
+        entry = hist.get(prompt_id)
         if entry:
             status_info = entry.get("status", {}) or {}
             if status_info.get("completed"):
@@ -373,19 +378,24 @@ async def recheck_task(tid: int, user: CurrentUser, db: DBSession) -> dict:
                         data = await client.get_view_bytes(fname, type_="output")
                         if not data or len(data) < 100:
                             continue
-                        sha = hashlib.sha256(data).hexdigest()
+                        sha = await asyncio.to_thread(lambda: hashlib.sha256(data).hexdigest())
                         if db.query(Resource).filter(Resource.sha256 == sha, Resource.deleted_at.is_(None)).first():
                             continue
                         key = f"resources/{datetime.now():%Y-%m}/{sha[:16]}/{fname}"
-                        get_storage().save_bytes(data, key)
-                        tk = None
-                        if mt == "image":
+
+                        def _save_recovered() -> str | None:
+                            get_storage().save_bytes(data, key)
+                            if mt != "image":
+                                return None
                             try:
                                 td, _, _ = build_image_thumbnail(data)
-                                tk = thumbnail_storage_key(key)
-                                get_storage().save_bytes(td, tk)
+                                t_key = thumbnail_storage_key(key)
+                                get_storage().save_bytes(td, t_key)
+                                return t_key
                             except Exception:
-                                pass
+                                return None
+
+                        tk = await asyncio.to_thread(_save_recovered)
                         from app.services.resource_folder_service import ensure_task_result_folder
                         gt = db.get(GenerationType, t.generation_type_id) if t.generation_type_id else None
                         r = Resource(

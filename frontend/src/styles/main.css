@@ -37,7 +37,8 @@ body {font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC
 .v2-theme .side-nav .active,.v2-theme .nav-grandchildren .active{background:#303c3b!important;color:#d3ece8!important}
 .v2-theme .content{padding:24px 20px!important}.v2-theme.drama-workspace .content{padding:0!important}
 .v2-theme .v2-page-heading h1,.v2-theme .hero h1{font-size:clamp(22px,2vw,26px)!important;font-weight:620;letter-spacing:-.025em}
-.v2-theme .v2-page-heading{margin-bottom:24px}.v2-theme .glass-card,.v2-theme .glass-panel,.v2-theme .resource-card{background:var(--v2-surface)!important;border:0!important;border-radius:14px!important;box-shadow:none!important}
+.v2-theme .v2-page-heading{margin-bottom:24px}.v2-theme .glass-card,.v2-theme .glass-panel,.v2-theme .resource-card{background:var(--v2-surface)!important;border:0!important;border-radius:14px!important;box-shadow:none!important;backdrop-filter:none!important}
+.v2-theme .drawer-panel,.v2-theme .task-table,.v2-theme .collapsed-flyout,.v2-theme .profile-menu{backdrop-filter:none!important}
 .v2-theme .resource-card.selected{outline:2px solid var(--v2-primary);outline-offset:-2px}
 .v2-theme .v2-button{min-height:42px!important;border-radius:8px!important;padding:0 16px!important;box-shadow:none!important;transition:background-color .15s ease!important}
 .v2-theme .v2-button.primary{background:#b5ded8!important;color:#142825!important;border:0!important}

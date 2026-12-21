@@ -34,6 +34,7 @@ watch(
       void props.store.refreshRenders()
     }
   },
+  { immediate: true },
 )
 
 const activeJob = computed(() => props.store.activeRender.value)
@@ -192,7 +193,7 @@ function statusLabel(status: FreeCanvasTimelineRender['status']) {
     </div>
   </Teleport>
 
-  <MediaViewer :open="!!viewerOutput" :output="viewerOutput" @close="viewerOutput = null" />
+  <MediaViewer v-if="viewerOutput" :open="!!viewerOutput" :output="viewerOutput" @close="viewerOutput = null" />
 </template>
 
 <style scoped>

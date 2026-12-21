@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import Counter
 from datetime import datetime, timedelta
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.models import GenerationType, Node, Resource, Task, Workflow
@@ -23,35 +24,58 @@ def get_summary(db: Session, user_id: int | None = None) -> dict:
     if user_id is not None:
         task_query = task_query.filter(Task.user_id == user_id)
         resource_query = resource_query.filter(Resource.owner_id == user_id)
-    today_tasks = task_query.filter(Task.created_at >= today).all()
-    trend_tasks = task_query.filter(Task.created_at >= trend_start).all()
-    task_status_counts = Counter(task.status for task in today_tasks)
-    active_task_count = task_query.filter(Task.status.in_(ACTIVE_TASK_STATUSES)).count()
-    completed = task_status_counts["SUCCESS"] + task_status_counts["FAILED"]
 
-    resource_counts = Counter(
-        media_type for (media_type,) in resource_query.with_entities(Resource.media_type).all()
+    # 轻投影一次拉出近 7 日任务的 (created_at, status)，不加载 params JSON 大字段，同时计算今日与 7 日趋势
+    trend_rows = (
+        task_query
+        .filter(Task.created_at >= trend_start)
+        .with_entities(Task.created_at, Task.status)
+        .all()
     )
-    generation_types = db.query(GenerationType).filter(GenerationType.enabled.is_(True)).all()
-    workflows = db.query(Workflow).filter(Workflow.status == "active").all()
-
     trend_by_day: dict[str, Counter] = {
         (trend_start + timedelta(days=index)).date().isoformat(): Counter()
         for index in range(7)
     }
-    for task in trend_tasks:
-        day = task.created_at.date().isoformat()
+    task_status_counts: Counter = Counter()
+    today_count = 0
+    for created_at, task_status in trend_rows:
+        if created_at is None:
+            continue
+        day = created_at.date().isoformat()
         if day in trend_by_day:
-            trend_by_day[day][task.status] += 1
+            trend_by_day[day][task_status] += 1
+        if created_at >= today:
+            task_status_counts[task_status] += 1
+            today_count += 1
 
-    type_names = {item.id: item.name for item in generation_types}
+    active_task_count = task_query.filter(Task.status.in_(ACTIVE_TASK_STATUSES)).count()
+    completed = task_status_counts["SUCCESS"] + task_status_counts["FAILED"]
+
+    # SQL GROUP BY 聚合素材数量，避免拉全表入 Python 及二次 count()
+    resource_rows = (
+        resource_query
+        .with_entities(Resource.media_type, func.count(Resource.id))
+        .group_by(Resource.media_type)
+        .all()
+    )
+    resource_counts: Counter = Counter({media_type: int(cnt) for media_type, cnt in resource_rows})
+    resource_total = sum(resource_counts.values())
+
+    gen_type_rows = (
+        db.query(GenerationType.id, GenerationType.name, GenerationType.default_workflow_id)
+        .filter(GenerationType.enabled.is_(True))
+        .all()
+    )
+    workflow_total = db.query(func.count(Workflow.id)).filter(Workflow.status == "active").scalar() or 0
+
+    type_names = {gt_id: gt_name for gt_id, gt_name, _ in gen_type_rows}
     recent_tasks = task_query.order_by(Task.id.desc()).limit(8).all()
 
     return {
         "generated_at": now.isoformat(),
         "tasks": {
             "total": task_query.count(),
-            "today": len(today_tasks),
+            "today": today_count,
             "active": active_task_count,
             "success": task_status_counts["SUCCESS"],
             "failed": task_status_counts["FAILED"],
@@ -74,15 +98,15 @@ def get_summary(db: Session, user_id: int | None = None) -> dict:
             ],
         },
         "resources": {
-            "total": resource_query.count(),
+            "total": resource_total,
             "image": resource_counts["image"],
             "video": resource_counts["video"],
             "audio": resource_counts["audio"],
         },
         "workflows": {
-            "total": len(workflows),
-            "generation_types": len(generation_types),
-            "configured_types": sum(item.default_workflow_id is not None for item in generation_types),
+            "total": int(workflow_total),
+            "generation_types": len(gen_type_rows),
+            "configured_types": sum(default_wf_id is not None for _, _, default_wf_id in gen_type_rows),
         },
         "trend": [
             {

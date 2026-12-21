@@ -36,6 +36,7 @@ services:
     environment:
       - COMFY_CONSOLE_DATABASE_URL=postgresql+psycopg://comfy:comfy@db:5432/comfyui_console
       - COMFY_CONSOLE_STORAGE_PATH=./data/resources
+      - COMFY_CONSOLE_ACCEL_REDIRECT_PREFIX=/internal-media
     depends_on:
       db:
         condition: service_healthy
@@ -47,6 +48,8 @@ services:
       dockerfile: Dockerfile
     ports:
       - "80:80"
+    volumes:
+      - ./backend/data/resources:/srv/media/resources:ro
     depends_on:
       - backend
       - pose-gallery

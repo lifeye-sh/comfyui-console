@@ -60,6 +60,7 @@ watch(
       loading.value = false
     }
   },
+  { immediate: true },
 )
 
 /** 分类列表：仅显示至少有 1 个工作流的类型，按 id 升序 */

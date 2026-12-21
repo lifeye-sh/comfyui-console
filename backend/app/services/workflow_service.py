@@ -221,7 +221,15 @@ def validate_task_params(
     return clean, errors
 
 
-async def test_execute(db: Session, version_id: int, node_id: int, params: dict, user_id: Optional[int]) -> dict:
+async def test_execute(
+    db: Session,
+    version_id: int,
+    node_id: int,
+    params: dict,
+    user_id: Optional[int],
+    *,
+    release_db: bool = False,
+) -> dict:
     """在指定节点用给定参数执行一次工作流版本，不经过队列。"""
     v = get_version(db, version_id)
     if not v:
@@ -236,6 +244,8 @@ async def test_execute(db: Session, version_id: int, node_id: int, params: dict,
         if errors:
             raise ValueError("；".join(errors))
         prompt = build_prompt(v.api_json, v.param_schema, clean_params)
+        if release_db:
+            db.close()  # 释放连接池，避免后续最长 300s 轮询期间白占 DB 连接
         client_id = f"console-test-v{version_id}-u{user_id}"
         resp = await client.post_prompt(prompt, client_id)
         prompt_id = resp["prompt_id"]

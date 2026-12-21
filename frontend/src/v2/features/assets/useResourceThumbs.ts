@@ -10,12 +10,12 @@ export function useResourceThumbs(){
     if(!r.ok)throw new Error()
     return URL.createObjectURL(await r.blob())
   }
-  async function load(items:Pick<ResourceItem, 'id' | 'media_type'>[]){
-    const gen = ++generation
+  async function load(items:Pick<ResourceItem, 'id' | 'media_type'>[], append = false){
+    const gen = append ? generation : ++generation
     let cursor=0
     async function worker(){
       while(cursor<items.length){
-        if(gen!==generation) return // 被更新的 load 调用取消
+        if(gen!==generation) return // 被重置/清空取消
         const item=items[cursor++]
         if(thumbs.value[item.id]||item.media_type==='audio')continue
         try{

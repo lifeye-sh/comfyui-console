@@ -2,7 +2,8 @@ import { getAccessToken } from '@/api/client'
 import { resourceApi, settingsApi, workflowApi } from '@/api/modules'
 
 const MAX_THUMB_CONCURRENCY = 6
-const MAX_THUMB_CACHE = 160
+const MAX_THUMB_CACHE = 320
+const MAX_GRID_THUMB_CACHE = 320
 const MAX_META_CACHE = 320
 
 let activeThumbFetches = 0
@@ -112,6 +113,31 @@ export async function getResourceMetaCached(id: number): Promise<any> {
 
 const thumbUrlCache = new Map<number, string>()
 const thumbUrlInflight = new Map<number, Promise<string>>()
+const thumbRefCounts = new Map<number, number>()
+
+const gridThumbUrlCache = new Map<number, string>()
+const gridThumbUrlInflight = new Map<number, Promise<string>>()
+
+export function retainThumbUrl(id: number) {
+  thumbRefCounts.set(id, (thumbRefCounts.get(id) || 0) + 1)
+}
+
+export function releaseThumbUrl(id: number) {
+  const next = (thumbRefCounts.get(id) || 0) - 1
+  if (next <= 0) thumbRefCounts.delete(id)
+  else thumbRefCounts.set(id, next)
+}
+
+function evictInactiveThumbs() {
+  if (thumbUrlCache.size <= MAX_THUMB_CACHE) return
+  for (const key of thumbUrlCache.keys()) {
+    if (thumbUrlCache.size <= MAX_THUMB_CACHE) break
+    if ((thumbRefCounts.get(key) || 0) > 0) continue
+    const url = thumbUrlCache.get(key)
+    thumbUrlCache.delete(key)
+    if (url) URL.revokeObjectURL(url)
+  }
+}
 
 export async function fetchAuthenticatedBlob(url: string, signal?: AbortSignal): Promise<Blob> {
   const response = await fetch(url, {
@@ -124,7 +150,11 @@ export async function fetchAuthenticatedBlob(url: string, signal?: AbortSignal):
   return response.blob()
 }
 
-export async function getThumbObjectUrlCached(id: number): Promise<string> {
+export async function getThumbObjectUrlCached(
+  id: number,
+  options?: { fallbackToFile?: boolean },
+): Promise<string> {
+  const fallbackToFile = options?.fallbackToFile ?? true
   if (thumbUrlCache.has(id)) {
     const existing = thumbUrlCache.get(id)!
     thumbUrlCache.delete(id)
@@ -138,19 +168,13 @@ export async function getThumbObjectUrlCached(id: number): Promise<string> {
     let blob: Blob
     try {
       blob = await fetchAuthenticatedBlob(resourceApi.thumbUrl(id))
-    } catch {
+    } catch (err) {
+      if (!fallbackToFile) throw err
       blob = await fetchAuthenticatedBlob(resourceApi.fileUrl(id))
     }
     const objectUrl = URL.createObjectURL(blob)
     thumbUrlCache.set(id, objectUrl)
-    if (thumbUrlCache.size > MAX_THUMB_CACHE) {
-      const oldestKey = thumbUrlCache.keys().next().value
-      if (oldestKey !== undefined) {
-        const oldestUrl = thumbUrlCache.get(oldestKey)
-        thumbUrlCache.delete(oldestKey)
-        if (oldestUrl) URL.revokeObjectURL(oldestUrl)
-      }
-    }
+    evictInactiveThumbs()
     return objectUrl
   }).finally(() => {
     thumbUrlInflight.delete(id)
@@ -160,11 +184,50 @@ export async function getThumbObjectUrlCached(id: number): Promise<string> {
   return req
 }
 
+/** 384px 列表/迷你缩略图缓存（比 /thumb 小 ~5 倍，且绝不回退下载整段视频原文件）。 */
+export async function getGridThumbObjectUrlCached(id: number): Promise<string> {
+  if (gridThumbUrlCache.has(id)) {
+    const existing = gridThumbUrlCache.get(id)!
+    gridThumbUrlCache.delete(id)
+    gridThumbUrlCache.set(id, existing)
+    return existing
+  }
+  const pending = gridThumbUrlInflight.get(id)
+  if (pending) return pending
+
+  const urlForGrid =
+    typeof resourceApi.gridThumbUrl === 'function' ? resourceApi.gridThumbUrl(id) : resourceApi.thumbUrl(id)
+  const req = withThumbSlot(async () => {
+    const blob = await fetchAuthenticatedBlob(urlForGrid)
+    const objectUrl = URL.createObjectURL(blob)
+    gridThumbUrlCache.set(id, objectUrl)
+    if (gridThumbUrlCache.size > MAX_GRID_THUMB_CACHE) {
+      const oldestKey = gridThumbUrlCache.keys().next().value
+      if (oldestKey !== undefined) {
+        const oldestUrl = gridThumbUrlCache.get(oldestKey)
+        gridThumbUrlCache.delete(oldestKey)
+        if (oldestUrl) URL.revokeObjectURL(oldestUrl)
+      }
+    }
+    return objectUrl
+  }).finally(() => {
+    gridThumbUrlInflight.delete(id)
+  })
+
+  gridThumbUrlInflight.set(id, req)
+  return req
+}
+
 export function invalidateResourceCache(id: number) {
   resourceMetaCache.delete(id)
   const existing = thumbUrlCache.get(id)
   if (existing) {
     thumbUrlCache.delete(id)
     URL.revokeObjectURL(existing)
+  }
+  const existingGrid = gridThumbUrlCache.get(id)
+  if (existingGrid) {
+    gridThumbUrlCache.delete(id)
+    URL.revokeObjectURL(existingGrid)
   }
 }

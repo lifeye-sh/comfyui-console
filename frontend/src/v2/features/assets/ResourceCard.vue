@@ -201,11 +201,10 @@ function metaSpec(): string {
   display: grid;
   place-items: center;
   color: var(--v2-text);
-  background: rgba(8, 12, 20, .72);
+  background: rgba(8, 12, 20, .82);
   border: 1px solid rgba(255, 255, 255, .18);
   border-radius: 8px;
   cursor: pointer;
-  backdrop-filter: blur(8px);
   transition: background .14s ease, border-color .14s ease, opacity .14s ease;
 }
 .check.on {
@@ -232,11 +231,10 @@ function metaSpec(): string {
   display: grid;
   place-items: center;
   color: var(--v2-text);
-  background: rgba(8, 12, 20, .74);
+  background: rgba(8, 12, 20, .84);
   border: 1px solid rgba(255, 255, 255, .16);
   border-radius: 8px;
   cursor: pointer;
-  backdrop-filter: blur(8px);
 }
 .act-btn:hover { background: var(--ws-primary); color: var(--ws-on-primary); border-color: transparent; }
 .prompt-btn { font-size: 11px; font-weight: 700; }
@@ -273,11 +271,10 @@ function metaSpec(): string {
   display: grid;
   place-items: center;
   color: #fff;
-  background: rgba(0, 0, 0, .54);
+  background: rgba(0, 0, 0, .64);
   border: 1px solid rgba(255, 255, 255, .24);
   border-radius: 50%;
   font-style: normal;
-  backdrop-filter: blur(4px);
 }
 .dur-pill {
   position: absolute;

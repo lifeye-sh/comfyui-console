@@ -6,7 +6,7 @@ import {
   type GlobalAssetSummaryEntry,
   type GlobalAssetVariant,
 } from '@/api/modules'
-import { getThumbObjectUrlCached } from '../canvasResourceCache'
+import { getGridThumbObjectUrlCached } from '../canvasResourceCache'
 
 export type GlobalAssetDrawerTab = 'character' | 'scene_prop'
 export type ScenePropFilter = 'all' | 'scene' | 'prop'
@@ -41,6 +41,8 @@ export function createGlobalAssetStore() {
   const items = ref<GlobalAssetItem[]>([])
   const allTags = ref<string[]>([])
   const loading = ref(false)
+  let loaded = false
+  let loadPromise: Promise<void> | null = null
   const error = ref('')
   const drawerOpen = ref(false)
   const mobileSheetOpen = ref(false)
@@ -62,7 +64,7 @@ export function createGlobalAssetStore() {
     await Promise.all(
       missing.map(async (rid) => {
         try {
-          next[rid] = await getThumbObjectUrlCached(rid)
+          next[rid] = await getGridThumbObjectUrlCached(rid)
         } catch {
           // ignore broken thumbnails
         }
@@ -101,24 +103,35 @@ export function createGlobalAssetStore() {
   }
 
   async function loadAll() {
+    if (loadPromise) return loadPromise
     loading.value = true
     error.value = ''
-    try {
-      const res = await globalAssetApi.list()
-      items.value = res.items || []
-      allTags.value = res.all_tags || []
-      refreshSummaryFromItems(items.value)
-      const rids: Array<number | null> = []
-      for (const it of items.value) {
-        rids.push(it.primary_resource_id)
-        for (const v of it.variants || []) rids.push(v.primary_resource_id)
+    loadPromise = (async () => {
+      try {
+        const res = await globalAssetApi.list()
+        items.value = res.items || []
+        allTags.value = res.all_tags || []
+        loaded = true
+        refreshSummaryFromItems(items.value)
+        const rids: Array<number | null> = []
+        for (const it of items.value) {
+          rids.push(it.primary_resource_id)
+          for (const v of it.variants || []) rids.push(v.primary_resource_id)
+        }
+        void ensureThumbs(rids)
+      } catch (e: any) {
+        error.value = e?.response?.data?.detail || e?.message || '全局资产库加载失败'
+      } finally {
+        loading.value = false
+        loadPromise = null
       }
-      void ensureThumbs(rids)
-    } catch (e: any) {
-      error.value = e?.response?.data?.detail || e?.message || '全局资产库加载失败'
-    } finally {
-      loading.value = false
-    }
+    })()
+    return loadPromise
+  }
+
+  function ensureLoaded() {
+    if (loaded || loadPromise) return loadPromise ?? Promise.resolve()
+    return loadAll()
   }
 
   async function syncSummaryBatch(assetIds: number[]) {
@@ -345,6 +358,7 @@ export function createGlobalAssetStore() {
     summaryMap,
     filteredItems,
     loadAll,
+    ensureLoaded,
     syncSummaryBatch,
     mergeUpdatedAsset,
     removeFromList,

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { getAccessToken } from '@/api/client'
 import { resourceApi, genTypeApi } from '@/api/modules'
@@ -19,7 +19,9 @@ const compareLeftId = ref<number|null>(null)
 const compareRightId = ref<number|null>(null)
 const multiUrls = ref<Record<number,string>>({})
 const multiLoading = ref(false)
-const url = ref(''); const loading = ref(false); const scale = ref(1); const x = ref(0); const y = ref(0); const dragging = ref(false); const showInfo = ref(true); const metadata = ref<TaskOutput|null>(null)
+const url = ref(''); let urlIsObjectUrl = false; let loadVersion = 0; let loadController: AbortController | null = null
+const loading = ref(false); const scale = ref(1); const x = ref(0); const y = ref(0); const dragging = ref(false); const showInfo = ref(true); const metadata = ref<TaskOutput|null>(null)
+function revokeCurrentUrl() { if (urlIsObjectUrl && url.value) URL.revokeObjectURL(url.value); url.value = ''; urlIsObjectUrl = false }
 const imgEl = ref<HTMLImageElement | null>(null)
 const videoEl = ref<HTMLVideoElement | null>(null)
 const videoTime = ref(0); const videoDuration = ref(0); const videoSeeking = ref(false); const frameExtracting = ref(false); const frameNotice = ref('')
@@ -111,7 +113,58 @@ async function openEditor() {
   editorOpen.value = true
 }
 
-async function load() { if(url.value) URL.revokeObjectURL(url.value); url.value='';metadata.value=activeOutput.value;scale.value=1;x.value=0;y.value=0;loading.value=false;videoTime.value=0;videoDuration.value=0;frameNotice.value='';trimStart.value=0;trimEnd.value=0;trimNotice.value='';if(!props.open||!activeOutput.value)return;const output=activeOutput.value;loading.value=true;try{const [res,detail]=await Promise.all([fetch(resourceApi.fileUrl(output.id),{headers:{Authorization:`Bearer ${getAccessToken()||''}`}}),resourceApi.get(output.id).catch(()=>null)]);if(!res.ok)throw new Error();if(detail)metadata.value={...output,...detail};url.value=URL.createObjectURL(await res.blob())}finally{loading.value=false} }
+async function load() {
+  const version = ++loadVersion
+  loadController?.abort()
+  loadController = null
+  revokeCurrentUrl()
+  metadata.value = activeOutput.value
+  scale.value = 1; x.value = 0; y.value = 0; loading.value = false
+  videoTime.value = 0; videoDuration.value = 0; frameNotice.value = ''; trimStart.value = 0; trimEnd.value = 0; trimNotice.value = ''
+  if (!props.open || !activeOutput.value) return
+  const output = activeOutput.value
+
+  // 视频/音频走原生 Range (206) 流式直链，避免把几百 MB~2 GB 视频全量缓冲进浏览器内存
+  if (isVideo.value || isAudio.value) {
+    url.value = resourceApi.streamUrl(output.id)
+    urlIsObjectUrl = false
+    void resourceApi.get(output.id).then((detail) => {
+      if (version === loadVersion && detail) metadata.value = { ...output, ...detail }
+    }).catch(() => {})
+    return
+  }
+
+  // 文本由 loadTextContent 独立拉取，避免双倍请求；仅需标记可展示并补元数据
+  if (isText.value) {
+    url.value = resourceApi.streamUrl(output.id)
+    urlIsObjectUrl = false
+    void resourceApi.get(output.id).then((detail) => {
+      if (version === loadVersion && detail) metadata.value = { ...output, ...detail }
+    }).catch(() => {})
+    return
+  }
+
+  const controller = new AbortController()
+  loadController = controller
+  loading.value = true
+  try {
+    const [res, detail] = await Promise.all([
+      fetch(resourceApi.fileUrl(output.id), { headers: { Authorization: `Bearer ${getAccessToken() || ''}` }, signal: controller.signal }),
+      resourceApi.get(output.id).catch(() => null),
+    ])
+    if (version !== loadVersion || controller.signal.aborted) return
+    if (!res.ok) throw new Error()
+    if (detail) metadata.value = { ...output, ...detail }
+    const blob = await res.blob()
+    if (version !== loadVersion || controller.signal.aborted) return
+    url.value = URL.createObjectURL(blob)
+    urlIsObjectUrl = true
+  } catch (e: any) {
+    if (e?.name === 'AbortError') return
+  } finally {
+    if (version === loadVersion) loading.value = false
+  }
+}
 function clearMultiUrls(){Object.values(multiUrls.value).forEach(URL.revokeObjectURL);multiUrls.value={}}
 async function loadMultiUrls(){
   if(!props.open||imageOutputs.value.length<2)return
@@ -126,7 +179,7 @@ watch(() => [props.open,props.output?.id],([open])=>{
   if(open){activeOutput.value=props.output;viewMode.value='single';compareLeftId.value=imageOutputs.value[0]?.id??null;compareRightId.value=imageOutputs.value[1]?.id??imageOutputs.value[0]?.id??null}
   else{activeOutput.value=null;clearMultiUrls();multiLoading.value=false}
 },{immediate:true})
-watch(() => [props.open,activeOutput.value?.id], () => { if(!props.open){if(url.value)URL.revokeObjectURL(url.value);url.value='';loading.value=false;return} void load() })
+watch(() => [props.open,activeOutput.value?.id], () => { if(!props.open){loadVersion++;loadController?.abort();loadController=null;revokeCurrentUrl();loading.value=false;return} void load() })
 function zoom(delta:number,cx?:number,cy?:number){
   const old=scale.value
   scale.value=Math.min(8,Math.max(.25,scale.value+delta))
@@ -214,16 +267,18 @@ async function doTrim(){
   }catch(e:any){trimNotice.value=`剪辑失败：${e?.response?.data?.detail||e?.message||''}`}
   finally{trimProcessing.value=false;setTimeout(()=>{trimNotice.value=''},4000)}
 }
-onUnmounted(()=>{if(url.value)URL.revokeObjectURL(url.value);clearMultiUrls()})
+onUnmounted(()=>{loadController?.abort();revokeCurrentUrl();clearMultiUrls();window.removeEventListener('keydown', onKeydown)})
 
-/** ESC 关闭 */
+/** ESC 关闭（仅在弹窗打开时挂载全局监听，避免画布多节点场景下积累上百个空闲监听器） */
 function onKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape' && props.open) emit('close')
   if(props.open&&viewMode.value==='single'&&imageOutputs.value.length>1&&e.key==='ArrowLeft'){e.preventDefault();stepImage(-1)}
   if(props.open&&viewMode.value==='single'&&imageOutputs.value.length>1&&e.key==='ArrowRight'){e.preventDefault();stepImage(1)}
 }
-onMounted(() => window.addEventListener('keydown', onKeydown))
-onUnmounted(() => window.removeEventListener('keydown', onKeydown))
+watch(() => props.open, (isOpen) => {
+  if (isOpen) window.addEventListener('keydown', onKeydown)
+  else window.removeEventListener('keydown', onKeydown)
+}, { immediate: true })
 </script>
 
 <template>
@@ -285,7 +340,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
         </div>
         <!-- 视频 -->
         <div v-else-if="isVideo" class="video-wrapper">
-          <video ref="videoEl" :src="url" controls autoplay playsinline class="mv-video" @timeupdate="onVideoTimeUpdate" @loadedmetadata="onVideoLoaded" />
+          <video ref="videoEl" :src="url" controls autoplay playsinline preload="metadata" class="mv-video" @timeupdate="onVideoTimeUpdate" @loadedmetadata="onVideoLoaded" />
           <div class="video-frame-controls">
             <div class="seek-bar">
               <span class="time-label">{{ fmtTime(videoTime) }}</span>
@@ -337,7 +392,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
         </div>
       </div>
     </div>
-    <ImageEditor :open="editorOpen" :resource="editorResource" @close="editorOpen=false" />
+    <ImageEditor v-if="editorOpen" :open="editorOpen" :resource="editorResource" @close="editorOpen=false" />
   </Teleport>
 </template>
 

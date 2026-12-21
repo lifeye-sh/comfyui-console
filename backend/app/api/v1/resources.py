@@ -3,13 +3,14 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
 from fastapi.responses import FileResponse
 
-from app.core.deps import CurrentUser, DBSession
+from app.core.deps import CurrentUser, DBSession, MediaUser
 from app.models import Batch, GenerationType, Resource, Task, TaskResource
 from app.services import resource_resize_jobs, resource_service
 from app.storage.local_fs import get_storage
+from app.storage.range_response import build_range_file_response, build_static_file_response
 from app.schemas.schemas import ResourceOut, ResourcePatchIn
 from pydantic import BaseModel
 
@@ -271,7 +272,7 @@ def _can_read_resource(db: DBSession, r: Resource | None, user) -> bool:
 
 
 @router.get("/{rid}/file")
-def get_file(rid: int, user: CurrentUser, db: DBSession):
+def get_file(rid: int, request: Request, user: MediaUser, db: DBSession):
     r = resource_service.get(db, rid)
     # 允许访问软删除资源（回收站预览）及全站共享资产库引用的资源
     if not _can_read_resource(db, r, user):
@@ -280,15 +281,20 @@ def get_file(rid: int, user: CurrentUser, db: DBSession):
     storage = get_storage()
     if not storage.exists(r.storage_key):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "资源文件不存在")
-    return FileResponse(
+    return build_range_file_response(
         storage.abs_path(r.storage_key),
+        request,
+        storage_root=getattr(storage, "root", None),
         media_type=r.mime,
-        headers={"Cache-Control": "private, max-age=3600"},
+        headers={
+            "Cache-Control": "private, max-age=3600",
+            "Referrer-Policy": "no-referrer",
+        },
     )
 
 
 @router.get("/{rid}/thumb")
-def get_thumb(rid: int, user: CurrentUser, db: DBSession):
+def get_thumb(rid: int, user: MediaUser, db: DBSession):
     r = resource_service.get(db, rid)
     # 允许访问软删除资源（回收站预览）及全站共享资产库引用的资源
     if not _can_read_resource(db, r, user):
@@ -297,15 +303,19 @@ def get_thumb(rid: int, user: CurrentUser, db: DBSession):
     if not resource_service.ensure_thumbnail(db, r):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "缩略图不存在")
     storage = get_storage()
-    return FileResponse(
+    return build_static_file_response(
         storage.abs_path(r.thumb_key),
+        storage_root=getattr(storage, "root", None),
         media_type="image/jpeg",
-        headers={"Cache-Control": "private, max-age=86400"},
+        headers={
+            "Cache-Control": "private, max-age=86400",
+            "Referrer-Policy": "no-referrer",
+        },
     )
 
 
 @router.get("/{rid}/grid")
-def get_grid_thumb(rid: int, user: CurrentUser, db: DBSession):
+def get_grid_thumb(rid: int, user: MediaUser, db: DBSession):
     """列表网格专用小缩略图（384px）：比 /thumb（≤1024px）小 ~5 倍，列表页批量加载用。"""
     r = resource_service.get(db, rid)
     if not _can_read_resource(db, r, user):
@@ -316,15 +326,23 @@ def get_grid_thumb(rid: int, user: CurrentUser, db: DBSession):
     storage = get_storage()
     if not resource_service.ensure_grid_thumbnail(db, r):
         # 派生失败时降级回 HD thumb
-        return FileResponse(
+        return build_static_file_response(
             storage.abs_path(r.thumb_key),
+            storage_root=getattr(storage, "root", None),
             media_type="image/jpeg",
-            headers={"Cache-Control": "private, max-age=86400"},
+            headers={
+                "Cache-Control": "private, max-age=86400",
+                "Referrer-Policy": "no-referrer",
+            },
         )
-    return FileResponse(
+    return build_static_file_response(
         storage.abs_path(resource_service.grid_thumb_storage_key(r.storage_key)),
+        storage_root=getattr(storage, "root", None),
         media_type="image/jpeg",
-        headers={"Cache-Control": "private, max-age=86400"},
+        headers={
+            "Cache-Control": "private, max-age=86400",
+            "Referrer-Policy": "no-referrer",
+        },
     )
 
 
@@ -477,21 +495,22 @@ def extract_frames(
         raise HTTPException(status.HTTP_403_FORBIDDEN, "无权访问")
     if r.media_type != "video":
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "仅支持视频抽帧")
-    import asyncio, hashlib, io, os, subprocess as sp, tempfile
-    # 下载到临时文件
-    data = get_storage().read(r.storage_key)
-    tmp_in = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4")
-    tmp_in.write(data)
-    tmp_in.close()
+    import hashlib, os, shutil, subprocess as sp, tempfile
+    storage = get_storage()
+    if not storage.exists(r.storage_key):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "视频源文件不存在")
+    in_path = storage.abs_path(r.storage_key)
+    source_id, source_filename = r.id, r.filename
+    user_id = user.id
+    # 归还数据库连接池后再执行耗时 FFmpeg 抽帧
+    db.rollback()
     tmp_dir = tempfile.mkdtemp()
     try:
         tlist = []
         if interval > 0:
-            # 按间隔抽帧
-            # 获取时长
             probe = sp.run(
-                ["ffprobe", "-v", "quiet", "-show_entries", "format=duration", "-of", "csv=p=0", tmp_in.name],
-                capture_output=True, text=True
+                ["ffprobe", "-v", "quiet", "-show_entries", "format=duration", "-of", "csv=p=0", in_path],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
             )
             duration = float(probe.stdout.strip() or "0")
             t = 0.0
@@ -503,42 +522,53 @@ def extract_frames(
         else:
             tlist = [1.0]
 
-        results: list[ResourceOut] = []
+        extracted: list[tuple[int, float, bytes, str, str]] = []
         for i, t in enumerate(tlist):
             out_file = os.path.join(tmp_dir, f"frame_{i:04d}.jpg")
             sp.run(
-                (["ffmpeg", "-y", "-sseof", str(t), "-i", tmp_in.name, "-frames:v", "1", "-q:v", "2", out_file] if t < 0 else ["ffmpeg", "-y", "-ss", str(t), "-i", tmp_in.name, "-frames:v", "1", "-q:v", "2", out_file]),
-                capture_output=True
+                (
+                    ["ffmpeg", "-y", "-sseof", str(t), "-i", in_path, "-frames:v", "1", "-q:v", "2", out_file]
+                    if t < 0
+                    else ["ffmpeg", "-y", "-ss", str(t), "-i", in_path, "-frames:v", "1", "-q:v", "2", out_file]
+                ),
+                capture_output=True,
+                timeout=60,
             )
             if not os.path.exists(out_file):
                 continue
-            frame_data = open(out_file, "rb").read()
+            with open(out_file, "rb") as fh:
+                frame_data = fh.read()
             sha = hashlib.sha256(frame_data).hexdigest()
             key = f"resources/frames/{sha[:16]}/frame_{i:04d}.jpg"
-            get_storage().save_bytes(frame_data, key)
-            from app.models import Resource as R, TaskResource
-            from app.services.resource_folder_service import ensure_upload_folder
+            storage.save_bytes(frame_data, key)
+            extracted.append((i, t, frame_data, sha, key))
+
+        from app.models import Resource as R
+        from app.services.resource_folder_service import ensure_upload_folder
+        upload_folder_id = ensure_upload_folder(db, user_id).id if extracted else None
+        results: list[ResourceOut] = []
+        for i, t, frame_data, sha, key in extracted:
             frame_r = R(
-                owner_id=user.id,
-                folder_id=ensure_upload_folder(db, user.id).id,
+                owner_id=user_id,
+                folder_id=upload_folder_id,
                 media_type="image",
                 direction="output",
-                filename=f"{r.filename}_frame_{i:04d}.jpg",
+                filename=f"{source_filename}_frame_{i:04d}.jpg",
                 mime="image/jpeg",
                 size=len(frame_data),
                 sha256=sha,
                 storage_key=key,
                 visibility="private",
-                meta={"source_video": r.id, "timestamp": t},
+                meta={"source_video": source_id, "timestamp": t},
             )
             db.add(frame_r)
             db.flush()
             results.append(ResourceOut.model_validate(frame_r))
         db.commit()
         return results
+    except sp.TimeoutExpired as exc:
+        raise HTTPException(status.HTTP_504_GATEWAY_TIMEOUT, "视频抽帧超时") from exc
     finally:
-        os.unlink(tmp_in.name)
-        import shutil
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
@@ -552,7 +582,7 @@ class VideoTrimIn(BaseModel):
 @router.post("/{rid}/trim", response_model=ResourceOut)
 def trim_video(rid: int, body: VideoTrimIn, user: CurrentUser, db: DBSession) -> ResourceOut:
     """剪辑视频：截取 [start, end] 时间段，保存为新视频素材。"""
-    import asyncio, hashlib, io, os, subprocess as sp, tempfile
+    import hashlib, os, subprocess as sp, tempfile
     r = resource_service.get(db, rid)
     if not r or r.deleted_at:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "资源不存在")
@@ -560,39 +590,50 @@ def trim_video(rid: int, body: VideoTrimIn, user: CurrentUser, db: DBSession) ->
         raise HTTPException(status.HTTP_403_FORBIDDEN, "无权访问")
     if r.media_type != "video":
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "仅支持视频剪辑")
-    data = get_storage().read(r.storage_key)
-    tmp_in = tempfile.NamedTemporaryFile(delete=False, suffix=os.path.splitext(r.filename)[1] or ".mp4")
-    tmp_in.write(data); tmp_in.close()
-    tmp_out = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4"); tmp_out.close()
+    storage = get_storage()
+    if not storage.exists(r.storage_key):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "视频源文件不存在")
+    in_path = storage.abs_path(r.storage_key)
+    source_id, source_filename = r.id, r.filename
+    user_id = user.id
+    # 归还数据库连接池后再执行耗时 FFmpeg 剪辑
+    db.rollback()
+    tmp_out = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4")
+    tmp_out.close()
     try:
-        cmd = ["ffmpeg", "-y", "-i", tmp_in.name]
+        cmd = ["ffmpeg", "-y", "-i", in_path]
         if body.start > 0:
             cmd += ["-ss", str(body.start)]
         if body.end > 0:
             cmd += ["-to", str(body.end)]
         cmd += ["-c", "copy", tmp_out.name]
-        sp.run(cmd, capture_output=True)
+        sp.run(cmd, capture_output=True, timeout=300)
         if not os.path.exists(tmp_out.name) or os.path.getsize(tmp_out.name) == 0:
             # -c copy 可能失败，回退到重编码
-            cmd = ["ffmpeg", "-y", "-i", tmp_in.name]
+            cmd = ["ffmpeg", "-y", "-i", in_path]
             if body.start > 0:
                 cmd += ["-ss", str(body.start)]
             if body.end > 0:
                 cmd += ["-to", str(body.end)]
             cmd += ["-c:v", "libx264", "-c:a", "aac", "-preset", "fast", tmp_out.name]
-            sp.run(cmd, capture_output=True)
+            sp.run(cmd, capture_output=True, timeout=300)
         if not os.path.exists(tmp_out.name) or os.path.getsize(tmp_out.name) == 0:
             raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "视频剪辑失败")
-        out_data = open(tmp_out.name, "rb").read()
-        sha = hashlib.sha256(out_data).hexdigest()
-        stem = os.path.splitext(r.filename)[0]
+        hasher = hashlib.sha256()
+        with open(tmp_out.name, "rb") as fh:
+            while chunk := fh.read(1024 * 1024):
+                hasher.update(chunk)
+        sha = hasher.hexdigest()
+        out_size = os.path.getsize(tmp_out.name)
+        stem = os.path.splitext(source_filename)[0]
         safe_name = f"{stem}_trim_{body.start:.1f}-{body.end:.1f}.mp4".replace("/", "_")
         key = f"resources/{datetime.now(timezone.utc):%Y-%m}/{sha[:16]}/{safe_name}"
-        get_storage().save_bytes(out_data, key)
+        with open(tmp_out.name, "rb") as fh:
+            storage.save_file(fh, key)
         # 探测元数据
         probe = sp.run(
             ["ffprobe", "-v", "quiet", "-show_entries", "format=duration", "-of", "csv=p=0", tmp_out.name],
-            capture_output=True, text=True,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
         )
         duration = float(probe.stdout.strip() or "0")
         # 生成缩略图
@@ -600,30 +641,35 @@ def trim_video(rid: int, body: VideoTrimIn, user: CurrentUser, db: DBSession) ->
         try:
             thumb_data = resource_service.build_video_thumbnail(tmp_out.name)
             thumb_key = resource_service.thumbnail_storage_key(key)
-            get_storage().save_bytes(thumb_data, thumb_key)
+            storage.save_bytes(thumb_data, thumb_key)
         except Exception:
             pass
         from app.models import Resource as R
         from app.services.resource_folder_service import ensure_upload_folder
         new_r = R(
-            owner_id=user.id,
-            folder_id=ensure_upload_folder(db, user.id).id,
+            owner_id=user_id,
+            folder_id=ensure_upload_folder(db, user_id).id,
             media_type="video",
             direction="output",
             filename=safe_name,
             mime="video/mp4",
-            size=len(out_data),
+            size=out_size,
             sha256=sha,
             storage_key=key,
             thumb_key=thumb_key,
             duration=int(duration) if duration else None,
             visibility="private",
-            meta={"source_video": r.id, "trim_start": body.start, "trim_end": body.end},
+            meta={"source_video": source_id, "trim_start": body.start, "trim_end": body.end},
         )
-        db.add(new_r); db.commit(); db.refresh(new_r)
+        db.add(new_r)
+        db.commit()
+        db.refresh(new_r)
         return ResourceOut.model_validate(new_r)
+    except sp.TimeoutExpired as exc:
+        raise HTTPException(status.HTTP_504_GATEWAY_TIMEOUT, "视频剪辑超时") from exc
     finally:
-        os.unlink(tmp_in.name); os.unlink(tmp_out.name)
+        if os.path.exists(tmp_out.name):
+            os.unlink(tmp_out.name)
 
 
 # ---- 视频合并 ----
@@ -635,81 +681,94 @@ class VideoMergeIn(BaseModel):
 @router.post("/merge", response_model=ResourceOut)
 def merge_videos(body: VideoMergeIn, user: CurrentUser, db: DBSession) -> ResourceOut:
     """合并多个视频：按顺序拼接，保存为新视频素材。"""
-    import asyncio, hashlib, io, os, subprocess as sp, tempfile
+    import hashlib, os, shutil, subprocess as sp, tempfile
+    from pathlib import Path
     if len(body.resource_ids) < 2:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "至少需要 2 个视频")
-    resources = []
+    storage = get_storage()
+    source_specs: list[tuple[int, str]] = []
     for rid in body.resource_ids:
         r = resource_service.get(db, rid)
         if not r or r.deleted_at:
             raise HTTPException(status.HTTP_404_NOT_FOUND, f"资源 #{rid} 不存在")
         if r.media_type != "video":
             raise HTTPException(status.HTTP_400_BAD_REQUEST, f"资源 #{rid} 不是视频")
-        resources.append(r)
+        if not storage.exists(r.storage_key):
+            raise HTTPException(status.HTTP_404_NOT_FOUND, f"资源 #{rid} 文件不存在")
+        source_specs.append((r.id, storage.abs_path(r.storage_key)))
+    user_id = user.id
+    # 归还数据库连接池后再执行耗时 FFmpeg 拼接
+    db.rollback()
     tmp_dir = tempfile.mkdtemp()
-    tmp_out = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4"); tmp_out.close()
+    tmp_out = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4")
+    tmp_out.close()
     try:
-        # 下载所有视频并生成 concat 列表
+        # 直接引用本地源路径写入 concat 列表，避免大视频反复进内存与全量临时拷贝
         list_file = os.path.join(tmp_dir, "list.txt")
-        with open(list_file, "w") as f:
-            for i, r in enumerate(resources):
-                tmp_in = os.path.join(tmp_dir, f"input_{i:02d}.mp4")
-                data = get_storage().read(r.storage_key)
-                with open(tmp_in, "wb") as vf:
-                    vf.write(data)
-                f.write(f"file '{tmp_in}'\n")
+        with open(list_file, "w", encoding="utf-8") as f:
+            for _rid, src_path in source_specs:
+                escaped = Path(src_path).as_posix().replace("'", "'\\''")
+                f.write(f"file '{escaped}'\n")
         # 尝试 concat demuxer（同编码格式时快速）
         sp.run(
             ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_file, "-c", "copy", tmp_out.name],
-            capture_output=True,
+            capture_output=True, timeout=600,
         )
         if not os.path.exists(tmp_out.name) or os.path.getsize(tmp_out.name) == 0:
             # 回退到重编码
             sp.run(
                 ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_file,
                  "-c:v", "libx264", "-c:a", "aac", "-preset", "fast", tmp_out.name],
-                capture_output=True,
+                capture_output=True, timeout=600,
             )
         if not os.path.exists(tmp_out.name) or os.path.getsize(tmp_out.name) == 0:
             raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "视频合并失败")
-        out_data = open(tmp_out.name, "rb").read()
-        sha = hashlib.sha256(out_data).hexdigest()
+        hasher = hashlib.sha256()
+        with open(tmp_out.name, "rb") as fh:
+            while chunk := fh.read(1024 * 1024):
+                hasher.update(chunk)
+        sha = hasher.hexdigest()
+        out_size = os.path.getsize(tmp_out.name)
         safe_name = f"merged_{sha[:8]}.mp4"
         key = f"resources/{datetime.now(timezone.utc):%Y-%m}/{sha[:16]}/{safe_name}"
-        get_storage().save_bytes(out_data, key)
+        with open(tmp_out.name, "rb") as fh:
+            storage.save_file(fh, key)
         probe = sp.run(
             ["ffprobe", "-v", "quiet", "-show_entries", "format=duration", "-of", "csv=p=0", tmp_out.name],
-            capture_output=True, text=True,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
         )
         duration = float(probe.stdout.strip() or "0")
         thumb_key = None
         try:
             thumb_data = resource_service.build_video_thumbnail(tmp_out.name)
             thumb_key = resource_service.thumbnail_storage_key(key)
-            get_storage().save_bytes(thumb_data, thumb_key)
+            storage.save_bytes(thumb_data, thumb_key)
         except Exception:
             pass
         from app.models import Resource as R
         from app.services.resource_folder_service import ensure_upload_folder
         new_r = R(
-            owner_id=user.id,
-            folder_id=ensure_upload_folder(db, user.id).id,
+            owner_id=user_id,
+            folder_id=ensure_upload_folder(db, user_id).id,
             media_type="video",
             direction="output",
             filename=safe_name,
             mime="video/mp4",
-            size=len(out_data),
+            size=out_size,
             sha256=sha,
             storage_key=key,
             thumb_key=thumb_key,
             duration=int(duration) if duration else None,
             visibility="private",
-            meta={"merged_from": [r.id for r in resources]},
+            meta={"merged_from": [rid for rid, _ in source_specs]},
         )
-        db.add(new_r); db.commit(); db.refresh(new_r)
+        db.add(new_r)
+        db.commit()
+        db.refresh(new_r)
         return ResourceOut.model_validate(new_r)
+    except sp.TimeoutExpired as exc:
+        raise HTTPException(status.HTTP_504_GATEWAY_TIMEOUT, "视频合并超时") from exc
     finally:
-        import shutil
         shutil.rmtree(tmp_dir, ignore_errors=True)
         if os.path.exists(tmp_out.name):
             os.unlink(tmp_out.name)

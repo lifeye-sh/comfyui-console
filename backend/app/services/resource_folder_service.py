@@ -22,9 +22,12 @@ def _find_system(db: Session, owner_id: int, system_key: str) -> ResourceFolder 
 def ensure_unorganized_folder(db: Session, owner_id: int) -> ResourceFolder:
     folder = _find_system(db, owner_id, "task_results") or _find_system(db, owner_id, "unorganized")
     if folder:
-        folder.name = "任务结果"
-        folder.folder_type = "task_results"
-        folder.system_key = "task_results"
+        if folder.name != "任务结果":
+            folder.name = "任务结果"
+        if folder.folder_type != "task_results":
+            folder.folder_type = "task_results"
+        if folder.system_key != "task_results":
+            folder.system_key = "task_results"
         return folder
     folder = ResourceFolder(owner_id=owner_id, name="任务结果", folder_type="task_results", system_key="task_results")
     db.add(folder)

@@ -32,7 +32,7 @@ function stableLink(e: Connection | VisibleEdge, nodes: Map<string, string>): Li
 }
 
 function key(link: Link) {
-  return JSON.stringify([link.source, link.sourceHandle, link.target, link.targetHandle])
+  return `${link.source}\0${link.sourceHandle}\0${link.target}\0${link.targetHandle}`
 }
 
 // Persist only document fields, never Vue Flow's DOM, selection or drag state.

@@ -716,6 +716,10 @@ export const batchApi = {
   get: (id: number) => http.get(`/batches/${id}`).then((r) => r.data),
   rows: (id: number) => http.get(`/batches/${id}/rows`).then((r) => r.data),
   status: (id: number) => http.get(`/batches/${id}/status`).then((r) => r.data),
+  statuses: (ids: number[]) =>
+    ids.length
+      ? http.get('/batches/statuses', { params: { ids: ids.join(',') } }).then((r) => r.data)
+      : Promise.resolve({}),
   submit: (id: number) => http.post(`/batches/${id}/submit`).then((r) => r.data),
   cancel: (id: number) => http.post(`/batches/${id}/cancel`).then((r) => r.data),
   retryFailed: (id: number) => http.post(`/batches/${id}/retry-failed`).then((r) => r.data),
@@ -795,6 +799,12 @@ export const freeCanvasApi = {
     http.get(`free-canvas/boards/${boardId}`, { baseURL: '/api/v2' }).then((r) => r.data),
   patchBoard: (boardId: number, body: { title?: string; viewport?: unknown; lock_version?: number }) =>
     http.patch(`free-canvas/boards/${boardId}`, body, { baseURL: '/api/v2' }).then((r) => r.data),
+  patchViewport: (boardId: number, viewport: unknown) =>
+    http.patch(`free-canvas/boards/${boardId}/viewport`, { viewport }, { baseURL: '/api/v2' }).then((r) => r.data) as Promise<{
+      id: number
+      viewport: unknown
+      lock_version: number
+    }>,
   deleteBoard: (boardId: number) =>
     http.delete(`free-canvas/boards/${boardId}`, { baseURL: '/api/v2' }).then((r) => r.data),
   delta: (boardId: number, body: {
@@ -1084,6 +1094,11 @@ export const resourceApi = {
   /** 列表网格小图（384px，体积 ~1/5）：任务列表/素材库批量加载用 */
   gridThumbUrl: (id: number) => `/api/v1/resources/${id}/grid`,
   fileUrl: (id: number) => `/api/v1/resources/${id}/file`,
+  /** 流式媒体直链（附带 token，供 <video>/<audio> 原生 HTTP Range 206 边下边播） */
+  streamUrl: (id: number) => {
+    const token = getAccessToken()
+    return token ? `/api/v1/resources/${id}/file?token=${encodeURIComponent(token)}` : `/api/v1/resources/${id}/file`
+  },
   /** 认证媒体 URL（fetch 生成 blob 用）；thumb 同理需要 token 的场景 */
   fileFetchUrl: (id: number) => `/api/v1/resources/${id}/file`,
   generationInfo: (id: number) => http.get(`/resources/${id}/generation-info`).then((r) => r.data),

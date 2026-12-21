@@ -1,33 +1,24 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
-import { getAccessToken } from '@/api/client'
 import { resourceApi } from '@/api/modules'
 import GlassCard from '@/v2/components/GlassCard.vue'
 import MediaViewer from '@/v2/components/MediaViewer.vue'
 import StatusBadge from '@/v2/components/StatusBadge.vue'
 import V2Button from '@/v2/components/V2Button.vue'
 import { formatSize, mediaLabel, type ResourceItem } from './model'
+import { useResourceThumbs } from './useResourceThumbs'
 import type { TaskOutput } from '@/v2/features/tasks/model'
 
 const items = ref<ResourceItem[]>([])
 const loading = ref(false)
 const purging = ref(false)
 const preview = ref<TaskOutput | null>(null)
-const thumbs = ref<Record<number, string>>({})
-
-async function loadThumbs(list: ResourceItem[]) {
-  for (const item of list) {
-    if (thumbs.value[item.id] || item.media_type === 'audio') continue
-    try {
-      const r = await fetch(resourceApi.thumbUrl(item.id), { headers: { Authorization: `Bearer ${getAccessToken() || ''}` } })
-      if (r.ok) thumbs.value[item.id] = URL.createObjectURL(await r.blob())
-    } catch { /* ignore */ }
-  }
-}
+const { thumbs, load: loadThumbs, clear: clearThumbs } = useResourceThumbs()
 
 async function load() {
   loading.value = true
   try {
+    clearThumbs()
     items.value = await resourceApi.recycle()
     void loadThumbs(items.value)
   } finally { loading.value = false }
@@ -35,6 +26,7 @@ async function load() {
 
 async function restore(item: ResourceItem) {
   await resourceApi.restore(item.id)
+  if (thumbs.value[item.id]) { URL.revokeObjectURL(thumbs.value[item.id]); delete thumbs.value[item.id] }
   items.value = items.value.filter(v => v.id !== item.id)
 }
 
@@ -116,7 +108,7 @@ onMounted(load)
       </GlassCard>
       <p v-if="!items.length && !loading" class="empty">回收站为空</p>
     </div>
-    <MediaViewer :open="!!preview" :output="preview" @close="preview = null" />
+    <MediaViewer v-if="preview" :open="!!preview" :output="preview" @close="preview = null" />
   </div>
 </template>
 

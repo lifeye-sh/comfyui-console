@@ -16,6 +16,7 @@ import PromptWriter from './PromptWriter.vue'
 import TakeReview from './TakeReview.vue'
 import AutoSizeButton from './AutoSizeButton.vue'
 import { useNodeSize } from './useNodeSize'
+import { getImageProvidersCached } from './canvasNodeCache'
 import { CANVAS_API_KEY, type CanvasNodeData } from './context'
 import GlobalAssetMentionPicker from './global-assets/GlobalAssetMentionPicker.vue'
 import {
@@ -74,7 +75,7 @@ watch(isGemini, async active => {
   providerError.value = ''
   providers.value = []
   try {
-    providers.value = (await imageProviderApi.list()).filter(p => p.enabled)
+    providers.value = await getImageProvidersCached()
     if (!providers.value.length) providerError.value = '请先启用图片服务商'
   } catch { providerError.value = '服务商加载失败，请重新选择工具' }
 }, { immediate: true })
@@ -85,12 +86,24 @@ function switchProvider(e: Event) {
   telaReady.value = false
   const mode = (e.target as HTMLSelectElement).value
   if (mode === 'comfyui' || mode === 'gemini_image') api.updatePayload(props.id, { execution_provider: mode })
-  else api.updatePayload(props.id, { execution_provider: 'tela', tela: {
-    ...payload.value.tela, mode, checkpoint: 'auto', reverse: false, lora: 'auto', lora_strength: 1,
-    megapixels: ['t2i', 'ref_image', 'image_inpaint'].includes(mode) ? '4mp' : '0.5',
-    swap_engine: mode === 'viggle_edit' ? 'viggle_edit' : 'ref2va',
-  } })
-
+  else {
+    const prev = (payload.value.tela || {}) as Record<string, any>
+    const prevIsImage = ['t2i', 'ref_image', 'image_inpaint'].includes(String(prev.mode || ''))
+    const isImage = ['t2i', 'ref_image', 'image_inpaint'].includes(mode)
+    const keepAspect = Boolean(prev.mode) && prevIsImage === isImage && Boolean(prev.aspect)
+    api.updatePayload(props.id, { execution_provider: 'tela', tela: {
+      ...prev,
+      mode,
+      checkpoint: 'auto',
+      reverse: false,
+      lora: 'auto',
+      lora_strength: 1,
+      aspect: keepAspect ? prev.aspect : (isImage ? '16:9' : '9:16'),
+      megapixels: isImage ? '4mp' : '0.98',
+      ...(!isImage ? { seconds: prev.seconds ?? 15 } : {}),
+      swap_engine: mode === 'viggle_edit' ? 'viggle_edit' : 'ref2va',
+    } })
+  }
 }
 const wfVersionId = computed(() => isTela.value || isGemini.value ? null : payload.value.workflow_version_id ?? null)
 const wfId = computed(() => payload.value.workflow_id ?? null)
@@ -376,6 +389,7 @@ async function applyMentionSelections(selections: MentionSelection[]) {
         </label>
       </div>
       <GlobalAssetMentionPicker
+        v-if="mentionOpen && !api.readOnly"
         :open="mentionOpen && !api.readOnly"
         :assets="api.globalAssets"
         :canvas-media="mentionCanvasMedia"

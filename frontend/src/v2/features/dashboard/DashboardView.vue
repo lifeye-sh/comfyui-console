@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { RouterLink, useRouter } from 'vue-router'
 import { dashboardApi } from '@/api/modules'
 import { connectWs, onWsEvent } from '@/ws/client'
 import GlassCard from '@/v2/components/GlassCard.vue'
@@ -12,14 +12,15 @@ import { formatDate, statusMeta, type DashboardSummary } from '@/v2/features/tas
 const router=useRouter();const loading=ref(false);const summary=ref<DashboardSummary|null>(null);let off:(()=>void)|null=null;let timer:ReturnType<typeof setTimeout>|null=null
 const empty:DashboardSummary={generated_at:'',tasks:{total:0,today:0,active:0,success:0,failed:0,success_rate:0,status_counts:{}},nodes:{total:0,online:0,capacity:0,items:[]},resources:{total:0,image:0,video:0,audio:0},workflows:{total:0,generation_types:0,configured_types:0},trend:[],recent_tasks:[]}
 const data=computed(()=>summary.value||empty);const max=computed(()=>Math.max(1,...data.value.trend.map(v=>v.total)))
-async function load(){loading.value=true;try{summary.value=await dashboardApi.summary()}finally{loading.value=false}}
-function schedule(){if(timer)clearTimeout(timer);timer=setTimeout(()=>void load(),500)}
+let pendingReload=false
+async function load(){if(loading.value){pendingReload=true;return}loading.value=true;try{summary.value=await dashboardApi.summary()}finally{loading.value=false;if(pendingReload){pendingReload=false;void load()}}}
+function schedule(event?:any){if(event?.type==='task.progress')return;if(timer)clearTimeout(timer);timer=setTimeout(()=>void load(),800)}
 onMounted(async()=>{await load();connectWs();off=onWsEvent(schedule)});onUnmounted(()=>{off?.();if(timer)clearTimeout(timer)})
 </script>
 <template><div class="v2-page"><div class="v2-page-heading hero"><div><StatusBadge tone="success">实时数据</StatusBadge><h1>系统概览</h1><p>任务调度、计算节点和数字资产的运行视图</p></div><div class="hero-actions"><small>更新于 {{ formatDate(data.generated_at) }}</small><V2Button :disabled="loading" @click="load">{{ loading?'刷新中…':'刷新数据' }}</V2Button></div></div>
 <nav class="media-collections" aria-label="媒体工作区">
-<a href="/v2/assets"><img src="/editorial/camera.jpg" alt="摄影相机"/><div><strong>素材库</strong><span>浏览图片、视频与音频</span></div><StudioIcon name="chevron"/></a>
-<a href="/v2/tasks"><img src="/editorial/cinema.jpg" alt="影院放映空间"/><div><strong>制作任务</strong><span>查看进度与交付文件</span></div><StudioIcon name="chevron"/></a>
+<RouterLink to="/v2/assets"><img src="/editorial/camera.jpg" alt="摄影相机"/><div><strong>素材库</strong><span>浏览图片、视频与音频</span></div><StudioIcon name="chevron"/></RouterLink>
+<RouterLink to="/v2/tasks"><img src="/editorial/cinema.jpg" alt="影院放映空间"/><div><strong>制作任务</strong><span>查看进度与交付文件</span></div><StudioIcon name="chevron"/></RouterLink>
 <a href="/gallery/" target="_blank" rel="noopener"><img src="/editorial/gallery.jpg" alt="角色图库界面"/><div><strong>角色图库</strong><span>查找人物、服装与姿势参考</span></div><StudioIcon name="chevron"/></a>
 </nav><div class="metric-grid"><GlassCard interactive @click="router.push('/v2/tasks')"><span>今日任务</span><strong>{{ data.tasks.today }}</strong><small>累计 {{ data.tasks.total }} 项</small></GlassCard><GlassCard interactive @click="router.push('/v2/tasks')"><span>正在处理</span><strong>{{ data.tasks.active }}</strong><small>成功率 {{ data.tasks.success_rate }}%</small></GlassCard><GlassCard interactive><span>在线节点</span><strong>{{ data.nodes.online }}/{{ data.nodes.total }}</strong><small>并发容量 {{ data.nodes.capacity }}</small></GlassCard><GlassCard interactive @click="router.push('/v2/assets')"><span>素材资产</span><strong>{{ data.resources.total }}</strong><small>图 {{ data.resources.image }} · 视频 {{ data.resources.video }} · 音频 {{ data.resources.audio }}</small></GlassCard></div>
 <div class="main-grid"><GlassPanel title="近 7 日任务趋势" :description="`今日成功率 ${data.tasks.success_rate}%`"><div class="trend"><div v-for="item in data.trend" :key="item.date" class="trend-col"><b>{{ item.total }}</b><div class="bar"><i class="success" :style="{height:`${item.success/max*150}px`}"/><i class="failed" :style="{height:`${item.failed/max*150}px`}"/><i :style="{height:`${Math.max(3,(item.total-item.success-item.failed)/max*150)}px`}"/></div><small>{{ item.date.slice(5) }}</small></div></div></GlassPanel><GlassPanel title="计算节点" :description="`${data.nodes.online} 个节点在线`"><div class="nodes"><div v-for="node in data.nodes.items" :key="node.id"><StatusBadge :tone="node.status==='online'?'success':'neutral'">{{ node.status==='online'?'在线':'离线' }}</StatusBadge><span><b>{{ node.name }}</b><small>并发 {{ node.max_concurrent }} · {{ formatDate(node.last_seen_at) }}</small></span></div><p v-if="!data.nodes.items.length">尚未配置节点</p></div></GlassPanel></div>

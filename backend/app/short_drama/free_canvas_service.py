@@ -229,6 +229,26 @@ def patch_board(
     return board
 
 
+def update_viewport(db: Session, owner_id: int, board_id: int, viewport: dict[str, Any]) -> dict[str, Any]:
+    """轻量保存画布视口：仅更新 viewport 单列，不重载全量节点/边、不抬升 lock_version。"""
+    row = (
+        db.query(FreeCanvasBoard.id, FreeCanvasBoard.project_id, FreeCanvasBoard.lock_version)
+        .filter(FreeCanvasBoard.id == board_id)
+        .first()
+    )
+    if not row:
+        raise BoardNotFoundError("画布不存在")
+    _owned_project(db, owner_id, row.project_id)
+    db.execute(
+        update(FreeCanvasBoard)
+        .where(FreeCanvasBoard.id == board_id)
+        .values(viewport=viewport)
+        .execution_options(synchronize_session=False)
+    )
+    db.commit()
+    return {"id": row.id, "viewport": viewport, "lock_version": row.lock_version}
+
+
 def delete_board(db: Session, owner_id: int, board_id: int) -> None:
     board = _load_board(db, owner_id, board_id)
     db.delete(board)
@@ -315,7 +335,11 @@ def apply_delta(
     }
     # Negative IDs name new nodes within this delta (including their edge endpoints).
     temporary_ids: dict[int, int] = {}
-    label_ids = set(db.scalars(select(FreeCanvasLabel.id).where(FreeCanvasLabel.project_id == board.project_id)).all())
+    project_labels = {
+        row.id: row
+        for row in db.scalars(select(FreeCanvasLabel).where(FreeCanvasLabel.project_id == board.project_id)).all()
+    }
+    label_ids = set(project_labels)
     removed_at = datetime.now(timezone.utc).replace(tzinfo=None)
     deferred: set[int] = set()
 
@@ -371,7 +395,7 @@ def apply_delta(
                 raise ValidationError(f"标签不存在：{unknown}")
             if unknown:
                 requested_labels = [lid for lid in requested_labels if lid in label_ids]
-            node.labels = db.query(FreeCanvasLabel).filter(FreeCanvasLabel.id.in_(requested_labels)).all() if requested_labels else []
+            node.labels = [project_labels[lid] for lid in dict.fromkeys(requested_labels) if lid in project_labels] if requested_labels else []
 
         for node_id in remove_node_ids:
             node_id = temporary_ids.get(node_id, node_id)

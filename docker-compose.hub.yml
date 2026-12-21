@@ -50,6 +50,7 @@ services:
     environment:
       - COMFY_CONSOLE_DATABASE_URL=postgresql+psycopg://comfy:comfy@db:5432/comfyui_console
       - COMFY_CONSOLE_STORAGE_PATH=./data/resources
+      - COMFY_CONSOLE_ACCEL_REDIRECT_PREFIX=/internal-media
       - COMFY_CONSOLE_UPDATER_URL=http://updater:9100
       - COMFY_CONSOLE_UPDATER_TOKEN=${COMFY_UPDATER_TOKEN:-comfy-updater-token-change-me}
     depends_on:
@@ -61,6 +62,8 @@ services:
     image: ${COMFY_FRONTEND_IMAGE:-cloners/comfyui-console-frontend}:${COMFY_VERSION:-latest}
     ports:
       - "80:80"
+    volumes:
+      - ./backend/data/resources:/srv/media/resources:ro
     depends_on:
       - backend
       - pose-gallery

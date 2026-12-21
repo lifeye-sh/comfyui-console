@@ -8,6 +8,23 @@ V2 媒体工作台使用石墨灰界面、统一线性 SVG 图标，以及摄影
 
 **本机入口**　[媒体工作台](http://localhost/v2) · [自由画布](http://localhost/v2/canvas) · [角色合成台](http://localhost/gallery/studio) · [图库任务中心](http://localhost/v2/tasks?source=gallery) · [Docker 部署](#快速部署docker-compose)
 
+## v0.5.1 · 全栈性能优化、流式视频零拷贝直出与体验升级（2026-12-21）
+
+- **视频流式播放与 Nginx 零拷贝直出**：
+  - 媒体读取接口（`/api/v1/resources/{id}/file`、`/s/{token}/file`）支持 HTTP `Range` (`206 Partial Content`) 分块流式输出与查询参数令牌鉴权（带 `Referrer-Policy: no-referrer`）；媒体预览器、自由画布视频节点、选帧弹窗与时间轴合成播放器全面改用原生流式地址，彻底消除整段视频读入浏览器内存导致的播放卡顿与首帧等待。
+  - Docker Compose（`docker-compose.yml` 与 `docker-compose.hub.yml`）新增 Nginx `X-Accel-Redirect` 零拷贝媒体直出（`/internal-media/` + `sendfile`）、Gzip 压缩、`/assets/` 长期强缓存、上游 `keepalive` 与 WebSocket 3600s 长连接 + 30s 前端心跳保活。
+- **数据库复合索引与后端高并发防阻塞**：
+  - 新增数据库迁移 `0046_perf_composite_indexes`，为素材库、任务队列、批次、工作流版本、自由画布、时间轴渲染、全局资产及补偿查询补齐 17 个核心复合索引；PostgreSQL 连接池扩至 `20+30`（SQLite 启用 WAL 模式）。
+  - Tela/Gemini 任务调度、时间轴 FFmpeg 渲染、文档解析、AI 助手 SSE（有界线程池 + 提前释放路由 DB 连接）、节点探测、工作流测试与任务再检查全面改为短连接会话并将磁盘/缩略图/ffprobe 卸载至线程池；消除生成菜单、系统概览、批次状态汇总（新增 `GET /api/v1/batches/statuses`）、任务输出与共享资产权限校验（15s 内存集合缓存）的 N+1 及全表扫描。
+  - 视频抽帧、剪辑、合并接口改为本地路径零拷贝直传 FFmpeg 与流式哈希写盘，并补齐 subprocess 超时控制与 Windows 下 `ffprobe` 中文路径 UTF-8 解码兼容。
+- **前端任务详情、自由画布、时间轴与构建优化**：
+  - 任务详情抽屉秒开（即时回显 + 5 分钟选项缓存 + 并行请求 + 异步缩略图），移除不透明面板/卡片的大面积 GPU `backdrop-filter` 重绘与冗余 `task.progress` WebSocket 刷新风暴；批量弹窗按 `v-if` 懒挂载。
+  - 自由画布新增轻量视口保存接口（`PATCH /api/v2/free-canvas/boards/{id}/viewport`，不重传整板、不抬升 `lock_version` 防 409 冲突）；画布列表/抽屉/剪辑条切换 384px 缩略图（体积缩小 ~5 倍）并加入活跃引用计数防裂图、视频封面绝不回退整段视频、灯箱关闭释放 4K 原图、全局资产库按需加载；时间轴播放头切至 60fps `translate3d`、`shallowRef` 撤销栈与 450ms 滑块合并。
+  - Vite 新增三方 Vendor 分包（`vendor-vue`、`vendor-vueflow`、`vendor-naive`），主入口缩减至 ~33 KB gzip；资源库“加载更多”不再取消前页缩略图，回收站与画廊改并发 384px 缩略图加载，AI 助手 Markdown 渲染加缓存与 rAF 滚动节流。
+- **Tela 默认参数与 Iris 助手快捷入口**：
+  - Tela 视频任务默认参数升级为 **15 秒 / 9:16 竖屏 / 0.98 MP**（图片保持 `16:9 / 4mp`），覆盖后端校验、素材库批量提交与自由画布桌面/移动端节点。
+  - V2 桌面端与移动端顶部标题栏新增 **Iris 助手** 快捷开关按钮，并与助手面板开关及运行脉冲状态实时联动。
+
 ## v0.5.0 · Tela MCP、全站 AI 写词辅助、剪辑台与移动端全面升级（2026-12-20）
 
 - **全站独立 AI 提示词写词辅助**：将 AI 看图写词/扩写能力独立为通用模块（`/api/v2/prompt-assist/*`），接入独立生成页、自由画布（桌面/移动端）、素材库单/批量弹窗、角色场景库 AI 生图与提示词库；支持「手动预览写词」与「☑ 自动 AI 写词」双模式（后端异步逐条看图写词、双记录保留原始草稿与 AI 最终词、写词失败快速中止不浪费算力）；视频提示词支持输出格式风格选择：**`H3`（默认）/ `Seedance` / `WAN` / 通用电影视频**。
@@ -73,7 +90,7 @@ V2 媒体工作台使用石墨灰界面、统一线性 SVG 图标，以及摄影
 - 后端调度器在独立线程运行，登录和普通 API 请求不会被排队任务阻塞；管理员可在 V2“运行监控”查看心跳、节点与在途任务。
 - V2 默认仍由构建变量控制，部署时可选择只发布 V1、开放 V2，或按比例灰度开放。
 
-当前数据库迁移版本为 `0045_tela_mcp`。新增 Tela Studio MCP 工作站管理、全站独立 AI 提示词写词辅助（支持 H3/Seedance/WAN 视频风格与自动看图写词）、自由画布多轨剪辑台叠加层与移动端全屏剪辑工作台、素材库异步批量缩放与右键菜单，以及系统在线升级能力。
+当前数据库迁移版本为 `0046_perf_composite_indexes`。v0.5.1 在 v0.5.0（Tela Studio MCP、全站 AI 提示词写词辅助、自由画布多轨剪辑台叠加层与移动端工作台、在线升级）的基础上，完成了全栈性能优化、HTTP Range 206 流式播放、Nginx `X-Accel-Redirect` 零拷贝媒体直出、17 个核心复合索引补齐与 Iris 顶栏快捷入口升级。
 
 ## 使用 AI 角色图库
 
@@ -219,6 +236,7 @@ alembic upgrade head
 - `0043_free_canvas_timelines`：自由画布多轨视频剪辑时间轴与异步成片导出记录。
 - `0044_global_assets`：全站共享角色/场景/道具资产库及多变体版本表。
 - `0045_tela_mcp`：管理员可配置的 Tela Studio MCP 工作站连接表。
+- `0046_perf_composite_indexes`：补齐素材库、任务队列、批次、工作流版本、自由画布、时间轴渲染与全局资产的 17 个核心性能复合索引。
 
 禁止只替换代码而跳过迁移，否则会出现 `no such column` 或 `no such table`。
 
@@ -376,7 +394,7 @@ docker compose logs -f frontend pose-gallery
 健康检查预期返回：
 
 ```json
-{"status":"ok","app":"comfyui-console","version":"0.5.0"}
+{"status":"ok","app":"comfyui-console","version":"0.5.1"}
 ```
 
 ### 6. 停止或重启
@@ -415,7 +433,7 @@ docker compose exec -T backend alembic current
 docker compose ps
 ```
 
-v0.5.0 对应迁移 `0045_tela_mcp`。访问 `http://localhost:8000/health` 核对版本为 `0.5.0`，再登录 `http://localhost/v2` 检查素材库、自由画布剪辑台、Tela MCP 与 AI 提示词写词辅助。角色图库有代码更新时，可另外构建并更新 `pose-gallery` 服务。
+v0.5.1 对应迁移 `0046_perf_composite_indexes`。本次更新在 `docker-compose.yml` 与 `docker-compose.hub.yml` 中为 `frontend` 新增了只读素材卷挂载（`./backend/data/resources:/srv/media/resources:ro`）以启用 Nginx `X-Accel-Redirect` 零拷贝媒体直出，因此需重建并更新 `backend` 与 `frontend` 两个容器。访问 `http://localhost:8000/health` 核对版本为 `0.5.1`，再登录 `http://localhost/v2` 检查任务详情、视频流式播放、素材库、自由画布与 Tela MCP。角色图库有代码更新时，可另外构建并更新 `pose-gallery` 服务。
 
 数据库备份包含业务数据，应放在仓库外的受控位置。恢复时使用 PostgreSQL 逻辑备份及对应的素材备份。`0042` 的降级脚本会清理已删除的节点与连线记录，回退前需要评估这些历史数据。
 
@@ -603,7 +621,7 @@ Windows PowerShell 使用 `Copy-Item .env.example .env.local`。生产回退时�
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `COMFY_CONSOLE_APP_NAME` | `comfyui-console` | 应用名称 |
-| `COMFY_CONSOLE_VERSION` | `0.5.0` | API 显示版本 |
+| `COMFY_CONSOLE_VERSION` | `0.5.1` | API 显示版本 |
 | `COMFY_CONSOLE_DEBUG` | `true` | 调试模式，生产应设为 `false` |
 | `COMFY_CONSOLE_SHORT_DRAMA_ENABLED` | `true` | V2.1 短剧模块运行开关；关闭后状态接口会通知前端回退 |
 | `COMFY_CONSOLE_STORY_WORKER_POLL_SECONDS` | `1` | 独立 Story Worker 的队列轮询间隔（秒） |
@@ -611,6 +629,7 @@ Windows PowerShell 使用 `Copy-Item .env.example .env.local`。生产回退时�
 | `COMFY_CONSOLE_STORY_WORKER_MAX_RETRIES` | `2` | Worker 中断后的自动恢复次数上限 |
 | `COMFY_CONSOLE_DATABASE_URL` | `sqlite:///./data/app.db` | SQLAlchemy 数据库地址 |
 | `COMFY_CONSOLE_STORAGE_PATH` | `./data/resources` | 素材存储目录 |
+| `COMFY_CONSOLE_ACCEL_REDIRECT_PREFIX` | 空（Docker 为 `/internal-media`） | 可选 Nginx `X-Accel-Redirect` 内部路径前缀，启用后由 Nginx 零拷贝直出媒体 |
 | `COMFY_CONSOLE_SECRET_KEY` | 开发默认值 | JWT 签名密钥，生产必须修改 |
 | `COMFY_CONSOLE_ALGORITHM` | `HS256` | JWT 算法 |
 | `COMFY_CONSOLE_ACCESS_TOKEN_EXPIRE_MINUTES` | `43200` | 登录访问令牌有效期，默认 30 天 |

@@ -21,6 +21,7 @@ import {
 interface MediaEntry {
   url: string
   kind: 'video' | 'image' | 'audio'
+  isBlobUrl: boolean
   imageEl?: HTMLImageElement
   width?: number
   height?: number
@@ -320,20 +321,21 @@ export class TimelineCompositor {
 
     const req = (async () => {
       try {
-        const blob = await fetchAuthenticatedBlob(resourceApi.fileUrl(resourceId))
-        if (this.disposed) return null
-        const url = URL.createObjectURL(blob)
-        const entry: MediaEntry = { url, kind }
-        if (kind === 'image') {
+        let entry: MediaEntry
+        if (kind === 'video' || kind === 'audio') {
+          // 视频与音频直接走同源带 token 的 HTTP Range (206) 流式地址，不再整段拉进浏览器内存 Blob
+          entry = { url: resourceApi.streamUrl(resourceId), kind, isBlobUrl: false }
+        } else {
+          const blob = await fetchAuthenticatedBlob(resourceApi.fileUrl(resourceId))
+          if (this.disposed) return null
+          const url = URL.createObjectURL(blob)
           const img = new Image()
           await new Promise<void>((resolve, reject) => {
             img.onload = () => resolve()
             img.onerror = () => reject(new Error('Image decode error'))
             img.src = url
           })
-          entry.imageEl = img
-          entry.width = img.naturalWidth
-          entry.height = img.naturalHeight
+          entry = { url, kind, isBlobUrl: true, imageEl: img, width: img.naturalWidth, height: img.naturalHeight }
         }
         this.mediaCache.set(resourceId, entry)
         if (this.mediaCache.size > MAX_MEDIA_CACHE) {
@@ -341,7 +343,7 @@ export class TimelineCompositor {
           if (oldestKey !== undefined && oldestKey !== resourceId) {
             const old = this.mediaCache.get(oldestKey)
             this.mediaCache.delete(oldestKey)
-            if (old) URL.revokeObjectURL(old.url)
+            if (old?.isBlobUrl) URL.revokeObjectURL(old.url)
           }
         }
         return entry
@@ -803,8 +805,10 @@ export class TimelineCompositor {
 
       const blockPx = Math.max(4, Math.round((Number(ov.intensity ?? 18) || 18) * scale))
       if (ov.mosaic_mode === 'blur') {
-        work.width = rw
-        work.height = rh
+        if (work.width !== rw || work.height !== rh) {
+          work.width = rw
+          work.height = rh
+        }
         wCtx.save()
         wCtx.clearRect(0, 0, rw, rh)
         wCtx.filter = `blur(${Math.max(2, Math.round(blockPx * 0.65))}px)`
@@ -820,8 +824,10 @@ export class TimelineCompositor {
       } else {
         const dw = Math.max(2, Math.round(rw / blockPx))
         const dh = Math.max(2, Math.round(rh / blockPx))
-        work.width = dw
-        work.height = dh
+        if (work.width !== dw || work.height !== dh) {
+          work.width = dw
+          work.height = dh
+        }
         wCtx.save()
         wCtx.imageSmoothingEnabled = true
         wCtx.clearRect(0, 0, dw, dh)
@@ -1053,7 +1059,7 @@ export class TimelineCompositor {
     }
     this.audioElements.clear()
     for (const entry of this.mediaCache.values()) {
-      URL.revokeObjectURL(entry.url)
+      if (entry.isBlobUrl) URL.revokeObjectURL(entry.url)
     }
     this.mediaCache.clear()
   }

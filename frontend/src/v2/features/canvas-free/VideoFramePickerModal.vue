@@ -69,21 +69,9 @@ watch(
     if (!isOpen || !rid) return
     mode.value = props.initialMode || 'tail'
     timeMs.value = Math.max(0, Math.round(props.initialTimeMs || 0))
-    loadingVideo.value = true
-    const ctrl = new AbortController()
-    activeController = ctrl
-    try {
-      const blob = await fetchAuthenticatedBlob(resourceApi.fileUrl(Number(rid)), ctrl.signal)
-      if (ctrl.signal.aborted) return
-      ownedUrl = URL.createObjectURL(blob)
-      videoUrl.value = ownedUrl
-    } catch (e: any) {
-      if (!ctrl.signal.aborted) {
-        videoError.value = e?.message || '视频预览加载失败'
-      }
-    } finally {
-      if (!ctrl.signal.aborted) loadingVideo.value = false
-    }
+    loadingVideo.value = false
+    // 走原生 HTTP Range (206) 流式播放，避免把整段视频下载成内存 Blob
+    videoUrl.value = resourceApi.streamUrl(Number(rid))
   },
   { immediate: true },
 )

@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import type { GlobalAssetItem, GlobalAssetVariant } from '@/api/modules'
 import { assetKindIcon, assetKindLabel } from './useGlobalAssetStore'
-import { getThumbObjectUrlCached } from '../canvasResourceCache'
+import { getGridThumbObjectUrlCached } from '../canvasResourceCache'
 import type { MentionCanvasMediaItem, MentionSelection } from './mentionPrompt'
 
 export type { MentionCanvasMediaItem, MentionSelection }
@@ -58,7 +58,7 @@ async function ensureCanvasMediaThumbs() {
   await Promise.all(
     missing.map(async (rid) => {
       try {
-        resolved[rid] = await getThumbObjectUrlCached(rid)
+        resolved[rid] = await getGridThumbObjectUrlCached(rid)
       } catch {
         // 缩略图加载失败时展示默认图标
       }
@@ -77,6 +77,7 @@ watch(
     selectedOrder.value = []
     void ensureCanvasMediaThumbs()
   },
+  { immediate: true },
 )
 
 watch(

@@ -130,8 +130,17 @@ test('compatibleComfyWorkflows and findPrimaryMediaParameter pick workflows cont
 })
 
 test('buildTelaTaskParamsList creates valid payloads for image and video Tela modes', () => {
+  const defaultVideo = helper.defaultTelaOptions('i2v')
+  assert.equal(defaultVideo.aspect, '9:16')
+  assert.equal(defaultVideo.megapixels, '0.98')
+  assert.equal(defaultVideo.seconds, 15)
+
+  const defaultImage = helper.defaultTelaOptions('ref_image')
+  assert.equal(defaultImage.aspect, '16:9')
+  assert.equal(defaultImage.megapixels, '4mp')
+
   // 1) Batch i2v with 2 candidates
-  const i2vOpts = { ...helper.defaultTelaOptions('i2v'), station: 3, prompt: 'slow zoom', seed: 100, candidates: 2 }
+  const i2vOpts = { ...defaultVideo, station: 3, prompt: 'slow zoom', seed: 100, candidates: 2 }
   const i2v = helper.buildTelaTaskParamsList('i2v', [11, 12], 'image', i2vOpts)
   assert.equal(i2v.error, '')
   assert.equal(i2v.rows.length, 4)

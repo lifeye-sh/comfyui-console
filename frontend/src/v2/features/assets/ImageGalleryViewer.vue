@@ -66,9 +66,9 @@ async function loadThumbs(){
     while(cursor<props.images.length&&request===thumbRequest&&props.open){
       const item=props.images[cursor++]
       try{
-        const url=await fetchObjectUrl(resourceApi.thumbUrl(item.id))
+        const url=await fetchObjectUrl(resourceApi.gridThumbUrl(item.id))
         if(request!==thumbRequest||!props.open){URL.revokeObjectURL(url);return}
-        thumbUrls.value={...thumbUrls.value,[item.id]:url}
+        thumbUrls.value[item.id]=url
       }catch{}
     }
   }
@@ -125,8 +125,13 @@ function onPointerDown(event:PointerEvent){
   imageFrame.value?.setPointerCapture(event.pointerId)
   revealControls()
 }
+let lastRevealAt=0
 function onPointerMove(event:PointerEvent){
-  revealControls()
+  const now=performance.now()
+  if(!controlsVisible.value||now-lastRevealAt>300){
+    lastRevealAt=now
+    revealControls()
+  }
   if(!dragging.value)return
   panX.value=dragOrigin.panX+event.clientX-dragOrigin.x
   panY.value=dragOrigin.panY+event.clientY-dragOrigin.y

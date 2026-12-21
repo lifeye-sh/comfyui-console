@@ -51,8 +51,9 @@ const pictures = computed<PromptAssistImageRef[]>(() => {
 
 const videosCount = computed(() => (mode.value === 'multiref' ? refs.value.filter((p) => p.media_type === 'video').length : 0))
 const audiosCount = computed(() => (mode.value === 'multiref' ? refs.value.filter((p) => p.media_type === 'audio').length : 0))
-const seconds = computed(() => Number(options.value.seconds ?? props.payload.params?.duration ?? 5))
-const aspect = computed(() => String(options.value.aspect || (executionProvider.value === 'tela' ? '16:9' : '')))
+const isTelaImage = computed(() => executionProvider.value === 'tela' && ['t2i', 'ref_image', 'image_inpaint'].includes(mode.value))
+const seconds = computed(() => Number(options.value.seconds ?? (executionProvider.value === 'tela' ? 15 : props.payload.params?.duration ?? 5)))
+const aspect = computed(() => String(options.value.aspect || (executionProvider.value === 'tela' ? (isTelaImage.value ? '16:9' : '9:16') : '')))
 </script>
 
 <template>

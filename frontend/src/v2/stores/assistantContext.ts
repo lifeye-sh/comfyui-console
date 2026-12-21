@@ -33,6 +33,12 @@ export const useAssistantContextStore = defineStore('assistantContext', () => {
   const canvasSnapshot = ref<CanvasWorkspaceSnapshot | null>(null)
   /** 自由画布右侧停靠栏是否展开 */
   const canvasDockOpen = ref(false)
+  /** 助手对话面板是否打开（供顶部标题工具栏高亮同步） */
+  const panelOpen = ref(false)
+  /** 助手运行状态（idle / thinking / acting / attention） */
+  const orbState = ref<'idle' | 'thinking' | 'acting' | 'attention'>('idle')
+  /** 顶部工具栏切换信号 */
+  const toggleSignal = ref(0)
   /** 请求展开助手面板（如画布节点点击「加到小映附件」时触发） */
   const requestOpen = ref(false)
   /** 共享附件列表（支持素材库、粘贴图片、自由画布图片/视频节点一键加入） */
@@ -122,13 +128,26 @@ export const useAssistantContextStore = defineStore('assistantContext', () => {
     return ctx
   }
 
+  function toggleAssistant(): void {
+    toggleSignal.value += 1
+  }
+
+  function openAssistant(): void {
+    requestOpen.value = true
+  }
+
   return {
     selectedResourceIds,
     activeTaskId,
     canvasSnapshot,
     canvasDockOpen,
+    panelOpen,
+    orbState,
+    toggleSignal,
     requestOpen,
     attachedResources,
+    toggleAssistant,
+    openAssistant,
     setSelectedResources,
     setActiveTask,
     setCanvasSnapshot,

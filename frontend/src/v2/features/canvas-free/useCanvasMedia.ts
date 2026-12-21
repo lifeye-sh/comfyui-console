@@ -5,6 +5,8 @@ import {
   getResourceMetaCached,
   getThumbObjectUrlCached,
   invalidateResourceCache,
+  releaseThumbUrl,
+  retainThumbUrl,
 } from './canvasResourceCache'
 
 const activeVideoToken = ref<symbol | null>(null)
@@ -23,6 +25,8 @@ export function useCanvasMedia(resourceId: Ref<number | null>) {
   let fullLoaded = false
   let ownedFullImageUrl = ''
   let ownedMediaUrl = ''
+  let retainedThumbId: number | null = null
+  let cachedThumbUrl = ''
 
   const videoActive = computed(() => activeVideoToken.value === instanceToken)
 
@@ -45,9 +49,18 @@ export function useCanvasMedia(resourceId: Ref<number | null>) {
     fullLoaded = false
   }
 
+  function releaseRetainedThumb() {
+    if (retainedThumbId != null) {
+      releaseThumbUrl(retainedThumbId)
+      retainedThumbId = null
+    }
+    cachedThumbUrl = ''
+  }
+
   function clearUrls() {
     clearOwnedMedia()
     clearOwnedImage()
+    releaseRetainedThumb()
     thumb.value = ''
   }
 
@@ -64,9 +77,14 @@ export function useCanvasMedia(resourceId: Ref<number | null>) {
     const request = new AbortController()
     controller = request
     if (videoActive.value) activeVideoToken.value = null
-    clearUrls()
+    if (full) {
+      clearOwnedMedia()
+      clearOwnedImage()
+    } else {
+      clearUrls()
+    }
     error.value = ''
-    mediaType.value = ''
+    if (!full) mediaType.value = ''
     loading.value = id != null
     if (id == null) return
 
@@ -80,6 +98,9 @@ export function useCanvasMedia(resourceId: Ref<number | null>) {
         if (!full) {
           const cachedThumb = await getThumbObjectUrlCached(id)
           if (current !== generation || request.signal.aborted) return
+          retainThumbUrl(id)
+          retainedThumbId = id
+          cachedThumbUrl = cachedThumb
           thumb.value = cachedThumb
         } else {
           const blob = await fetchAuthenticatedBlob(resourceApi.fileUrl(id), request.signal)
@@ -90,17 +111,18 @@ export function useCanvasMedia(resourceId: Ref<number | null>) {
         }
       } else if (mediaType.value === 'video') {
         try {
-          const posterUrl = await getThumbObjectUrlCached(id)
+          // 视频封面绝不回退下载整段视频原文件
+          const posterUrl = await getThumbObjectUrlCached(id, { fallbackToFile: false })
           if (current !== generation || request.signal.aborted) return
+          retainThumbUrl(id)
+          retainedThumbId = id
+          cachedThumbUrl = posterUrl
           thumb.value = posterUrl
         } catch {
           // 视频若无可用封面，仍允许用户点击播放按需加载视频流
         }
       } else {
-        const blob = await fetchAuthenticatedBlob(resourceApi.fileUrl(id), request.signal)
-        if (current !== generation || request.signal.aborted) return
-        ownedMediaUrl = URL.createObjectURL(blob)
-        mediaUrl.value = ownedMediaUrl
+        mediaUrl.value = resourceApi.streamUrl(id)
       }
     } catch (cause: any) {
       if (current !== generation || request.signal.aborted) return
@@ -120,36 +142,10 @@ export function useCanvasMedia(resourceId: Ref<number | null>) {
     const id = resourceId.value
     if (id == null || mediaType.value !== 'video') return
     activeVideoToken.value = instanceToken
-    if (mediaUrl.value || videoLoading.value) return
-
-    const currentGen = generation
-    videoController?.abort()
-    const request = new AbortController()
-    videoController = request
-    videoLoading.value = true
+    if (mediaUrl.value) return
+    // 直接走原生 HTTP Range (206) 流式播放，避免把整段视频下载成内存 Blob
     error.value = ''
-    try {
-      const blob = await fetchAuthenticatedBlob(resourceApi.fileUrl(id), request.signal)
-      if (currentGen !== generation || request.signal.aborted || !videoActive.value) return
-      clearOwnedMedia()
-      ownedMediaUrl = URL.createObjectURL(blob)
-      mediaUrl.value = ownedMediaUrl
-    } catch (cause: any) {
-      if (currentGen !== generation || request.signal.aborted) return
-      const status = cause?.response?.status ?? cause?.status
-      error.value =
-        status === 404
-          ? '素材或文件不存在，请重选素材'
-          : status === 401 || status === 403
-            ? '素材访问授权失效，请重新登录'
-            : '视频加载失败，请重试'
-      if (videoActive.value) activeVideoToken.value = null
-    } finally {
-      if (videoController === request) {
-        videoController = null
-        videoLoading.value = false
-      }
-    }
+    mediaUrl.value = resourceApi.streamUrl(id)
   }
 
   function deactivateVideo() {
@@ -165,6 +161,16 @@ export function useCanvasMedia(resourceId: Ref<number | null>) {
 
   function ensureFullImage() {
     if (mediaType.value === 'image' && !fullLoaded && !loading.value) return load(true)
+  }
+
+  function releaseFullImage() {
+    if (!ownedFullImageUrl) return
+    clearOwnedImage()
+    if (cachedThumbUrl) {
+      thumb.value = cachedThumbUrl
+    } else if (resourceId.value != null && mediaType.value === 'image') {
+      void load(false)
+    }
   }
 
   function onMediaError() {
@@ -194,6 +200,7 @@ export function useCanvasMedia(resourceId: Ref<number | null>) {
     broken: computed(() => Boolean(error.value)),
     retryMedia,
     ensureFullImage,
+    releaseFullImage,
     activateVideo,
     deactivateVideo,
     onMediaError,

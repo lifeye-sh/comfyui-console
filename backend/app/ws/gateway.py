@@ -7,6 +7,8 @@
 """
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 from typing import Any
 
@@ -50,25 +52,33 @@ class ConnectionManager:
         conn = self.active.get(ws)
         return conn["user_id"] if conn else None
 
+    async def _send_with_timeout(self, ws: WebSocket, msg: dict[str, Any]) -> None:
+        try:
+            await asyncio.wait_for(ws.send_json(msg), timeout=3.0)
+        except Exception:  # noqa: BLE001
+            self.disconnect(ws)
+
     async def broadcast(self, msg: dict[str, Any], owner_id: int | None = None) -> None:
-        """owner_id 存在时只推送给该用户的连接；否则广播（系统级兼容）。"""
-        for ws, conn in list(self.active.items()):
-            if owner_id is not None and conn["user_id"] != owner_id:
-                continue
-            try:
-                await ws.send_json(msg)
-            except Exception:  # noqa: BLE001
-                self.disconnect(ws)
+        """owner_id 存在时只推送给该用户的连接；否则广播（系统级兼容）。并发发送避免单慢连接拖死全局。"""
+        targets = [
+            ws
+            for ws, conn in list(self.active.items())
+            if owner_id is None or conn["user_id"] == owner_id
+        ]
+        if not targets:
+            return
+        await asyncio.gather(*(self._send_with_timeout(ws, msg) for ws in targets), return_exceptions=True)
 
     async def send_to_project(self, project_id: int, owner_id: int, msg: dict[str, Any]) -> None:
         """导演事件定向推送：仅发给 owner 的、且订阅了该 project 的连接。"""
-        for ws, conn in list(self.active.items()):
-            if conn["user_id"] != owner_id or project_id not in conn["projects"]:
-                continue
-            try:
-                await ws.send_json(msg)
-            except Exception:  # noqa: BLE001
-                self.disconnect(ws)
+        targets = [
+            ws
+            for ws, conn in list(self.active.items())
+            if conn["user_id"] == owner_id and project_id in conn["projects"]
+        ]
+        if not targets:
+            return
+        await asyncio.gather(*(self._send_with_timeout(ws, msg) for ws in targets), return_exceptions=True)
 
 
 manager = ConnectionManager()
@@ -97,6 +107,17 @@ async def _on_director_event(payload: dict[str, Any]) -> None:
             "payload": payload["payload"],
         },
     )
+
+
+def _lookup_active_user_id(username: str) -> int | None:
+    db_session = SessionLocal()
+    try:
+        user = db_session.query(User.id, User.status).filter(User.username == username).first()
+        if not user or user.status != "active":
+            return None
+        return int(user.id)
+    finally:
+        db_session.close()
 
 
 def _project_owned_by(project_id: int, user_id: int) -> bool:
@@ -156,33 +177,30 @@ def init_ws(app: FastAPI) -> None:
         if not username:
             await ws.close(code=4401)
             return
-        # sub 是用户名，查库拿 user_id
-        db_session = SessionLocal()
-        try:
-            user = db_session.query(User).filter(User.username == username).first()
-        finally:
-            db_session.close()
-        if not user:
+        # sub 是用户名，在线程池查库拿 user_id，不阻塞主事件循环
+        user_id = await asyncio.to_thread(_lookup_active_user_id, username)
+        if user_id is None:
             await ws.close(code=4401)
             return
-        await manager.connect(ws, user.id)
+        await manager.connect(ws, user_id)
         try:
             while True:
                 raw = await ws.receive_text()
-                # 客户端控制消息：订阅/退订项目频道
+                # 客户端控制消息：心跳 / 订阅 / 退订项目频道
                 try:
-                    import json
-
                     msg = json.loads(raw)
                 except Exception:  # noqa: BLE001
                     continue
                 msg_type = msg.get("type")
+                if msg_type == "ping":
+                    await ws.send_json({"type": "pong"})
+                    continue
                 project_id = msg.get("project_id")
                 if not isinstance(project_id, int):
                     continue
                 if msg_type == "subscribe":
                     # 归属校验：只能订阅自己的项目
-                    if _project_owned_by(project_id, user_id):
+                    if await asyncio.to_thread(_project_owned_by, project_id, user_id):
                         manager.subscribe_project(ws, project_id)
                         await ws.send_json({"type": "director.subscribed", "project_id": project_id})
                     else:

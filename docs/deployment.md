@@ -65,7 +65,8 @@ cd backend && pytest
   ```bash
   docker compose -f docker-compose.hub.yml up -d
   ```
-- 升级前建议先备份 PostgreSQL 数据库与 `backend/data/resources/`，并在升级后执行 `docker compose run --rm --no-deps backend alembic upgrade head` 确保迁移至最新版本（v0.5.0 对应 `0045_tela_mcp`）。
+- 升级前建议先备份 PostgreSQL 数据库与 `backend/data/resources/`，并在升级后执行 `docker compose run --rm --no-deps backend alembic upgrade head` 确保迁移至最新版本（v0.5.1 对应 `0046_perf_composite_indexes`）。
+- v0.5.1+ 默认通过 `frontend` 只读挂载 `./backend/data/resources:/srv/media/resources:ro` 与后端 `COMFY_CONSOLE_ACCEL_REDIRECT_PREFIX=/internal-media` 开启 Nginx `X-Accel-Redirect` 零拷贝视频/缩略图直出；若手动维护独立 `docker-compose.yml`，升级时请同步这两项配置以获得最佳媒体加载与拖动体验（未配置时自动回落后端 Range 206 流式输出）。
 
 ### ComfyUI 节点配置
 启动后在「节点管理」页面添加 ComfyUI 节点：

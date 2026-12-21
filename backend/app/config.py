@@ -60,6 +60,8 @@ class Settings(BaseSettings):
 
     # 资源存储
     storage_path: str = str(BACKEND_DIR / "data" / "resources")
+    # 可选 Nginx X-Accel-Redirect 内部路径前缀（如 "/internal-media"）；留空则由后端直接流式返回。
+    accel_redirect_prefix: str = ""
 
     @field_validator("database_url", mode="before")
     @classmethod

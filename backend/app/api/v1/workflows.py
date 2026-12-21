@@ -459,7 +459,7 @@ async def test_version(
     if not node_id:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "缺少 node_id")
     try:
-        return await workflow_service.test_execute(db, version_id, int(node_id), params, user.id)
+        return await workflow_service.test_execute(db, version_id, int(node_id), params, user.id, release_db=True)
     except ValueError as e:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
     except Exception as e:  # noqa: BLE001

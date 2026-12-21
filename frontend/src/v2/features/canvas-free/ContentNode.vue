@@ -33,7 +33,7 @@ const isOutput = computed(() => source.value === 'run_output')
 const SOURCE_LABEL: Record<string, string> = { uploads: '上传', library: '素材库', run_output: '产物' }
 
 const { mediaType, mediaUrl, thumb, mediaLoading, videoLoading, videoActive, mediaError, broken,
-  retryMedia: reloadMedia, ensureFullImage, activateVideo, deactivateVideo, onMediaError } = useCanvasMedia(resourceId)
+  retryMedia: reloadMedia, ensureFullImage, releaseFullImage, activateVideo, deactivateVideo, onMediaError } = useCanvasMedia(resourceId)
 const isImage = computed(() => mediaType.value === 'image')
 const isVideo = computed(() => mediaType.value === 'video')
 const isAudio = computed(() => mediaType.value === 'audio')
@@ -77,6 +77,9 @@ function openPreview() {
   else void ensureFullImage()
   previewOpen.value = true
 }
+watch(previewOpen, (open) => {
+  if (!open && isImage.value) releaseFullImage()
+})
 
 /* ── 媒体内缩放/平移（m04506-①）：滚轮缩放 + 左键拖移；双击仍开预览灯箱 ── */
 const zoom = ref(1)
@@ -372,8 +375,8 @@ async function handleRemove() {
     <Handle id="in" type="target" :position="Position.Left" />
     <Handle id="out" type="source" :position="Position.Right" />
   </div>
-  <ImageEditor :open="showImageEditor" :resource="editorResource" @close="showImageEditor = false" @saved="onEditedSaved" />
-  <MediaViewer :open="showMediaViewer" :output="viewerOutput" :outputs="[]" @close="showMediaViewer = false" />
+  <ImageEditor v-if="showImageEditor" :open="showImageEditor" :resource="editorResource" @close="showImageEditor = false" @saved="onEditedSaved" />
+  <MediaViewer v-if="showMediaViewer" :open="showMediaViewer" :output="viewerOutput" :outputs="[]" @close="showMediaViewer = false" />
 </template>
 
 <style scoped>

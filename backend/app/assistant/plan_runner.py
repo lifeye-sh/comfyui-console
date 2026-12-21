@@ -356,6 +356,8 @@ def _exec_wait(db: Session, run: AssistantPlanRun, row: AssistantPlanStep, args:
         remaining = _POLL_INTERVAL_SECONDS
         while remaining > 0:
             slice_sec = min(2.0, float(remaining))
+            # 睡眠前结束只读事务归还数据库连接池，避免长达 15~30 分钟的 idle in transaction
+            db.rollback()
             time.sleep(slice_sec)
             remaining -= slice_sec
             db.expire_all()

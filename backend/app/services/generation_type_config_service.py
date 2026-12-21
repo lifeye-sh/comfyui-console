@@ -76,14 +76,27 @@ def _merged_workflow_parameters(version: WorkflowVersion, legacy_parameters: lis
     return merged
 
 
-def build_runtime_workflows(db: Session, generation_type: GenerationType, config: dict[str, Any]) -> list[dict]:
+def build_runtime_workflows(
+    db: Session,
+    generation_type: GenerationType,
+    config: dict[str, Any],
+    *,
+    prefetched_workflows: dict[int, Workflow] | None = None,
+    prefetched_versions: dict[int, WorkflowVersion] | None = None,
+    prefetched_workflows_by_type: dict[int, list[Workflow]] | None = None,
+) -> list[dict]:
     """Return pinned, bound workflow versions with their independent forms."""
+    from sqlalchemy.orm import defer
+
     bindings = config.get("workflow_bindings") if isinstance(config, dict) else []
     bindings = bindings if isinstance(bindings, list) else []
     if not bindings:
-        workflows = db.query(Workflow).filter_by(
-            generation_type_id=generation_type.id, status="active"
-        ).order_by(Workflow.id).all()
+        if prefetched_workflows_by_type is not None:
+            workflows = prefetched_workflows_by_type.get(generation_type.id, [])
+        else:
+            workflows = db.query(Workflow).filter_by(
+                generation_type_id=generation_type.id, status="active"
+            ).order_by(Workflow.id).all()
         bindings = [{
             "workflow_id": item.id,
             "workflow_version_id": item.current_version_id,
@@ -91,12 +104,35 @@ def build_runtime_workflows(db: Session, generation_type: GenerationType, config
         } for item in workflows if item.current_version_id]
     legacy_parameters = config.get("parameters", []) if isinstance(config, dict) else []
     legacy_parameters = legacy_parameters if isinstance(legacy_parameters, list) else []
+    missing_version_ids = [
+        int(b["workflow_version_id"])
+        for b in bindings
+        if isinstance(b, dict)
+        and b.get("workflow_version_id")
+        and (prefetched_versions is None or int(b["workflow_version_id"]) not in prefetched_versions)
+    ]
+    local_versions: dict[int, WorkflowVersion] = {}
+    if missing_version_ids:
+        rows = (
+            db.query(WorkflowVersion)
+            .options(defer(WorkflowVersion.api_json), defer(WorkflowVersion.ui_json))
+            .filter(WorkflowVersion.id.in_(set(missing_version_ids)))
+            .all()
+        )
+        local_versions = {row.id: row for row in rows}
     result: list[dict] = []
     for order, binding in enumerate(bindings):
         if not isinstance(binding, dict):
             continue
-        version = db.get(WorkflowVersion, binding.get("workflow_version_id"))
-        workflow = db.get(Workflow, version.workflow_id) if version else None
+        vid = binding.get("workflow_version_id")
+        version = (prefetched_versions.get(vid) if prefetched_versions is not None else None) or local_versions.get(vid)
+        if not version:
+            continue
+        workflow = (
+            prefetched_workflows.get(version.workflow_id)
+            if prefetched_workflows is not None
+            else db.get(Workflow, version.workflow_id)
+        )
         if not workflow or workflow.status != "active" or workflow.generation_type_id != generation_type.id:
             continue
         result.append({

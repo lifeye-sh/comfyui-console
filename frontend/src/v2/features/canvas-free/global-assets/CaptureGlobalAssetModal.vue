@@ -40,7 +40,7 @@ watch(() => props.open, (isOpen) => {
   targetAssetId.value = props.store.items.value[0]?.id ?? null
   variantName.value = ''
   if (props.resourceId) void props.store.ensureThumbs([props.resourceId])
-})
+}, { immediate: true })
 
 async function submit() {
   if (!props.resourceId || saving.value) return

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { useVueFlow } from '@vue-flow/core'
-import { http } from '@/api/client'
+import { getTelaCapabilitiesCached, getTelaStationsCached } from './canvasNodeCache'
 
 interface Options {
   mode?: 't2v' | 'i2v' | 'start_end' | 'multiref' | 't2i' | 'ref_image' | 'image_inpaint'
@@ -77,7 +77,7 @@ const models = ref<string[]>([])
 const message = ref('')
 const loading = ref(false)
 const retry = ref(0)
-const config = { baseURL: '/api/v2' }
+const forceReload = ref(false)
 
 function patch(changes: Options) {
   emit('change', { ...props.options, ...changes })
@@ -85,10 +85,11 @@ function patch(changes: Options) {
 function value(event: Event) {
   return (event.target as HTMLInputElement).value
 }
-async function load() {
+async function load(force = false) {
   loading.value = true
+  forceReload.value = force
   try {
-    stations.value = (await http.get('/tela/stations', config)).data
+    stations.value = await getTelaStationsCached(force)
     if (!props.options.station && stations.value.length === 1 && !props.disabled) {
       patch({ station: stations.value[0].id })
     }
@@ -98,7 +99,7 @@ async function load() {
     loading.value = false
   }
 }
-onMounted(load)
+onMounted(() => void load(false))
 watch([() => props.options.station, retry, engine, () => props.options.lora], async ([station], _, cleanup) => {
   let current = true
   cleanup(() => { current = false })
@@ -111,7 +112,9 @@ watch([() => props.options.station, retry, engine, () => props.options.lora], as
   }
   loading.value = true
   try {
-    const { data } = await http.get('/tela/' + station + '/capabilities', config)
+    const force = forceReload.value
+    forceReload.value = false
+    const data = await getTelaCapabilitiesCached(station, force)
     if (!current) return
     const family = ['multiref','image_inpaint'].includes(mode.value) ? 'ref2va' : image.value ? 'image' : 'fl2va'
     loras.value = (data.loras || []).filter((s: string) =>
@@ -144,11 +147,11 @@ watch([() => props.options.station, retry, engine, () => props.options.lora], as
         <option v-for="s in stations" :key="s.id" :value="s.id">{{ s.name }}</option>
       </select>
     </label>
-    <div class="hint" role="status">{{ loading ? '检测中…' : message }} <button type="button" :disabled="loading" @click.stop="load">刷新</button></div>
+    <div class="hint" role="status">{{ loading ? '检测中…' : message }} <button type="button" :disabled="loading" @click.stop="load(true)">刷新</button></div>
     <div class="row" :class="{pair:image || swap}">
-      <label>画幅<select :value="options.aspect || '16:9'" @change="patch({aspect:value($event)})"><option>16:9</option><option>9:16</option><option>1:1</option></select></label>
-      <label>像素<select :value="options.megapixels || (image ? '4mp' : '0.5')" @change="patch({megapixels:value($event)})"><option v-for="mp in (image ? ['4mp','8mp','16mp'] : ['0.5','0.7','0.98','1.5'])" :key="mp" :value="mp">{{ mp.replace('mp','') }} MP</option></select></label>
-      <label v-if="!image && !swap">秒数<input type="number" min="1" max="30" :value="options.seconds ?? 5" @change="patch({seconds:Number(value($event))})" /></label>
+      <label>画幅<select :value="options.aspect || (image ? '16:9' : '9:16')" @change="patch({aspect:value($event)})"><option>16:9</option><option>9:16</option><option>1:1</option></select></label>
+      <label>像素<select :value="options.megapixels || (image ? '4mp' : '0.98')" @change="patch({megapixels:value($event)})"><option v-for="mp in (image ? ['4mp','8mp','16mp'] : ['0.5','0.7','0.98','1.5'])" :key="mp" :value="mp">{{ mp.replace('mp','') }} MP</option></select></label>
+      <label v-if="!image && !swap">秒数<input type="number" min="1" max="30" :value="options.seconds ?? 15" @change="patch({seconds:Number(value($event))})" /></label>
     </div>
     <details>
       <summary>参数设置 · {{ options.candidates ?? 1 }} 份{{ swap ? ' · 换人' : inpaint ? ' · 重绘与 LoRA' : ' · 模型与 LoRA' }}</summary>
