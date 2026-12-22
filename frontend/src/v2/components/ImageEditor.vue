@@ -208,7 +208,12 @@ function computeFitScale(): number {
   return Math.min(maxW / rw, maxH / rh, 1)
 }
 
+let loadVersion = 0
+let loadController: AbortController | null = null
 async function load() {
+  const version = ++loadVersion
+  loadController?.abort()
+  loadController = null
   if (srcUrl.value) URL.revokeObjectURL(srcUrl.value)
   srcUrl.value = ''
   rotation.value = 0; flipH.value = false; flipV.value = false
@@ -230,12 +235,21 @@ async function load() {
   currentAspect.value = '自由'
   outputScalePercent.value = 100
   if (!props.open || !props.resource || props.resource.media_type !== 'image') return
+  const controller = new AbortController()
+  loadController = controller
   try {
-    const r = await fetch(resourceApi.fileUrl(props.resource.id), { headers: { Authorization: `Bearer ${getAccessToken() || ''}` } })
+    const r = await fetch(resourceApi.fileUrl(props.resource.id), {
+      headers: { Authorization: `Bearer ${getAccessToken() || ''}` },
+      signal: controller.signal,
+    })
+    if (version !== loadVersion || controller.signal.aborted) return
     if (!r.ok) throw new Error('HTTP ' + r.status)
-    srcUrl.value = URL.createObjectURL(await r.blob())
+    const blob = await r.blob()
+    if (version !== loadVersion || controller.signal.aborted) return
+    srcUrl.value = URL.createObjectURL(blob)
   } catch (e: any) {
-    error.value = e?.message || '图片加载失败'
+    if (e?.name === 'AbortError') return
+    if (version === loadVersion) error.value = e?.message || '图片加载失败'
   }
 }
 
@@ -252,7 +266,7 @@ function onImageLoad(e: Event) {
   void nextTick(redrawBoard)
 }
 
-watch(() => [props.open, props.resource?.id], () => { if (props.open) load() })
+watch(() => [props.open, props.resource?.id], () => { if (props.open) void load() }, { immediate: true })
 watch(rotation, () => {
   updateStageSize()
   imgScale.value = computeFitScale()
@@ -995,6 +1009,9 @@ async function save() {
 }
 
 onBeforeUnmount(() => {
+  loadVersion++
+  loadController?.abort()
+  loadController = null
   window.removeEventListener('keydown', onEditorKeyDown)
   window.removeEventListener('keyup', onEditorKeyUp)
   if (srcUrl.value) URL.revokeObjectURL(srcUrl.value)

@@ -44,17 +44,23 @@ const isAudio = computed(() => activeOutput.value?.media_type === 'audio' || (!!
 const isText = computed(() => activeOutput.value?.media_type === 'text' || (!!activeOutput.value?.mime && activeOutput.value.mime.startsWith('text/')))
 const textContent = ref('')
 const textLoading = ref(false)
-async function loadTextContent() {
-  if (!isText.value || !activeOutput.value) return
+async function loadTextContent(version: number, outputId: number, signal: AbortSignal) {
   textLoading.value = true
   textContent.value = ''
   try {
-    const r = await fetch(resourceApi.fileUrl(activeOutput.value.id), { headers: { Authorization: `Bearer ${getAccessToken() || ''}` } })
+    const r = await fetch(resourceApi.fileUrl(outputId), {
+      headers: { Authorization: `Bearer ${getAccessToken() || ''}` },
+      signal,
+    })
+    if (version !== loadVersion || signal.aborted) return
     if (r.ok) textContent.value = await r.text()
-  } catch { /* ignore */ }
-  finally { textLoading.value = false }
+  } catch (e: any) {
+    if (e?.name === 'AbortError') return
+  }
+  finally {
+    if (version === loadVersion) textLoading.value = false
+  }
 }
-watch(() => [props.open, activeOutput.value?.id, isText.value], () => { if (props.open && isText.value) loadTextContent() })
 const mediaInfo = computed(() => { const output=metadata.value||activeOutput.value;if(!output)return[];const info:Array<{label:string;value:string}>=[];if(output.width&&output.height)info.push({label:output.media_type==='image'?'图片尺寸':'视频尺寸',value:`${output.width} × ${output.height}`});if((output.media_type==='video'||output.media_type==='audio')&&output.duration!=null)info.push({label:'时长',value:formatDuration(output.duration)});return info })
 
 /** 图片操作菜单 */
@@ -136,8 +142,11 @@ async function load() {
 
   // 文本由 loadTextContent 独立拉取，避免双倍请求；仅需标记可展示并补元数据
   if (isText.value) {
+    const controller = new AbortController()
+    loadController = controller
     url.value = resourceApi.streamUrl(output.id)
     urlIsObjectUrl = false
+    void loadTextContent(version, output.id, controller.signal)
     void resourceApi.get(output.id).then((detail) => {
       if (version === loadVersion && detail) metadata.value = { ...output, ...detail }
     }).catch(() => {})
@@ -179,7 +188,7 @@ watch(() => [props.open,props.output?.id],([open])=>{
   if(open){activeOutput.value=props.output;viewMode.value='single';compareLeftId.value=imageOutputs.value[0]?.id??null;compareRightId.value=imageOutputs.value[1]?.id??imageOutputs.value[0]?.id??null}
   else{activeOutput.value=null;clearMultiUrls();multiLoading.value=false}
 },{immediate:true})
-watch(() => [props.open,activeOutput.value?.id], () => { if(!props.open){loadVersion++;loadController?.abort();loadController=null;revokeCurrentUrl();loading.value=false;return} void load() })
+watch(() => [props.open,activeOutput.value?.id], () => { if(!props.open){loadVersion++;loadController?.abort();loadController=null;revokeCurrentUrl();loading.value=false;return} void load() }, { immediate: true })
 function zoom(delta:number,cx?:number,cy?:number){
   const old=scale.value
   scale.value=Math.min(8,Math.max(.25,scale.value+delta))

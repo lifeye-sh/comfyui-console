@@ -119,6 +119,8 @@ watch(
 
 onBeforeUnmount(() => {
   clearFsHudTimer()
+  props.compositor.pause()
+  props.compositor.mount(null)
 })
 
 const assetPickerMediaType = computed<'video' | 'image' | 'audio'>(() => {

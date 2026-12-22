@@ -1046,6 +1046,7 @@ onBeforeUnmount(() => {
   stageRo = null
   unsubCompositor?.()
   unsubCompositor = null
+  props.compositor.mount(null)
 })
 </script>
 
