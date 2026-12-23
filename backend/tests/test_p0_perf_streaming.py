@@ -1,6 +1,8 @@
 """P0 性能优化回归测试：HTTP Range 206 流式播放、媒体 query token 鉴权、WS 心跳、升级检查负缓存。"""
 from __future__ import annotations
 
+import uuid
+
 from fastapi.testclient import TestClient
 
 from app.config import settings
@@ -285,3 +287,65 @@ def test_resource_folders_tree_read_is_idempotent() -> None:
     second = client.get("/api/v1/resource-folders/tree", headers=headers)
     assert second.status_code == 200
     assert len(second.json()) == len(first.json())
+
+
+def test_list_resources_returns_x_total_count_and_paginates() -> None:
+    db = SessionLocal()
+    created_ids: list[int] = []
+    try:
+        admin = db.query(User).filter(User.username == settings.admin_username).first()
+        assert admin is not None
+        token = create_access_token(admin.username)
+        tag = f"pgtest_{uuid.uuid4().hex[:8]}"
+        for idx in range(5):
+            r = Resource(
+                owner_id=admin.id,
+                media_type="image",
+                direction="input",
+                filename=f"{tag}_{idx}.png",
+                mime="image/png",
+                size=16,
+                sha256=f"{idx:064x}",
+                storage_key=f"tests/{tag}_{idx}.png",
+                visibility="private",
+            )
+            db.add(r)
+            db.flush()
+            created_ids.append(r.id)
+        db.commit()
+    finally:
+        db.close()
+
+    client = TestClient(app)
+    headers = {"Authorization": f"Bearer {token}"}
+    try:
+        p1 = client.get(f"/api/v1/resources?keyword={tag}&limit=2&offset=0", headers=headers)
+        assert p1.status_code == 200
+        assert p1.headers.get("X-Total-Count") == "5"
+        assert len(p1.json()) == 2
+
+        p2 = client.get(f"/api/v1/resources?keyword={tag}&limit=2&offset=2", headers=headers)
+        assert p2.status_code == 200
+        assert p2.headers.get("X-Total-Count") == "5"
+        assert len(p2.json()) == 2
+
+        p3 = client.get(f"/api/v1/resources?keyword={tag}&limit=2&offset=4", headers=headers)
+        assert p3.status_code == 200
+        assert p3.headers.get("X-Total-Count") == "5"
+        assert len(p3.json()) == 1
+
+        all_ids = [item["id"] for resp in (p1, p2, p3) for item in resp.json()]
+        assert all_ids == list(reversed(created_ids))
+
+        # 超出范围的页码返回空列表但 X-Total-Count 仍准确
+        p4 = client.get(f"/api/v1/resources?keyword={tag}&limit=2&offset=10", headers=headers)
+        assert p4.status_code == 200
+        assert p4.headers.get("X-Total-Count") == "5"
+        assert p4.json() == []
+    finally:
+        db = SessionLocal()
+        try:
+            db.query(Resource).filter(Resource.id.in_(created_ids)).delete(synchronize_session=False)
+            db.commit()
+        finally:
+            db.close()

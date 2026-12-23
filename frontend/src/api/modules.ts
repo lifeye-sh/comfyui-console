@@ -1072,6 +1072,18 @@ export const freeCanvasTimelineApi = {
 
 export const resourceApi = {
   list: (params?: any) => http.get('/resources', { params }).then((r) => r.data),
+  listPage: (params?: any) =>
+    http.get('/resources', { params }).then((r) => {
+      const items = (r.data || []) as any[]
+      const rawTotal = r.headers?.['x-total-count']
+      const parsed = rawTotal !== undefined ? Number(rawTotal) : Number.NaN
+      const offset = Math.max(0, Number(params?.offset || 0))
+      const limit = Math.max(1, Number(params?.limit || 50))
+      const total = Number.isFinite(parsed)
+        ? (items.length > 0 ? Math.max(parsed, offset + items.length) : Math.max(0, parsed))
+        : offset + items.length + (items.length >= limit ? 1 : 0)
+      return { items, total }
+    }),
   storageSummary: () => http.get('/resources/storage-summary').then((r) => r.data as {
     total_bytes: number
     active_bytes: number

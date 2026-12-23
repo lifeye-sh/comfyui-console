@@ -612,6 +612,72 @@ def test_extract_first_and_tail_frame(monkey_patch_canvas_enabled: None, monkeyp
     assert b2["resource_id"] != b1["resource_id"]
     assert "-sseof" in seen_cmds[1]
 
+    # 3. 删除尾帧节点后再次截取尾帧 + 尾帧续镜连线保存，不应命中软删除幽灵节点
+    deleted_tail_id = b2["node"]["id"]
+    del_resp = client.post(
+        f"/api/v2/free-canvas/boards/{board_id}/delta",
+        json={
+            "lock_version": b2["lock_version"],
+            "remove_node_ids": [deleted_tail_id],
+        },
+        headers=headers,
+    )
+    assert del_resp.status_code == 200, del_resp.text
+
+    r3 = client.post(f"/api/v2/free-canvas/boards/{board_id}/nodes/{vnode_id}/tail-frame", headers=headers)
+    assert r3.status_code == 200, r3.text
+    b3 = r3.json()
+    assert b3["created"] is True
+    assert b3["resource_id"] == b2["resource_id"]
+    assert b3["node"]["id"] != deleted_tail_id
+    assert b3["lock_version"] == b3["base_version"] + 1
+    assert len(seen_cmds) == 2  # 图片资源已幂等复用，无需重跑 ffmpeg
+
+    # 模拟“尾帧续镜”：移动新尾帧节点并向新生成节点连线，delta 必须成功落库
+    new_tail = b3["node"]
+    cont_resp = client.post(
+        f"/api/v2/free-canvas/boards/{board_id}/delta",
+        json={
+            "lock_version": b3["lock_version"],
+            "upsert_nodes": [
+                {
+                    "id": new_tail["id"],
+                    "kind": "content",
+                    "pos_x": new_tail["pos_x"] + 20,
+                    "pos_y": new_tail["pos_y"],
+                    "payload": new_tail["payload"],
+                },
+                {
+                    "id": -1,
+                    "kind": "generator",
+                    "pos_x": new_tail["pos_x"] + 420,
+                    "pos_y": new_tail["pos_y"],
+                    "payload": {
+                        "canvas_client_id": "tail-continuation-gen-1",
+                        "execution_provider": "tela",
+                        "tela": {"mode": "i2v"},
+                        "prompt": "继续推进镜头",
+                    },
+                },
+            ],
+            "upsert_edges": [
+                {
+                    "from_node_id": new_tail["id"],
+                    "from_port": "out",
+                    "to_node_id": -1,
+                    "to_port": "in",
+                },
+            ],
+        },
+        headers=headers,
+    )
+    assert cont_resp.status_code == 200, cont_resp.text
+    latest = cont_resp.json()
+    active_ids = {n["id"] for n in latest["nodes"]}
+    assert new_tail["id"] in active_ids
+    assert deleted_tail_id not in active_ids
+    assert any(e["from_node_id"] == new_tail["id"] for e in latest["edges"])
+
 
 def test_video_wired_to_image_slot_uses_tail_frame(monkey_patch_canvas_enabled: None, monkeypatch) -> None:
     import io

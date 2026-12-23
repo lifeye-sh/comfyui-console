@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile, status
 from fastapi.responses import FileResponse
 
 from app.core.deps import CurrentUser, DBSession, MediaUser
@@ -99,6 +99,7 @@ async def upload(
 
 @router.get("", response_model=list[ResourceOut])
 def list_(
+    response: Response,
     user: CurrentUser,
     db: DBSession,
     media_type: str | None = None,
@@ -108,7 +109,12 @@ def list_(
     offset: int = 0,
     folder_id: int | None = None,
 ) -> list[ResourceOut]:
-    items, _ = resource_service.list_resources(db, user.id, media_type, direction, keyword, limit, offset, folder_id)
+    safe_limit = max(1, min(int(limit), 500))
+    safe_offset = max(0, int(offset))
+    items, total = resource_service.list_resources(
+        db, user.id, media_type, direction, keyword, safe_limit, safe_offset, folder_id
+    )
+    response.headers["X-Total-Count"] = str(total)
     return [ResourceOut.model_validate(i) for i in items]
 
 

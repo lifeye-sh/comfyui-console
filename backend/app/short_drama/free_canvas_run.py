@@ -918,25 +918,33 @@ def _extract_edge_frame(db: Session, owner_id: int, board_id: int, node_id: int,
 
         lock_board_for_write(db, board_id)
         db.refresh(board)
+        db.refresh(node)
+        if node.deleted_at is not None:
+            raise BoardNotFoundError("节点不存在")
         base_version = board.lock_version
-        for candidate in board.nodes:
-            if candidate.kind == "content" and (candidate.payload or {}).get(payload_ref_key) == video.id:
-                db.commit()
-                return {"node": node_out(db, candidate), "resource_id": candidate.payload["resource_id"],
-                        "created": False, "base_version": base_version, "lock_version": base_version}
-
-        existing_node = (
+        active_content_nodes = (
             db.query(FreeCanvasNode)
             .filter(
                 FreeCanvasNode.board_id == board.id,
                 FreeCanvasNode.kind == "content",
+                FreeCanvasNode.deleted_at.is_(None),
             )
             .all()
         )
-        for n in existing_node:
-            if n.payload and int((n.payload or {}).get("resource_id") or 0) == int(frame_res.id):
+        for candidate in active_content_nodes:
+            cand_payload = candidate.payload or {}
+            if (
+                cand_payload.get(payload_ref_key) == video.id
+                or int(cand_payload.get("resource_id") or 0) == int(frame_res.id)
+            ):
                 db.commit()
-                return {"node": node_out(db, n), "resource_id": int(frame_res.id), "created": False}
+                return {
+                    "node": node_out(db, candidate),
+                    "resource_id": int(cand_payload.get("resource_id") or frame_res.id),
+                    "created": False,
+                    "base_version": base_version,
+                    "lock_version": base_version,
+                }
 
         stem = os.path.splitext(os.path.basename(video.filename or f"video_{video.id}"))[0][:180]
         frame_node = FreeCanvasNode(
