@@ -60,6 +60,11 @@ const dragMode = ref<'' | 'move' | 'nw' | 'ne' | 'sw' | 'se' | 'n' | 's' | 'e' |
 let dragStart = { mx: 0, my: 0, crop: { x: 0, y: 0, w: 0, h: 0 } }
 const outputScalePercent = ref(100)
 const outputScalePresets = [50, 75, 100, 150, 200]
+const currentAspect = ref('自由')
+/** 图片缩放与平移（需声明在 immediate watch 调用 load() 之前，避免 TDZ ReferenceError） */
+const imgScale = ref(1)
+const imgX = ref(0)
+const imgY = ref(0)
 
 const outputDims = computed(() => {
   const baseW = Math.max(1, Math.round(crop.value.w))
@@ -234,7 +239,12 @@ async function load() {
   imgScale.value = 1; imgX.value = 0; imgY.value = 0
   currentAspect.value = '自由'
   outputScalePercent.value = 100
-  if (!props.open || !props.resource || props.resource.media_type !== 'image') return
+  if (!props.open || !props.resource) return
+  const isImageRes = props.resource.media_type === 'image' || !!props.resource.mime?.startsWith('image/')
+  if (!isImageRes) {
+    error.value = '仅支持编辑图片素材'
+    return
+  }
   const controller = new AbortController()
   loadController = controller
   try {
@@ -325,7 +335,6 @@ const aspectPresets: Array<{ label: string; ratio: number }> = [
   { label: '2:3', ratio: 2 / 3 },
   { label: '3:4', ratio: 3 / 4 },
 ]
-const currentAspect = ref('自由')
 function applyAspect(preset: { label: string; ratio: number }) {
   if (!imgNatW.value) return
   if (preset.ratio === 0) {
@@ -342,10 +351,6 @@ function applyAspect(preset: { label: string; ratio: number }) {
   crop.value = { x: cx, y: cy, w: cw, h: ch }
 }
 
-/** 图片缩放与平移 */
-const imgScale = ref(1)
-const imgX = ref(0)
-const imgY = ref(0)
 const imgDragging = ref(false)
 let imgDragStart = { mx: 0, my: 0, ox: 0, oy: 0 }
 

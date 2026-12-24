@@ -20,11 +20,21 @@ test('MediaViewer loads immediately when mounted via v-if with open=true', () =>
   )
 })
 
-test('ImageEditor loads immediately when mounted via v-if with open=true', () => {
+test('ImageEditor loads immediately when mounted via v-if with open=true without TDZ', () => {
   const src = readVue('../src/v2/components/ImageEditor.vue')
-  assert.match(
-    src,
+  const watchMatch = src.match(
     /watch\(\(\)\s*=>\s*\[props\.open,\s*props\.resource\?\.id\][\s\S]*?load\(\)[\s\S]*?\{\s*immediate:\s*true\s*\}/,
+  )
+  assert.ok(
+    watchMatch && watchMatch.index !== undefined,
     'ImageEditor load watcher must specify { immediate: true } so v-if mounts trigger load()',
   )
+  for (const name of ['imgScale', 'imgX', 'imgY', 'currentAspect', 'outputScalePercent', 'srcUrl', 'error']) {
+    const declIdx = src.search(new RegExp(`\\b(?:const|let)\\s+${name}\\b`))
+    assert.ok(declIdx >= 0, `ImageEditor must declare ${name}`)
+    assert.ok(
+      declIdx < watchMatch.index,
+      `ImageEditor ${name} must be declared before immediate load watcher to avoid TDZ ReferenceError`,
+    )
+  }
 })
